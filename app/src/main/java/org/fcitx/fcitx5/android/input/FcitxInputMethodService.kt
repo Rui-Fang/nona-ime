@@ -223,6 +223,16 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         currentInputConnection?.commitText(text, 1)
     }
 
+    fun setComposingText(text: String) {
+        lastSelfCommitMs = android.os.SystemClock.uptimeMillis()
+        currentInputConnection?.setComposingText(text, 1)
+    }
+
+    fun finishComposingText() {
+        lastSelfCommitMs = android.os.SystemClock.uptimeMillis()
+        currentInputConnection?.finishComposingText()
+    }
+
     fun sendBackspaceKey() {
         val ic = currentInputConnection ?: return
         val selected = ic.getSelectedText(0)

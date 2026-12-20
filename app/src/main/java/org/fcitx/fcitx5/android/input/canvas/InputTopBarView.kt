@@ -20,6 +20,7 @@ import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.engine.EngineCandidate
 import org.fcitx.fcitx5.android.engine.OpenCcModeOption
 import org.fcitx.fcitx5.android.input.bar.ToolbarItem
+import org.fcitx.fcitx5.android.input.voice.VoiceWaveformView
 import splitties.dimensions.dp
 
 /**
@@ -38,6 +39,10 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         fun onBackToKeyboard()
         fun onCandidateClick(engineIndex: Int, candidate: EngineCandidate)
         fun onCandidateLongPress(engineIndex: Int, candidate: EngineCandidate)
+        fun onVoiceCancelClick() {}
+        fun onVoiceDoneClick() {}
+        fun onVoiceFallbackSystemClick() {}
+        fun onVoiceOpenSettingsClick() {}
     }
 
     var listener: Listener? = null
@@ -46,6 +51,7 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
     private var openCcMode: OpenCcModeOption = OpenCcModeOption.Off
     private var isExpanded = false
     private var panelTitle: String? = null
+    private var inlineVoiceVisible = false
     private var clipSuggestionRaw: String? = null
     private var clipSuggestionDisplay: String? = null
     private val clipDismissRunnable = Runnable {
@@ -69,6 +75,77 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         visibility = GONE
+    }
+
+    private val voiceRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(10), dp(4), dp(8), dp(4))
+        visibility = GONE
+    }
+
+    val voiceWaveform = VoiceWaveformView(context, barCount = 5, barWidthDp = 3f, barGapDp = 3f)
+
+    private val voiceStatusText = TextView(context).apply {
+        textSize = 13.5f
+        gravity = Gravity.CENTER_VERTICAL
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private val voiceHoldHintText = TextView(context).apply {
+        text = "上滑取消"
+        textSize = 12f
+        gravity = Gravity.CENTER
+        setPadding(dp(8), dp(4), dp(8), dp(4))
+        visibility = GONE
+    }
+
+    private val voiceCancelBtn = TextView(context).apply {
+        text = "取消"
+        textSize = 13f
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(5), dp(10), dp(5))
+        setOnClickListener {
+            InputFeedbacks.hapticFeedback(this)
+            listener?.onVoiceCancelClick()
+        }
+    }
+
+    private val voiceDoneBtn = TextView(context).apply {
+        text = "完成"
+        textSize = 13f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setPadding(dp(12), dp(5), dp(12), dp(5))
+        setOnClickListener {
+            InputFeedbacks.hapticFeedback(this)
+            listener?.onVoiceDoneClick()
+        }
+    }
+
+    private val voiceSettingsBtn = TextView(context).apply {
+        text = "配置模型"
+        textSize = 12.5f
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(5), dp(10), dp(5))
+        visibility = GONE
+        setOnClickListener {
+            InputFeedbacks.hapticFeedback(this)
+            listener?.onVoiceOpenSettingsClick()
+        }
+    }
+
+    private val voiceSystemBtn = TextView(context).apply {
+        text = "系统语音"
+        textSize = 12.5f
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(5), dp(10), dp(5))
+        visibility = GONE
+        setOnClickListener {
+            InputFeedbacks.hapticFeedback(this)
+            listener?.onVoiceFallbackSystemClick()
+        }
     }
 
     val candidateStrip = CandidateStripView(context)
@@ -148,9 +225,26 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         )
 
         val h = dp(44)
+        voiceRow.addView(voiceWaveform, LinearLayout.LayoutParams(dp(34), dp(24)).apply {
+            marginEnd = dp(8)
+        })
+        voiceRow.addView(voiceStatusText, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        voiceRow.addView(voiceHoldHintText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        voiceRow.addView(voiceSettingsBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
+            marginEnd = dp(6)
+        })
+        voiceRow.addView(voiceSystemBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
+            marginEnd = dp(6)
+        })
+        voiceRow.addView(voiceCancelBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
+            marginEnd = dp(6)
+        })
+        voiceRow.addView(voiceDoneBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)))
+
         addView(idleRow, LayoutParams(LayoutParams.MATCH_PARENT, h))
         addView(candidateRow, LayoutParams(LayoutParams.MATCH_PARENT, h))
         addView(titleRow, LayoutParams(LayoutParams.MATCH_PARENT, h))
+        addView(voiceRow, LayoutParams(LayoutParams.MATCH_PARENT, h))
     }
 
     private fun roundedTouchBg(t: Theme): RippleDrawable {
@@ -177,7 +271,102 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
             cornerRadius = dp(8).toFloat()
             setColor(t.clipboardEntryColor)
         }
+        applyVoiceRowTheme(t, inCancelZone = false)
         rebuildIdleButtons()
+    }
+
+    private fun pillBg(color: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(8).toFloat()
+        setColor(color)
+    }
+
+    private fun applyVoiceRowTheme(t: Theme, inCancelZone: Boolean) {
+        val cancelRed = 0xFFD93025.toInt()
+        if (inCancelZone) {
+            voiceRow.setBackgroundColor((0x24 shl 24) or (cancelRed and 0x00FFFFFF))
+            voiceWaveform.setBarColor(cancelRed)
+            voiceStatusText.setTextColor(cancelRed)
+            voiceHoldHintText.setTextColor(0xFFFFFFFF.toInt())
+            voiceHoldHintText.background = pillBg(cancelRed)
+        } else {
+            voiceRow.setBackgroundColor(t.barColor)
+            voiceWaveform.setBarColor(t.accentKeyBackgroundColor)
+            voiceStatusText.setTextColor(t.keyTextColor)
+            voiceHoldHintText.setTextColor(t.altKeyTextColor)
+            voiceHoldHintText.background = pillBg(t.altKeyBackgroundColor)
+        }
+        voiceCancelBtn.setTextColor(t.keyTextColor)
+        voiceCancelBtn.background = pillBg(t.altKeyBackgroundColor)
+        voiceDoneBtn.setTextColor(t.accentKeyTextColor)
+        voiceDoneBtn.background = pillBg(t.accentKeyBackgroundColor)
+        voiceSettingsBtn.setTextColor(t.accentKeyTextColor)
+        voiceSettingsBtn.background = pillBg(t.accentKeyBackgroundColor)
+        voiceSystemBtn.setTextColor(t.keyTextColor)
+        voiceSystemBtn.background = pillBg(t.altKeyBackgroundColor)
+    }
+
+    fun showInlineVoice(
+        status: String,
+        holding: Boolean,
+        inCancelZone: Boolean = false,
+        refining: Boolean = false,
+        missingModel: Boolean = false
+    ) {
+        inlineVoiceVisible = true
+        idleRow.visibility = GONE
+        candidateRow.visibility = GONE
+        titleRow.visibility = GONE
+        voiceRow.visibility = VISIBLE
+
+        theme?.let { applyVoiceRowTheme(it, inCancelZone) }
+        voiceStatusText.text = status
+        voiceWaveform.visibility = if (missingModel) GONE else VISIBLE
+
+        if (missingModel) {
+            voiceHoldHintText.visibility = GONE
+            voiceDoneBtn.visibility = GONE
+            voiceSettingsBtn.visibility = VISIBLE
+            voiceSystemBtn.visibility = VISIBLE
+            voiceCancelBtn.visibility = VISIBLE
+            voiceCancelBtn.isEnabled = true
+        } else if (refining) {
+            voiceHoldHintText.visibility = GONE
+            voiceSettingsBtn.visibility = GONE
+            voiceSystemBtn.visibility = GONE
+            voiceCancelBtn.visibility = GONE
+            voiceDoneBtn.visibility = GONE
+        } else if (holding) {
+            voiceHoldHintText.text = if (inCancelZone) "松开取消" else "上滑取消"
+            voiceHoldHintText.visibility = VISIBLE
+            voiceSettingsBtn.visibility = GONE
+            voiceSystemBtn.visibility = GONE
+            voiceCancelBtn.visibility = GONE
+            voiceDoneBtn.visibility = GONE
+        } else {
+            voiceHoldHintText.visibility = GONE
+            voiceSettingsBtn.visibility = GONE
+            voiceSystemBtn.visibility = GONE
+            voiceCancelBtn.visibility = VISIBLE
+            voiceDoneBtn.visibility = VISIBLE
+            voiceCancelBtn.isEnabled = true
+            voiceDoneBtn.isEnabled = true
+        }
+    }
+
+    fun hideInlineVoice(hasCandidates: Boolean) {
+        inlineVoiceVisible = false
+        voiceWaveform.setAnimating(false)
+        voiceRow.visibility = GONE
+        if (panelTitle != null) {
+            titleRow.visibility = VISIBLE
+        } else if (hasCandidates) {
+            candidateRow.visibility = VISIBLE
+            idleRow.visibility = GONE
+        } else {
+            candidateRow.visibility = GONE
+            idleRow.visibility = VISIBLE
+        }
     }
 
     fun updateOpenCcMode(mode: OpenCcModeOption) {
@@ -289,6 +478,7 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
     fun showCandidates(candidates: List<EngineCandidate>, expanded: Boolean) {
         isExpanded = expanded
         panelTitle = null
+        if (inlineVoiceVisible) return
         titleRow.visibility = GONE
         if (candidates.isNotEmpty()) {
             candidateStrip.updateCandidates(candidates)
@@ -307,6 +497,7 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
     fun showPanelTitle(title: String) {
         panelTitle = title
         titleTextView.text = title
+        if (inlineVoiceVisible) return
         idleRow.visibility = GONE
         candidateRow.visibility = GONE
         titleRow.visibility = VISIBLE
@@ -315,6 +506,7 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
     fun clearPanelTitle(hasCandidates: Boolean) {
         panelTitle = null
         titleRow.visibility = GONE
+        if (inlineVoiceVisible) return
         if (hasCandidates) {
             candidateRow.visibility = VISIBLE
             idleRow.visibility = GONE

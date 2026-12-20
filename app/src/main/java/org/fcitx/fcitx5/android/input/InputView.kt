@@ -84,10 +84,11 @@ class InputView(
     private var passwordField: Boolean = false
     private var lastShiftTapTimeMs: Long = 0L
 
-    // Hold-to-talk voice touch & session state (matching v0.1.0 VoiceInputWindow)
+    // Inline Gboard-style voice dictation state (keyboard stays visible; live text streams via setComposingText)
     private var activeTouchPointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var lastTouchY: Float = 0f
     private var isPointerDown: Boolean = false
+    private var voiceActive: Boolean = false
     private var voiceSessionId: Long = -1L
     private var voiceHoldActive: Boolean = false
     private var voiceHoldPointerId: Int = MotionEvent.INVALID_POINTER_ID
@@ -95,6 +96,7 @@ class InputView(
     private var voiceHoldStartTimeMs: Long = 0L
     private var voiceInCancelZone: Boolean = false
     private var voiceHasSpeech: Boolean = false
+    private var voiceComposingWritten: Boolean = false
     private var voicePendingFinishAfterLoad: Boolean = false
     private var voiceFinishing: Boolean = false
     private var voiceCurrentStage: VoiceEngineStage = VoiceEngineStage.Idle
@@ -343,6 +345,10 @@ class InputView(
     }
 
     fun onExternalCursorJump(fromOwnCommit: Boolean = false) {
+        if (voiceActive && !fromOwnCommit) {
+            finalizeVoiceImmediatelyForTyping()
+            return
+        }
         if (lastSnapshot.composing || (!fromOwnCommit && lastSnapshot.candidates.isNotEmpty())) {
             NonaEngineManager.setSurroundingContext("")
             renderSnapshot(NonaEngineManager.reset())
@@ -360,6 +366,10 @@ class InputView(
     }
 
     fun handleBackKey(): Boolean {
+        if (voiceActive) {
+            cancelVoiceIfRunning()
+            return true
+        }
         if (activePanel != ActivePanel.KEYBOARD) {
             showPanel(ActivePanel.KEYBOARD)
             return true
@@ -392,7 +402,7 @@ class InputView(
     }
 
     private fun showPanel(panel: ActivePanel, title: String? = null) {
-        if (activePanel == ActivePanel.VOICE && panel != ActivePanel.VOICE) {
+        if (voiceActive && panel != ActivePanel.KEYBOARD) {
             cancelVoiceIfRunning()
         }
         activePanel = panel
@@ -482,11 +492,9 @@ class InputView(
                 topBar.showPanelTitle(title ?: "文本编辑")
             }
             ActivePanel.VOICE -> {
-                val ui = VoiceInputUi(context, theme)
-                voiceUi = ui
-                bodySlot.addView(ui.root, lp)
-                topBar.showPanelTitle(title ?: context.getString(R.string.voice_panel_title))
-                startVoiceInput(ui, triggeredByHold = voiceHoldActive)
+                // Inline voice mode keeps KeyboardCanvasView visible; fallback cleanly to keyboard
+                activePanel = ActivePanel.KEYBOARD
+                bodySlot.addView(keyboardView, lp)
             }
         }
     }
@@ -590,10 +598,29 @@ class InputView(
             override fun onCandidateLongPress(engineIndex: Int, candidate: EngineCandidate) {
                 handleForgetCandidate(engineIndex, candidate)
             }
+
+            override fun onVoiceCancelClick() {
+                cancelVoiceIfRunning()
+            }
+
+            override fun onVoiceDoneClick() {
+                finishVoiceAndCommit()
+            }
+
+            override fun onVoiceFallbackSystemClick() {
+                cancelVoiceIfRunning()
+                switchToSystemVoiceIme()
+            }
+
+            override fun onVoiceOpenSettingsClick() {
+                cancelVoiceIfRunning()
+                launchSettings(null)
+            }
         }
 
         keyboardView.listener = object : KeyboardCanvasView.Listener {
             override fun onT9Digit(digit: Char) {
+                if (voiceActive) finalizeVoiceImmediatelyForTyping()
                 // In T9, key '1' (分词) is a syllable separator during composing only; ignore when idle
                 if (digit == '1' && !lastSnapshot.composing) {
                     clearStalePredictions()
@@ -603,6 +630,7 @@ class InputView(
             }
 
             override fun onAlphaChar(ch: Char) {
+                if (voiceActive) finalizeVoiceImmediatelyForTyping()
                 if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
                     // Static read-only en_words.ntab works everywhere except password fields
                     if (!AppPrefs.getInstance().engine.enableEnglishCompletion.getValue() || passwordField) {
@@ -619,6 +647,7 @@ class InputView(
             }
 
             override fun onDirectCommit(text: String, fromLongPressPopup: Boolean) {
+                if (voiceActive) finalizeVoiceImmediatelyForTyping()
                 if (fromLongPressPopup && lastSnapshot.composing) {
                     val behavior = AppPrefs.getInstance().keyboard.t9LongPressComposingBehavior.getValue()
                     if (behavior == T9LongPressComposingBehavior.ClearAndCommit) {
@@ -634,6 +663,11 @@ class InputView(
             }
 
             override fun onBackspace() {
+                if (voiceActive) {
+                    // Tapping Backspace during hands-free inline voice cancels the unconfirmed speech draft
+                    cancelVoiceIfRunning()
+                    return
+                }
                 if (lastSnapshot.composing) {
                     renderSnapshot(NonaEngineManager.backspace())
                 } else if (lastSnapshot.candidates.isNotEmpty()) {
@@ -645,6 +679,10 @@ class InputView(
             }
 
             override fun onBackspaceSwipeLeft() {
+                if (voiceActive) {
+                    cancelVoiceIfRunning()
+                    return
+                }
                 if (lastSnapshot.composing || lastSnapshot.candidates.isNotEmpty()) {
                     NonaEngineManager.setSurroundingContext("")
                     renderSnapshot(NonaEngineManager.reset())
@@ -654,6 +692,10 @@ class InputView(
             }
 
             override fun onEnter() {
+                if (voiceActive) {
+                    finishVoiceAndCommit()
+                    return
+                }
                 if (lastSnapshot.composing) {
                     renderSnapshot(NonaEngineManager.commitRawInput())
                 } else {
@@ -663,6 +705,10 @@ class InputView(
             }
 
             override fun onSpace() {
+                if (voiceActive) {
+                    finishVoiceAndCommit()
+                    return
+                }
                 if (lastSnapshot.composing && lastSnapshot.candidates.isNotEmpty()) {
                     handleSelectCandidate(0)
                     if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
@@ -914,67 +960,66 @@ class InputView(
             VoicePermissionActivity.launch(context)
             return
         }
+        // If already in hands-free voice, tapping the voice icon again finishes & refines
+        if (voiceActive && !fromSpaceHold) {
+            finishVoiceAndCommit()
+            return
+        }
         // Commit any active composing preedit (not predictions) before recording
         if (lastSnapshot.composing) {
             renderSnapshot(NonaEngineManager.selectCandidate(0))
         }
-        NonaEngineManager.reset()
+        renderSnapshot(NonaEngineManager.reset())
+
+        // Keep keyboard visible (return from any sub-panel such as Quick Settings)
+        if (activePanel != ActivePanel.KEYBOARD) {
+            showPanel(ActivePanel.KEYBOARD)
+        }
+        keyboardView.clearPressedState()
 
         val hold = fromSpaceHold && isPointerDown
+        voiceActive = true
         voiceHoldActive = hold
         voiceHoldPointerId = if (hold) activeTouchPointerId else MotionEvent.INVALID_POINTER_ID
         voiceHoldStartY = lastTouchY
         voiceHoldStartTimeMs = SystemClock.uptimeMillis()
         voiceInCancelZone = false
-        showPanel(ActivePanel.VOICE, context.getString(R.string.voice_panel_title))
+        startInlineVoiceInput(triggeredByHold = hold)
     }
 
-    private fun startVoiceInput(ui: VoiceInputUi, triggeredByHold: Boolean) {
+    private fun startInlineVoiceInput(triggeredByHold: Boolean) {
         voiceLoadJob?.cancel()
         voiceTimerJob?.cancel()
         voiceSessionId = -1L
         voiceHasSpeech = false
+        voiceComposingWritten = false
         voicePendingFinishAfterLoad = false
         voiceFinishing = false
         voiceInCancelZone = false
         voiceCurrentStage = VoiceEngineStage.Idle
         voiceListenStartMs = 0L
 
-        ui.setHoldMode(holding = triggeredByHold, inCancelZone = false)
-        ui.setNormalPreviewStyle()
-        ui.setLivePreviewText("")
-        ui.statusText.text = context.getString(R.string.voice_status_loading)
-
-        ui.cancelButton.setOnClickListener {
-            InputFeedbacks.hapticFeedback(it)
-            cancelVoiceIfRunning()
-            showPanel(ActivePanel.KEYBOARD)
-        }
-        ui.backKeyboardButton.setOnClickListener {
-            InputFeedbacks.hapticFeedback(it)
-            cancelVoiceIfRunning()
-            showPanel(ActivePanel.KEYBOARD)
-        }
-        ui.fallbackSystemButton.setOnClickListener {
-            InputFeedbacks.hapticFeedback(it)
-            cancelVoiceIfRunning()
-            showPanel(ActivePanel.KEYBOARD)
-            switchToSystemVoiceIme()
-        }
-        ui.doneButton.setOnClickListener {
-            InputFeedbacks.hapticFeedback(it)
-            finishVoiceAndCommit()
-        }
+        topBar.showInlineVoice(
+            status = context.getString(R.string.voice_status_loading),
+            holding = triggeredByHold,
+            inCancelZone = false
+        )
+        topBar.voiceWaveform.setAnimating(true)
 
         voiceLoadJob = scope.launch {
             val inv = withContext(Dispatchers.IO) { LocalVoiceEngine.inspectModels(context) }
-            if (activePanel != ActivePanel.VOICE || voiceUi !== ui) return@launch
+            if (!voiceActive) return@launch
             val refine = AppPrefs.getInstance().keyboard.voiceTwoPassRefine.getValue()
             val runMode = LocalVoiceEngine.resolveRunMode(inv, refine)
             if (runMode == org.fcitx.fcitx5.android.input.voice.VoiceRunMode.Unavailable) {
                 voiceHoldActive = false
                 voiceCurrentStage = VoiceEngineStage.Error
-                ui.setMissingModelState(inv.primaryRoot.absolutePath)
+                topBar.voiceWaveform.setAnimating(false)
+                topBar.showInlineVoice(
+                    status = context.getString(R.string.voice_model_missing_title),
+                    holding = false,
+                    missingModel = true
+                )
                 return@launch
             }
             val hotwords = if (AppPrefs.getInstance().keyboard.voiceHotwordsEnabled.getValue()) {
@@ -989,38 +1034,39 @@ class InputView(
                 hotwordPhrases = hotwords,
                 onStage = { stage ->
                     post {
-                        if (voiceUi === ui) applyVoiceStageUi(ui, stage)
+                        if (voiceActive) applyVoiceStageUi(stage)
                     }
                 },
                 onPartial = { text ->
                     post {
-                        if (voiceUi === ui && !voiceFinishing) {
-                            if (text.isNotEmpty()) voiceHasSpeech = true
-                            ui.setLivePreviewText(text)
+                        if (voiceActive && !voiceFinishing) {
+                            if (text.isNotEmpty()) {
+                                voiceHasSpeech = true
+                                voiceComposingWritten = true
+                                // Stream directly into host editor with composing underline (Gboard-style)
+                                service.setComposingText(text)
+                            }
                         }
                     }
                 },
                 onLevel = { lvl ->
                     post {
-                        if (voiceUi === ui) ui.waveform.updateLevel(lvl)
+                        if (voiceActive) topBar.voiceWaveform.updateLevel(lvl)
                     }
                 },
                 onError = { msg ->
                     post {
-                        if (voiceUi !== ui) return@post
+                        if (!voiceActive) return@post
                         stopVoiceTimer()
                         voiceHoldActive = false
                         voiceCurrentStage = VoiceEngineStage.Error
-                        ui.waveform.setAnimating(false)
-                        ui.setHoldMode(holding = false)
-                        ui.doneButton.isEnabled = false
-                        ui.cancelButton.isEnabled = true
-                        ui.statusText.text = msg
+                        topBar.voiceWaveform.setAnimating(false)
+                        topBar.showInlineVoice(status = msg, holding = false, missingModel = true)
                     }
                 },
                 onMaxDuration = {
                     post {
-                        if (voiceUi === ui && !voiceFinishing) {
+                        if (voiceActive && !voiceFinishing) {
                             finishVoiceAndCommit()
                         }
                     }
@@ -1028,7 +1074,7 @@ class InputView(
             )
             voiceSessionId = id
             if (id > 0L) {
-                ui.waveform.setAnimating(true)
+                topBar.voiceWaveform.setAnimating(true)
                 if (voicePendingFinishAfterLoad) {
                     voicePendingFinishAfterLoad = false
                     finishVoiceAndCommit()
@@ -1039,14 +1085,14 @@ class InputView(
         }
     }
 
-    private fun startVoiceTimer(ui: VoiceInputUi) {
+    private fun startVoiceTimer() {
         if (voiceTimerJob?.isActive == true) return
         if (voiceListenStartMs == 0L) {
             voiceListenStartMs = SystemClock.uptimeMillis()
         }
         voiceTimerJob = scope.launch {
-            while (isActive && voiceUi === ui && !voiceFinishing && voiceCurrentStage == VoiceEngineStage.Listening) {
-                updateVoiceListeningStatus(ui)
+            while (isActive && voiceActive && !voiceFinishing && voiceCurrentStage == VoiceEngineStage.Listening) {
+                updateVoiceListeningStatus()
                 delay(500L)
             }
         }
@@ -1057,8 +1103,7 @@ class InputView(
         voiceTimerJob = null
     }
 
-    private fun updateVoiceListeningStatus(ui: VoiceInputUi) {
-        if (voiceCurrentStage != VoiceEngineStage.Listening) return
+    private fun formatVoiceListeningStatus(): String {
         val base = context.getString(
             when {
                 voiceInCancelZone -> R.string.voice_release_to_cancel
@@ -1069,7 +1114,7 @@ class InputView(
         val elapsedSec = if (voiceListenStartMs > 0L) {
             ((SystemClock.uptimeMillis() - voiceListenStartMs) / 1000L).coerceAtLeast(0L)
         } else 0L
-        ui.statusText.text = if (voiceInCancelZone || elapsedSec <= 0L) {
+        return if (voiceInCancelZone || elapsedSec <= 0L) {
             base
         } else {
             val mm = elapsedSec / 60L
@@ -1078,125 +1123,110 @@ class InputView(
         }
     }
 
-    private fun applyVoiceStageUi(ui: VoiceInputUi, stage: VoiceEngineStage) {
+    private fun updateVoiceListeningStatus() {
+        if (!voiceActive || voiceCurrentStage != VoiceEngineStage.Listening) return
+        topBar.showInlineVoice(
+            status = formatVoiceListeningStatus(),
+            holding = voiceHoldActive,
+            inCancelZone = voiceInCancelZone
+        )
+    }
+
+    private fun applyVoiceStageUi(stage: VoiceEngineStage) {
         voiceCurrentStage = stage
         when (stage) {
             VoiceEngineStage.LoadingModel -> {
                 stopVoiceTimer()
-                ui.statusText.text = context.getString(R.string.voice_status_loading)
-                ui.waveform.setAnimating(true)
+                topBar.showInlineVoice(
+                    status = context.getString(R.string.voice_status_loading),
+                    holding = voiceHoldActive
+                )
+                topBar.voiceWaveform.setAnimating(true)
             }
             VoiceEngineStage.Listening -> {
-                ui.waveform.setAnimating(true)
-                ui.doneButton.isEnabled = true
-                ui.cancelButton.isEnabled = true
-                startVoiceTimer(ui)
-                updateVoiceListeningStatus(ui)
+                topBar.voiceWaveform.setAnimating(true)
+                startVoiceTimer()
+                updateVoiceListeningStatus()
             }
             VoiceEngineStage.Refining -> {
                 stopVoiceTimer()
-                ui.statusText.text = context.getString(R.string.voice_status_refining)
-                ui.waveform.setAnimating(false)
-                ui.doneButton.isEnabled = false
-                ui.cancelButton.isEnabled = false
+                topBar.voiceWaveform.setAnimating(false)
+                topBar.showInlineVoice(
+                    status = context.getString(R.string.voice_status_refining),
+                    holding = false,
+                    refining = true
+                )
             }
             VoiceEngineStage.Idle, VoiceEngineStage.Error -> {
                 stopVoiceTimer()
-                ui.waveform.setAnimating(false)
+                topBar.voiceWaveform.setAnimating(false)
             }
         }
     }
 
     private fun onVoiceHoldMove(dyPx: Float) {
-        val ui = voiceUi ?: return
-        if (!voiceHoldActive || voiceFinishing) return
+        if (!voiceActive || !voiceHoldActive || voiceFinishing) return
         val cancelThreshold = -dp(64f)
         val nowCancel = dyPx < cancelThreshold
         if (nowCancel != voiceInCancelZone) {
             voiceInCancelZone = nowCancel
-            InputFeedbacks.hapticFeedback(ui.root)
-            ui.setHoldMode(holding = true, inCancelZone = voiceInCancelZone)
-            if (voiceCurrentStage == VoiceEngineStage.Listening) {
-                updateVoiceListeningStatus(ui)
-            }
+            InputFeedbacks.hapticFeedback(this)
+            topBar.showInlineVoice(
+                status = if (voiceCurrentStage == VoiceEngineStage.Listening) {
+                    formatVoiceListeningStatus()
+                } else if (voiceInCancelZone) {
+                    context.getString(R.string.voice_release_to_cancel)
+                } else {
+                    context.getString(R.string.voice_status_loading)
+                },
+                holding = true,
+                inCancelZone = voiceInCancelZone
+            )
         }
     }
 
     private fun onVoiceHoldRelease(dyPx: Float, heldMs: Long, isSystemCancel: Boolean) {
-        val ui = voiceUi
-        if (!voiceHoldActive || voiceFinishing) return
+        if (!voiceActive || !voiceHoldActive || voiceFinishing) return
         voiceHoldActive = false
         voiceHoldPointerId = MotionEvent.INVALID_POINTER_ID
         val cancelThreshold = -dp(64f)
         if (isSystemCancel || dyPx < cancelThreshold || voiceInCancelZone) {
             cancelVoiceIfRunning()
-            showPanel(ActivePanel.KEYBOARD)
             return
         }
         val speechDetected = voiceHasSpeech || (voiceSessionId > 0L && LocalVoiceEngine.hasSpeechEnergy(voiceSessionId))
         if ((heldMs < VOICE_QUICK_RELEASE_LOCK_MS || voiceSessionId <= 0L) && !speechDetected) {
-            // Quick release before speaking (or while model is still initializing): switch to hands-free mode
+            // Quick release before speaking (or while model is loading): stay inline in hands-free mode
             voiceInCancelZone = false
-            if (ui != null) {
-                InputFeedbacks.hapticFeedback(ui.root)
-                ui.setHoldMode(holding = false)
-                if (voiceCurrentStage == VoiceEngineStage.Listening) {
-                    updateVoiceListeningStatus(ui)
-                }
-            }
+            InputFeedbacks.hapticFeedback(this)
+            topBar.showInlineVoice(
+                status = if (voiceCurrentStage == VoiceEngineStage.Listening) {
+                    formatVoiceListeningStatus()
+                } else {
+                    context.getString(R.string.voice_status_loading)
+                },
+                holding = false,
+                inCancelZone = false
+            )
             return
         }
-        // Released after speaking -> immediately stop & trigger Pass 2 SenseVoice refine + commit!
+        // Released after speaking -> immediately trigger Pass 2 SenseVoice refine & replace composing text!
         finishVoiceAndCommit()
     }
 
-    private fun finishVoiceAndCommit() {
-        val ui = voiceUi ?: return
-        if (voiceFinishing) return
-        val sid = voiceSessionId
-        if (sid <= 0L) {
-            if (voiceLoadJob?.isActive == true) {
-                voicePendingFinishAfterLoad = true
-            } else {
-                cancelVoiceIfRunning()
-                showPanel(ActivePanel.KEYBOARD)
-            }
-            return
-        }
-        voiceFinishing = true
-        voiceHoldActive = false
-        stopVoiceTimer()
-        ui.doneButton.isEnabled = false
-        ui.cancelButton.isEnabled = false
-        scope.launch {
-            val res = withContext(Dispatchers.Default) {
-                LocalVoiceEngine.finishSession(sid)
-            }
-            voiceSessionId = -1L
-            if (voiceUi === ui) {
-                val text = res?.finalText.orEmpty()
-                if (text.isNotBlank()) {
-                    service.commitText(text)
-                    if (!sensitiveField) {
-                        val clause = SurroundingContextExtractor.extract(text)
-                        if (clause.isNotEmpty()) {
-                            NonaEngineManager.setSurroundingContext(clause)
-                        }
-                    }
-                }
-                voiceFinishing = false
-                voiceUi = null
-                showPanel(ActivePanel.KEYBOARD)
-            }
-        }
-    }
-
-    private fun cancelVoiceIfRunning() {
+    /**
+     * Finalize live partial text immediately when the user starts typing manually during hands-free voice.
+     */
+    private fun finalizeVoiceImmediatelyForTyping() {
+        if (!voiceActive) return
+        val hadDraft = voiceComposingWritten
+        voiceActive = false
         voiceHoldActive = false
         voiceHoldPointerId = MotionEvent.INVALID_POINTER_ID
         voiceInCancelZone = false
         voicePendingFinishAfterLoad = false
         voiceFinishing = false
+        voiceComposingWritten = false
         voiceLoadJob?.cancel()
         voiceLoadJob = null
         stopVoiceTimer()
@@ -1205,7 +1235,83 @@ class InputView(
             voiceSessionId = -1L
             LocalVoiceEngine.cancelSession(sid)
         }
+        if (hadDraft) {
+            service.finishComposingText()
+        }
+        topBar.hideInlineVoice(lastSnapshot.candidates.isNotEmpty())
+    }
+
+    private fun finishVoiceAndCommit() {
+        if (!voiceActive || voiceFinishing) return
+        val sid = voiceSessionId
+        if (sid <= 0L) {
+            if (voiceLoadJob?.isActive == true) {
+                voicePendingFinishAfterLoad = true
+            } else {
+                cancelVoiceIfRunning()
+            }
+            return
+        }
+        voiceFinishing = true
+        voiceHoldActive = false
+        stopVoiceTimer()
+        topBar.voiceWaveform.setAnimating(false)
+        topBar.showInlineVoice(
+            status = context.getString(R.string.voice_status_refining),
+            holding = false,
+            refining = true
+        )
+        scope.launch {
+            val res = withContext(Dispatchers.Default) {
+                LocalVoiceEngine.finishSession(sid)
+            }
+            voiceSessionId = -1L
+            if (voiceActive) {
+                val text = res?.finalText.orEmpty()
+                if (text.isNotBlank()) {
+                    // Atomically replaces the live setComposingText draft with Pass 2 refined + punctuated text
+                    service.commitText(text)
+                    if (!sensitiveField) {
+                        val clause = SurroundingContextExtractor.extract(text)
+                        if (clause.isNotEmpty()) {
+                            NonaEngineManager.setSurroundingContext(clause)
+                        }
+                    }
+                } else if (voiceComposingWritten) {
+                    service.setComposingText("")
+                    service.finishComposingText()
+                }
+                voiceComposingWritten = false
+                voiceFinishing = false
+                voiceActive = false
+                topBar.hideInlineVoice(lastSnapshot.candidates.isNotEmpty())
+            }
+        }
+    }
+
+    private fun cancelVoiceIfRunning() {
+        val hadDraft = voiceComposingWritten
+        voiceActive = false
+        voiceHoldActive = false
+        voiceHoldPointerId = MotionEvent.INVALID_POINTER_ID
+        voiceInCancelZone = false
+        voicePendingFinishAfterLoad = false
+        voiceFinishing = false
+        voiceComposingWritten = false
+        voiceLoadJob?.cancel()
+        voiceLoadJob = null
+        stopVoiceTimer()
+        val sid = voiceSessionId
+        if (sid > 0L) {
+            voiceSessionId = -1L
+            LocalVoiceEngine.cancelSession(sid)
+        }
+        if (hadDraft) {
+            service.setComposingText("")
+            service.finishComposingText()
+        }
         voiceUi = null
+        topBar.hideInlineVoice(lastSnapshot.candidates.isNotEmpty())
     }
 
     companion object {

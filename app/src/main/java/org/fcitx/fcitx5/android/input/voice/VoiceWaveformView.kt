@@ -12,10 +12,14 @@ import splitties.dimensions.dp
 import kotlin.math.abs
 import kotlin.math.sin
 
-class VoiceWaveformView(context: Context) : View(context) {
+class VoiceWaveformView @JvmOverloads constructor(
+    context: Context,
+    private val barCount: Int = 15,
+    barWidthDp: Float = 4f,
+    barGapDp: Float = 5f
+) : View(context) {
 
-    private val barCount = 15
-    private val barHeights = FloatArray(barCount) { 0.14f }
+    private val barHeights = FloatArray(barCount) { 0.18f }
     private var targetLevel = 0f
     private var phase = 0f
     private var active = false
@@ -24,15 +28,15 @@ class VoiceWaveformView(context: Context) : View(context) {
         style = Paint.Style.FILL
     }
     private val barRect = RectF()
-    private val barWidthPx = dp(4f)
-    private val barGapPx = dp(5f)
-    private val cornerRadiusPx = dp(2f)
+    private val barWidthPx = dp(barWidthDp)
+    private val barGapPx = dp(barGapDp)
+    private val cornerRadiusPx = dp(barWidthDp * 0.5f)
 
     private val tickRunnable = object : Runnable {
         override fun run() {
             if (!active) return
             phase += 0.28f
-            val center = (barCount - 1) / 2f
+            val center = ((barCount - 1) / 2f).coerceAtLeast(1f)
             for (i in 0 until barCount) {
                 val distNorm = abs(i - center) / center // 0 at center, 1 at edge
                 val envelope = 1f - 0.68f * distNorm * distNorm

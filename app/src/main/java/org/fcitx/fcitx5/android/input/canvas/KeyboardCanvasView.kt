@@ -1116,6 +1116,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
     }
 
+    fun clearPressedState() {
+        cancelAllPointers()
+        invalidate()
+    }
+
     override fun onDetachedFromWindow() {
         cancelAllPointers()
         super.onDetachedFromWindow()

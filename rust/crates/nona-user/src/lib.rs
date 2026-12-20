@@ -73,6 +73,8 @@ pub struct UserStore {
     user_words: FxHashMap<(Vec<SyllableId>, String), String>,
     /// Index: syllable sequence -> words in `user_words`.
     user_by_syls: FxHashMap<Vec<SyllableId>, Vec<String>>,
+    /// Prefix set of syllable sequences in `user_words` (enables fast multi-syllable stepping in all modes).
+    user_syl_prefixes: FxHashSet<Vec<SyllableId>>,
     /// Index: T9 digits -> `(syllables, word)` in `user_words`.
     user_by_t9: FxHashMap<String, Vec<(Vec<SyllableId>, String)>>,
 
@@ -97,8 +99,10 @@ pub struct UserStore {
     /// Revision counter for hotword caching & WAL compaction tracking.
     revision: u64,
     hotwords_cache_rev: u64,
+    hotwords_cache_max_req: usize,
     hotwords_cache: Vec<String>,
     wal_ops_since_compact: usize,
+    needs_compact: bool,
 }
 
 impl Default for UserStore {
@@ -113,6 +117,7 @@ impl UserStore {
             dir: None,
             user_words: FxHashMap::default(),
             user_by_syls: FxHashMap::default(),
+            user_syl_prefixes: FxHashSet::default(),
             user_by_t9: FxHashMap::default(),
             history_ring: VecDeque::new(),
             unigram_freq: FxHashMap::default(),
@@ -125,8 +130,10 @@ impl UserStore {
             custom_t9_dirty: true,
             revision: 1,
             hotwords_cache_rev: 0,
+            hotwords_cache_max_req: 0,
             hotwords_cache: Vec::new(),
             wal_ops_since_compact: 0,
+            needs_compact: false,
         }
     }
 
@@ -182,6 +189,9 @@ impl UserStore {
             t9.push_str(&pinyin_to_t9_digits(&s.to_pinyin_string()));
         }
         self.user_words.insert(key, canon_py.clone());
+        for prefix_len in 1..=syls.len() {
+            self.user_syl_prefixes.insert(syls[..prefix_len].to_vec());
+        }
         self.user_by_syls.entry(syls.clone()).or_default().push(word.clone());
         self.user_by_t9.entry(t9).or_default().push((syls, word.clone()));
         self.word_pinyin_hint.entry(word).or_insert(canon_py);
@@ -197,6 +207,7 @@ impl UserStore {
             return;
         }
         let mut words = Vec::with_capacity(segments.len());
+        let mut coined_wal_lines: Vec<String> = Vec::new();
         for (word, py, is_coined) in segments {
             if word.is_empty() || word.chars().any(|c| c == '\t' || c == '\n' || c == '\r') {
                 continue;
@@ -209,8 +220,12 @@ impl UserStore {
                         .map(|s| s.to_pinyin_string())
                         .collect::<Vec<_>>()
                         .join("'");
+                    let is_new = !self.user_words.contains_key(&(syls.clone(), word.clone()));
                     self.insert_user_word_mem(syls, canon_py.clone(), word.clone());
                     self.record_learning_timestamp(&canon_py, word, now_ms, existed_before);
+                    if is_new {
+                        coined_wal_lines.push(format!("U\t{canon_py}\t{word}\t{now_ms}"));
+                    }
                 }
             } else if !py.is_empty() {
                 self.word_pinyin_hint.insert(word.clone(), py.clone());
@@ -220,6 +235,9 @@ impl UserStore {
         }
         if words.is_empty() {
             return;
+        }
+        for wal_line in coined_wal_lines {
+            let _ = self.append_wal_line(&wal_line);
         }
         self.add_history_sentence_mem(words.clone());
         let joined = words.join(" ");
@@ -316,7 +334,7 @@ impl UserStore {
     }
 
     /// Forget all occurrences of `word` from `HistoryBigram` and clean matching `learning_log`.
-    pub fn forget_history_word(&mut self, word: &str) -> bool {
+    fn forget_history_word_mem(&mut self, word: &str) -> bool {
         let mut removed_any = false;
         let mut kept = VecDeque::with_capacity(self.history_ring.len());
         while let Some(sent) = self.history_ring.pop_front() {
@@ -329,6 +347,11 @@ impl UserStore {
         }
         self.history_ring = kept;
         self.learning_log.retain(|(_, w), _| w != word);
+        removed_any
+    }
+
+    pub fn forget_history_word(&mut self, word: &str) -> bool {
+        let removed_any = self.forget_history_word_mem(word);
         if removed_any {
             let _ = self.append_wal_line(&format!("F\t{word}"));
             self.bump_rev();
@@ -336,22 +359,12 @@ impl UserStore {
         removed_any
     }
 
-    /// Remove a personal word from `UserDict` AND forget its history.
-    pub fn remove_user_word(&mut self, pinyin: &str, word: &str) -> bool {
+    fn remove_user_word_mem(&mut self, pinyin: &str, word: &str) -> bool {
         let mut removed = false;
         if let Some(syls) = encode_pinyin_sequence(pinyin) {
             if self.user_words.remove(&(syls.clone(), word.to_string())).is_some() {
                 removed = true;
-                if let Some(v) = self.user_by_syls.get_mut(&syls) {
-                    v.retain(|w| w != word);
-                }
-                let mut t9 = String::new();
-                for &s in &syls {
-                    t9.push_str(&pinyin_to_t9_digits(&s.to_pinyin_string()));
-                }
-                if let Some(v) = self.user_by_t9.get_mut(&t9) {
-                    v.retain(|(s, w)| !(s == &syls && w == word));
-                }
+                self.rebuild_user_indices();
             }
         } else {
             let before = self.user_words.len();
@@ -361,12 +374,18 @@ impl UserStore {
                 self.rebuild_user_indices();
             }
         }
-        let forgot = self.forget_history_word(word);
-        if removed || forgot {
+        let forgot = self.forget_history_word_mem(word);
+        removed || forgot
+    }
+
+    /// Remove a personal word from `UserDict` AND forget its history.
+    pub fn remove_user_word(&mut self, pinyin: &str, word: &str) -> bool {
+        let changed = self.remove_user_word_mem(pinyin, word);
+        if changed {
             let _ = self.append_wal_line(&format!("D\t{pinyin}\t{word}"));
             self.bump_rev();
         }
-        removed || forgot
+        changed
     }
 
     /// Clear recent learning entries whose `first_ms >= cutoff_ms` (preserving pre-existing lifetime words where `first_ms == 0`).
@@ -394,10 +413,12 @@ impl UserStore {
             .collect();
         self.user_words.clear();
         self.user_by_syls.clear();
+        self.user_syl_prefixes.clear();
         self.user_by_t9.clear();
         for w in coined {
-            self.forget_history_word(&w);
+            self.forget_history_word_mem(&w);
         }
+        self.needs_compact = true;
         let _ = self.compact_snapshot();
         self.bump_rev();
     }
@@ -408,14 +429,19 @@ impl UserStore {
         self.unigram_total = 0;
         self.bigram_freq.clear();
         self.learning_log.clear();
+        self.needs_compact = true;
         let _ = self.compact_snapshot();
         self.bump_rev();
     }
 
     fn rebuild_user_indices(&mut self) {
         self.user_by_syls.clear();
+        self.user_syl_prefixes.clear();
         self.user_by_t9.clear();
         for (syls, word) in self.user_words.keys() {
+            for prefix_len in 1..=syls.len() {
+                self.user_syl_prefixes.insert(syls[..prefix_len].to_vec());
+            }
             self.user_by_syls.entry(syls.clone()).or_default().push(word.clone());
             let mut t9 = String::new();
             for &s in syls {
@@ -461,6 +487,18 @@ impl UserStore {
         (delta.round() as i32).clamp(0, 4500)
     }
 
+    /// Check whether any personal word exists.
+    #[inline]
+    pub fn has_user_words(&self) -> bool {
+        !self.user_words.is_empty()
+    }
+
+    /// Check whether `prefix` is a valid syllable prefix of at least one personal word.
+    #[inline]
+    pub fn has_user_syllable_prefix(&self, prefix: &[SyllableId]) -> bool {
+        self.user_syl_prefixes.contains(prefix)
+    }
+
     /// Lookup personal words matching exact syllable sequence.
     pub fn lookup_user_syllables(&self, syls: &[SyllableId]) -> &[String] {
         self.user_by_syls.get(syls).map(|v| v.as_slice()).unwrap_or(&[])
@@ -473,7 +511,22 @@ impl UserStore {
 
     /// Custom phrases management (lazy T9 index rebuilt only on T9 query).
     pub fn set_custom_phrases(&mut self, phrases: Vec<CustomPhrase>) {
-        self.custom_phrases = phrases;
+        self.custom_phrases = phrases
+            .into_iter()
+            .filter_map(|mut p| {
+                p.key = p
+                    .key
+                    .chars()
+                    .filter(|c| !c.is_whitespace() && *c != '\t' && *c != '\n' && *c != '\r')
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if p.key.is_empty() || p.value.is_empty() {
+                    None
+                } else {
+                    Some(p)
+                }
+            })
+            .collect();
         self.custom_t9_dirty = true;
         self.bump_rev();
         let _ = self.save_custom_phrases();
@@ -487,7 +540,7 @@ impl UserStore {
         let mut out: Vec<&CustomPhrase> = self
             .custom_phrases
             .iter()
-            .filter(|p| p.enabled && p.key == key)
+            .filter(|p| p.enabled && p.key.eq_ignore_ascii_case(key))
             .collect();
         out.sort_by_key(|p| p.order);
         out
@@ -607,7 +660,7 @@ impl UserStore {
 
     /// Export prioritized hotword phrases for offline ASR (`sherpa-onnx`), cached by `revision`.
     pub fn export_voice_hotwords(&mut self, max_count: usize) -> &[String] {
-        if self.hotwords_cache_rev == self.revision && self.hotwords_cache.len() <= max_count {
+        if self.hotwords_cache_rev == self.revision && self.hotwords_cache_max_req == max_count {
             return &self.hotwords_cache;
         }
         let mut seen = FxHashSet::default();
@@ -638,6 +691,7 @@ impl UserStore {
         }
         self.hotwords_cache = out;
         self.hotwords_cache_rev = self.revision;
+        self.hotwords_cache_max_req = max_count;
         &self.hotwords_cache
     }
 
@@ -663,10 +717,14 @@ impl UserStore {
     }
 
     /// Compact in-memory state into atomic snapshot files and truncate `user.wal` (called on `onFinishInputView`).
+    /// No-op when no mutations occurred since last compaction.
     pub fn compact_snapshot(&mut self) -> Result<(), UserError> {
         let Some(ref dir) = self.dir else {
             return Ok(());
         };
+        if self.wal_ops_since_compact == 0 && !self.needs_compact {
+            return Ok(());
+        }
         let snap_tmp = dir.join("user.snap.tmp");
         let snap_final = dir.join("user.snap");
         let mut opts = OpenOptions::new();
@@ -699,6 +757,7 @@ impl UserStore {
             let _ = std::fs::remove_file(&wal_path);
         }
         self.wal_ops_since_compact = 0;
+        self.needs_compact = false;
         self.save_custom_phrases()?;
         Ok(())
     }
@@ -709,8 +768,15 @@ impl UserStore {
         };
         let tmp = dir.join("custom_phrases.tsv.tmp");
         let final_p = dir.join("custom_phrases.tsv");
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
         {
-            let mut f = File::create(&tmp)?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        {
+            let mut f = opts.open(&tmp)?;
             for p in &self.custom_phrases {
                 let en = if p.enabled { 1 } else { 0 };
                 let val = p.value.replace('\n', "\\n").replace('\t', " ");
@@ -752,6 +818,11 @@ impl UserStore {
                             (cols.next(), cols.next(), cols.next(), cols.next())
                         {
                             if let (Ok(first_ms), Ok(last_ms)) = (f_ms.parse(), l_ms.parse()) {
+                                if !py.is_empty() {
+                                    self.word_pinyin_hint
+                                        .entry(w.to_string())
+                                        .or_insert_with(|| py.to_string());
+                                }
                                 self.learning_log.insert(
                                     (py.to_string(), w.to_string()),
                                     LearningRecord {
@@ -823,12 +894,12 @@ impl UserStore {
                 }
                 Some("F") => {
                     if let Some(w) = cols.next() {
-                        let _ = self.forget_history_word(w);
+                        let _ = self.forget_history_word_mem(w);
                     }
                 }
                 Some("D") => {
                     if let (Some(py), Some(w)) = (cols.next(), cols.next()) {
-                        let _ = self.remove_user_word(py, w);
+                        let _ = self.remove_user_word_mem(py, w);
                     }
                 }
                 _ => {}

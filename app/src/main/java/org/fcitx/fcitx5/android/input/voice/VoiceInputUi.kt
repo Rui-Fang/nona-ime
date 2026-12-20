@@ -50,23 +50,36 @@ class VoiceInputUi(
     private val keyBorderStroke = ThemeManager.prefs.keyBorderStroke.getValue()
     private val buttonShadowV = if (keyBorder && !keyBorderStroke) ctx.dp(1) else 0
     private val buttonRadius =
-        ctx.dp(ThemeManager.prefs.keyRadius.getValue().toFloat().coerceIn(5f, 12f))
+        ctx.dp(ThemeManager.prefs.keyRadius.getValue().toFloat().coerceIn(8f, 14f))
 
     val statusText: TextView = textView {
-        textSize = 13f
+        textSize = 12.5f
         setTextColor(theme.altKeyTextColor)
         gravity = Gravity.CENTER
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = ctx.dp(12).toFloat()
+            setColor(theme.altKeyBackgroundColor)
+        }
+        horizontalPadding = dp(12)
+        verticalPadding = dp(4)
     }
 
     val previewText: TextView = textView {
-        textSize = 17f
+        textSize = 16.5f
         setTextColor(theme.keyTextColor)
         gravity = Gravity.CENTER
-        maxLines = 4
+        maxLines = 3
         ellipsize = TextUtils.TruncateAt.START
         horizontalPadding = dp(16)
+        verticalPadding = dp(10)
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = buttonRadius
+            setColor(theme.keyBackgroundColor)
+        }
     }
 
     val waveform: VoiceWaveformView = view(::VoiceWaveformView) {
@@ -148,34 +161,35 @@ class VoiceInputUi(
     }
 
     override val root = constraintLayout {
-        if (!keyBorder) {
-            backgroundColor = theme.barColor
+        if (theme !is Theme.Custom) {
+            backgroundColor = if (keyBorder) theme.backgroundColor else theme.keyboardColor
         }
-        add(statusText, lParams(matchParent, wrapContent) {
+        add(statusText, lParams(wrapContent, wrapContent) {
             topOfParent(dp(10))
+            centerHorizontally()
+        })
+        add(previewText, lParams(matchParent, 0) {
+            below(statusText, dp(8))
+            above(waveform, dp(6))
             centerHorizontally()
             horizontalMargin = dp(16)
         })
-        add(previewText, lParams(matchParent, 0) {
-            below(statusText, dp(4))
-            above(waveform, dp(4))
-            centerHorizontally()
-        })
-        add(waveform, lParams(matchParent, dp(42)) {
+        add(waveform, lParams(matchParent, dp(36)) {
             above(handsFreeBar, dp(10))
             centerHorizontally()
+            horizontalMargin = dp(20)
         })
         add(holdHintPill, lParams(wrapContent, wrapContent) {
             bottomOfParent(dp(14))
             centerHorizontally()
         })
-        add(handsFreeBar, lParams(matchParent, dp(46)) {
-            bottomOfParent(dp(12))
+        add(handsFreeBar, lParams(matchParent, dp(42)) {
+            bottomOfParent(dp(10))
             centerHorizontally()
             horizontalMargin = dp(16)
         })
-        add(missingModelBar, lParams(matchParent, dp(46)) {
-            bottomOfParent(dp(12))
+        add(missingModelBar, lParams(matchParent, dp(42)) {
+            bottomOfParent(dp(10))
             centerHorizontally()
             horizontalMargin = dp(16)
         })

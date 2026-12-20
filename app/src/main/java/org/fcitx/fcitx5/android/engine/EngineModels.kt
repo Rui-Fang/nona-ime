@@ -39,6 +39,34 @@ enum class OpenCcModeOption(
         get() = this == S2T || this == S2TW || this == S2TWP || this == S2HK
 }
 
+enum class TraditionalVariantOption(
+    @StringRes override val stringRes: Int
+) : ManagedPreferenceEnum {
+    S2T(R.string.opencc_s2t),
+    S2TW(R.string.opencc_s2tw),
+    S2TWP(R.string.opencc_s2twp),
+    S2HK(R.string.opencc_s2hk);
+
+    fun toOpenCcMode(): OpenCcModeOption = when (this) {
+        S2T -> OpenCcModeOption.S2T
+        S2TW -> OpenCcModeOption.S2TW
+        S2TWP -> OpenCcModeOption.S2TWP
+        S2HK -> OpenCcModeOption.S2HK
+    }
+}
+
+enum class SimplifiedVariantOption(
+    @StringRes override val stringRes: Int
+) : ManagedPreferenceEnum {
+    Off(R.string.opencc_off),
+    T2S(R.string.opencc_t2s);
+
+    fun toOpenCcMode(): OpenCcModeOption = when (this) {
+        Off -> OpenCcModeOption.Off
+        T2S -> OpenCcModeOption.T2S
+    }
+}
+
 data class PreeditSpan(
     val text: String,
     val locked: Boolean
@@ -57,12 +85,13 @@ data class EngineCandidate(
     val source: Int
 ) {
     companion object {
-        const val SOURCE_DECODER = 0
-        const val SOURCE_CUSTOM_PHRASE = 1
-        const val SOURCE_T9_ENGLISH = 2
-        const val SOURCE_ENGLISH_COMP = 3
+        const val SOURCE_SENTENCE = 0
+        const val SOURCE_PREFIX_WORD = 1
+        const val SOURCE_CUSTOM_PHRASE = 2
+        const val SOURCE_MIXED_ENGLISH = 3
         const val SOURCE_CHAIZI = 4
-        const val SOURCE_PREDICTION = 5
+        const val SOURCE_ENGLISH_WORD = 5
+        const val SOURCE_PREDICTION = 6
     }
 }
 

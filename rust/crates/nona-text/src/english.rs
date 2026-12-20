@@ -103,7 +103,9 @@ impl EnglishTable {
             }
         }
 
-        let mut matches: Vec<(&str, u16, bool)> = Vec::new();
+        let mut matches: Vec<(&str, u16, u8)> = Vec::new();
+        // tier: 3 = exact match, 2 = prefix match, 1 = adjacent/transposition DL-1, 0 = other DL-1
+        let mut has_exact = false;
         for idx in lo..self.en_count {
             let o = HEADER_SIZE + idx * 12;
             let w_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
@@ -114,13 +116,58 @@ impl EnglishTable {
             }
             let freq = u16::from_le_bytes([r[o + 6], r[o + 7]]);
             if let Ok(s) = std::str::from_utf8(w) {
-                matches.push((s, freq, w.len() == q.len()));
-            }
-            if matches.len() >= 256 {
-                break;
+                let exact = w.len() == q.len();
+                if exact {
+                    has_exact = true;
+                }
+                matches.push((s, freq, if exact { 3 } else { 2 }));
             }
         }
-        // Sort exact matches first, then descending frequency
+
+        // Fast Damerau-Levenshtein-1 typo correction when input >= 3 chars and not an exact known word
+        // (or when prefix matches are sparse), prioritizing QWERTY-adjacent substitutions & transpositions.
+        if q.len() >= 3 && (!has_exact || matches.len() < 4) {
+            let qlen = q.len();
+            let mut fuzzy_hits: Vec<(&str, u16, u8)> = Vec::new();
+            for idx in 0..self.en_count {
+                let o = HEADER_SIZE + idx * 12;
+                let w_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
+                if w_len < 2 || w_len.abs_diff(qlen) > 1 {
+                    continue;
+                }
+                let w_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
+                let w = &r[str_base + w_off..str_base + w_off + w_len];
+                if let Some(kind) = damerau_levenshtein_1_lower(w, q) {
+                    if kind == 0 {
+                        continue; // exact match already handled above
+                    }
+                    let freq = u16::from_le_bytes([r[o + 6], r[o + 7]]);
+                    if freq < 5 {
+                        continue;
+                    }
+                    if let Ok(s) = std::str::from_utf8(w) {
+                        // Promote high-frequency transposition/QWERTY-adjacent corrections (e.g. "teh" -> "the")
+                        // above rare prefix words when the input itself is not an exact dictionary word.
+                        let tier = if !has_exact && kind == 2 && freq >= 2000 {
+                            3
+                        } else if kind == 2 {
+                            1
+                        } else {
+                            0
+                        };
+                        fuzzy_hits.push((s, freq, tier));
+                    }
+                }
+            }
+            fuzzy_hits.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+            for hit in fuzzy_hits.into_iter().take(6) {
+                if !matches.iter().any(|(existing, _, _)| existing.eq_ignore_ascii_case(hit.0)) {
+                    matches.push(hit);
+                }
+            }
+        }
+
+        // Sort: exact match first, then prefix matches (by freq), then DL-1 typo corrections (by tier, freq)
         matches.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
 
         let all_upper = prefix.len() > 1 && prefix.bytes().all(|b| !b.is_ascii_lowercase());
@@ -322,4 +369,144 @@ fn starts_with_ascii_lower(a: &[u8], prefix_lower: &[u8]) -> bool {
     a.iter()
         .zip(prefix_lower.iter())
         .all(|(&x, &y)| x.to_ascii_lowercase() == y)
+}
+
+/// Returns:
+/// - `Some(0)` if exact case-insensitive match
+/// - `Some(2)` if distance-1 transposition or QWERTY-adjacent substitution
+/// - `Some(1)` if other distance-1 edit (insertion / deletion / non-adjacent substitution)
+/// - `None` if edit distance > 1
+#[inline]
+fn damerau_levenshtein_1_lower(cand: &[u8], q_lower: &[u8]) -> Option<u8> {
+    let cl = cand.len();
+    let ql = q_lower.len();
+    if cl == ql {
+        let mut diff_idx: Option<usize> = None;
+        for i in 0..cl {
+            let cb = cand[i].to_ascii_lowercase();
+            let qb = q_lower[i];
+            if cb != qb {
+                if let Some(first) = diff_idx {
+                    // Check adjacent transposition at (first, i)
+                    if i == first + 1
+                        && cand[first].to_ascii_lowercase() == qb
+                        && cb == q_lower[first]
+                    {
+                        // Verify rest of string matches
+                        for j in (i + 1)..cl {
+                            if cand[j].to_ascii_lowercase() != q_lower[j] {
+                                return None;
+                            }
+                        }
+                        return Some(2);
+                    }
+                    return None;
+                }
+                diff_idx = Some(i);
+            }
+        }
+        match diff_idx {
+            None => Some(0),
+            Some(i) => {
+                let a = cand[i].to_ascii_lowercase();
+                let b = q_lower[i];
+                Some(if is_qwerty_adjacent(a, b) { 2 } else { 1 })
+            }
+        }
+    } else if cl + 1 == ql {
+        // q has 1 extra char (user hit an extra key, e.g. "helllo" -> "hello")
+        let mut i = 0;
+        let mut j = 0;
+        let mut skipped = false;
+        while i < cl && j < ql {
+            if cand[i].to_ascii_lowercase() == q_lower[j] {
+                i += 1;
+                j += 1;
+            } else if !skipped {
+                skipped = true;
+                j += 1;
+            } else {
+                return None;
+            }
+        }
+        Some(1)
+    } else if cl == ql + 1 {
+        // q is missing 1 char (e.g. "helo" -> "hello")
+        let mut i = 0;
+        let mut j = 0;
+        let mut skipped = false;
+        while i < cl && j < ql {
+            if cand[i].to_ascii_lowercase() == q_lower[j] {
+                i += 1;
+                j += 1;
+            } else if !skipped {
+                skipped = true;
+                i += 1;
+            } else {
+                return None;
+            }
+        }
+        Some(1)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn qwerty_pos(b: u8) -> Option<(i8, i8)> {
+    Some(match b {
+        b'q' => (0, 0), b'w' => (1, 0), b'e' => (2, 0), b'r' => (3, 0), b't' => (4, 0),
+        b'y' => (5, 0), b'u' => (6, 0), b'i' => (7, 0), b'o' => (8, 0), b'p' => (9, 0),
+        b'a' => (0, 1), b's' => (1, 1), b'd' => (2, 1), b'f' => (3, 1), b'g' => (4, 1),
+        b'h' => (5, 1), b'j' => (6, 1), b'k' => (7, 1), b'l' => (8, 1),
+        b'z' => (1, 2), b'x' => (2, 2), b'c' => (3, 2), b'v' => (4, 2), b'b' => (5, 2),
+        b'n' => (6, 2), b'm' => (7, 2),
+        _ => return None,
+    })
+}
+
+#[inline]
+fn is_qwerty_adjacent(a: u8, b: u8) -> bool {
+    match (qwerty_pos(a), qwerty_pos(b)) {
+        (Some((x1, y1)), Some((x2, y2))) => (x1 - x2).abs() <= 1 && (y1 - y2).abs() <= 1,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_english_prefix_and_typo_correction() {
+        let dir = std::env::temp_dir().join("nona_en_typo_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let en_txt = dir.join("en.txt");
+        let t9_txt = dir.join("t9.txt");
+        let out = dir.join("en.ntab");
+        // Include 300+ 't' words before "the" to verify the old 256-entry cap is gone
+        let mut lines = String::new();
+        for i in 0..300 {
+            lines.push_str(&format!("10 ta{:03}\n", i));
+        }
+        lines.push_str("60000 the\n50000 to\n45000 that\n40000 hello\n30000 world\n25000 thanks\n");
+        std::fs::write(&en_txt, &lines).unwrap();
+        std::fs::write(&t9_txt, "PPT\n").unwrap();
+        EnglishTable::compile(&en_txt, &t9_txt, &out, 1000).unwrap();
+        let tbl = EnglishTable::from_file(&out).unwrap();
+
+        let t_hits = tbl.complete_prefix("t", 5);
+        assert_eq!(t_hits.first().map(|s| s.as_str()), Some("the"));
+
+        let teh_hits = tbl.complete_prefix("teh", 5);
+        assert!(teh_hits.iter().any(|w| w == "the"), "expected 'the' for 'teh', got {:?}", teh_hits);
+
+        let helo_hits = tbl.complete_prefix("helo", 5);
+        assert!(helo_hits.iter().any(|w| w == "hello"), "expected 'hello' for 'helo', got {:?}", helo_hits);
+
+        let hellp_hits = tbl.complete_prefix("hellp", 5);
+        assert!(hellp_hits.iter().any(|w| w == "hello"), "expected 'hello' for 'hellp', got {:?}", hellp_hits);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

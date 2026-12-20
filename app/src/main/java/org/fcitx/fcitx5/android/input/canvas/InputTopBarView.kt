@@ -46,7 +46,13 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
     private var openCcMode: OpenCcModeOption = OpenCcModeOption.Off
     private var isExpanded = false
     private var panelTitle: String? = null
-    private var clipSuggestion: String? = null
+    private var clipSuggestionRaw: String? = null
+    private var clipSuggestionDisplay: String? = null
+    private val clipDismissRunnable = Runnable {
+        clipSuggestionRaw = null
+        clipSuggestionDisplay = null
+        rebuildIdleButtons()
+    }
 
     private val idleRow = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -100,9 +106,11 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         setPadding(dp(10), dp(4), dp(10), dp(4))
         visibility = GONE
         setOnClickListener {
-            val txt = clipSuggestion ?: return@setOnClickListener
+            val txt = clipSuggestionRaw ?: return@setOnClickListener
             InputFeedbacks.hapticFeedback(this)
-            clipSuggestion = null
+            removeCallbacks(clipDismissRunnable)
+            clipSuggestionRaw = null
+            clipSuggestionDisplay = null
             visibility = GONE
             listener?.onClipboardSuggestionClick(txt)
         }
@@ -185,8 +193,8 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         val items = AppPrefs.getInstance().keyboard.toolbarItems.getValue()
             .ifEmpty { ToolbarItem.DEFAULT_ITEMS }
 
-        if (!clipSuggestion.isNullOrEmpty()) {
-            clipChip.text = clipSuggestion
+        if (!clipSuggestionRaw.isNullOrEmpty()) {
+            clipChip.text = clipSuggestionDisplay ?: clipSuggestionRaw
             clipChip.visibility = VISIBLE
             idleRow.addView(
                 clipChip,
@@ -259,9 +267,23 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
             }
         }
 
-    fun showClipboardSuggestion(text: String?) {
-        clipSuggestion = text?.takeIf { it.isNotBlank() }
+    fun showClipboardSuggestion(rawText: String?, displayText: String? = rawText, timeoutSeconds: Int = 30) {
+        removeCallbacks(clipDismissRunnable)
+        clipSuggestionRaw = rawText?.takeIf { it.isNotBlank() }
+        clipSuggestionDisplay = displayText?.takeIf { it.isNotBlank() }
+        if (clipSuggestionRaw != null && timeoutSeconds > 0) {
+            postDelayed(clipDismissRunnable, timeoutSeconds * 1000L)
+        }
         rebuildIdleButtons()
+    }
+
+    fun clearClipboardSuggestion() {
+        removeCallbacks(clipDismissRunnable)
+        if (clipSuggestionRaw != null) {
+            clipSuggestionRaw = null
+            clipSuggestionDisplay = null
+            rebuildIdleButtons()
+        }
     }
 
     fun showCandidates(candidates: List<EngineCandidate>, expanded: Boolean) {

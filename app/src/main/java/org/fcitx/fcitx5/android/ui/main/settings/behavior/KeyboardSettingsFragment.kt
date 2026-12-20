@@ -4,6 +4,8 @@
  */
 package org.fcitx.fcitx5.android.ui.main.settings.behavior
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,6 +17,7 @@ import androidx.preference.PreferenceCategory
 import androidx.preference.PreferenceScreen
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.launch
+import org.fcitx.fcitx5.android.BuildConfig
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceFragment
@@ -33,6 +36,7 @@ class KeyboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
 
     private var toolbarPref: Preference? = null
     private var voiceStatusPref: Preference? = null
+    private var voiceQuickDeployPref: Preference? = null
     private var voiceImportPref: Preference? = null
     private var voiceClearPref: Preference? = null
 
@@ -97,14 +101,48 @@ class KeyboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
         )
     }
 
+    private fun openExternalUrl(url: String) {
+        val ctx = context ?: return
+        runCatching {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure {
+            ctx.toast(it.localizedMessage ?: "Cannot open browser")
+        }
+    }
+
+    private fun showQuickDeployVoiceDialog() {
+        val ctx = context ?: return
+        val items = arrayOf(
+            ctx.getString(R.string.voice_download_pass1),
+            ctx.getString(R.string.voice_download_pass2),
+            ctx.getString(R.string.voice_import_downloaded)
+        )
+        MaterialAlertDialogBuilder(ctx)
+            .setTitle(R.string.voice_quick_deploy_title)
+            .setMessage(R.string.voice_quick_deploy_body)
+            .setPositiveButton(R.string.voice_import_downloaded) { _, _ ->
+                launchVoiceZipPicker()
+            }
+            .setNeutralButton(R.string.voice_download_pass1) { _, _ ->
+                openExternalUrl(DEFAULT_VOICE_PASS1_URL)
+            }
+            .setNegativeButton(R.string.voice_download_pass2) { _, _ ->
+                openExternalUrl(DEFAULT_VOICE_PASS2_URL)
+            }
+            .show()
+    }
+
     private var voiceRefreshJob: kotlinx.coroutines.Job? = null
 
     private fun applyVoiceInventoryUi(
         ctx: android.content.Context,
         inv: org.fcitx.fcitx5.android.input.voice.VoiceModelInventory?
     ) {
-        val isLocal = keyboardPrefs.voiceInputEngine.getValue() == VoiceInputEngine.LocalOffline
+        val enabledInBuild = BuildConfig.VOICE_FEATURE_ENABLED
+        val isLocal = enabledInBuild && keyboardPrefs.voiceInputEngine.getValue() == VoiceInputEngine.LocalOffline
+        voiceStatusPref?.isVisible = enabledInBuild
         voiceStatusPref?.summary = LocalVoiceEngine.formatDetailedStatus(ctx, inv)
+        voiceQuickDeployPref?.isVisible = isLocal
         voiceImportPref?.isVisible = isLocal
         voiceClearPref?.isVisible = isLocal && (inv?.hasAnyModel == true)
     }
@@ -190,6 +228,19 @@ class KeyboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
         }
         voiceStatusPref = vStatusPref
         byKey[VOICE_STATUS_KEY] = vStatusPref
+
+        val vQuickDeployPref = Preference(ctx).apply {
+            key = VOICE_QUICK_DEPLOY_KEY
+            isIconSpaceReserved = false
+            isSingleLineTitle = false
+            setup(
+                title = ctx.getString(R.string.voice_quick_deploy_title),
+                summary = ctx.getString(R.string.voice_quick_deploy_summary),
+                onClick = { showQuickDeployVoiceDialog() }
+            )
+        }
+        voiceQuickDeployPref = vQuickDeployPref
+        byKey[VOICE_QUICK_DEPLOY_KEY] = vQuickDeployPref
 
         val vImportPref = Preference(ctx).apply {
             key = VOICE_IMPORT_KEY
@@ -284,19 +335,35 @@ class KeyboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
             )
         )
 
-        addGroup(
-            R.string.settings_cat_voice,
+        if (BuildConfig.VOICE_FEATURE_ENABLED) {
+            addGroup(
+                R.string.settings_cat_voice,
+                listOf(
+                    kb.voiceInputEngine.key,
+                    kb.voiceTwoPassRefine.key,
+                    kb.voiceHotwordsEnabled.key,
+                    kb.voiceIdleUnloadMinutes.key,
+                    VOICE_STATUS_KEY,
+                    VOICE_QUICK_DEPLOY_KEY,
+                    VOICE_IMPORT_KEY,
+                    VOICE_CLEAR_KEY,
+                    kb.preferredVoiceInput.key
+                )
+            )
+        } else {
+            // Lite flavor: hide bundled offline ASR controls and only expose system voice IME selector
             listOf(
                 kb.voiceInputEngine.key,
                 kb.voiceTwoPassRefine.key,
                 kb.voiceHotwordsEnabled.key,
                 kb.voiceIdleUnloadMinutes.key,
                 VOICE_STATUS_KEY,
+                VOICE_QUICK_DEPLOY_KEY,
                 VOICE_IMPORT_KEY,
-                VOICE_CLEAR_KEY,
-                kb.preferredVoiceInput.key
-            )
-        )
+                VOICE_CLEAR_KEY
+            ).forEach { byKey.remove(it) }
+            addGroup(R.string.settings_cat_voice, listOf(kb.preferredVoiceInput.key))
+        }
 
         addGroup(
             R.string.settings_cat_toolbar_size,
@@ -354,6 +421,7 @@ class KeyboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
         keyboardPrefs.unregisterOnChangeListener(voicePrefListener)
         toolbarPref = null
         voiceStatusPref = null
+        voiceQuickDeployPref = null
         voiceImportPref = null
         voiceClearPref = null
         super.onDestroyView()
@@ -362,7 +430,12 @@ class KeyboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
     companion object {
         private const val TOOLBAR_PREF_KEY = "toolbar_customization"
         private const val VOICE_STATUS_KEY = "voice_model_status"
+        private const val VOICE_QUICK_DEPLOY_KEY = "voice_model_quick_deploy"
         private const val VOICE_IMPORT_KEY = "voice_model_import"
         private const val VOICE_CLEAR_KEY = "voice_model_clear"
+        private const val DEFAULT_VOICE_PASS1_URL =
+            "https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models"
+        private const val DEFAULT_VOICE_PASS2_URL =
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
     }
 }

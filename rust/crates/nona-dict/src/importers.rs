@@ -157,7 +157,17 @@ fn load_rime_yaml_recursive(
     }
 
     if let Some(dir) = path.parent() {
+        let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         for imp in imports {
+            // Reject absolute paths, parent traversal (`..`), and drive prefixes in `import_tables:`
+            let imp_path = Path::new(&imp);
+            if imp_path.is_absolute()
+                || imp_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+            {
+                continue;
+            }
             let candidates = [
                 dir.join(format!("{imp}.dict.yaml")),
                 dir.join("cn_dicts").join(format!("{imp}.dict.yaml")),
@@ -165,8 +175,12 @@ fn load_rime_yaml_recursive(
             ];
             for cand in candidates {
                 if cand.is_file() {
-                    load_rime_yaml_recursive(&cand, visited, out)?;
-                    break;
+                    if let Ok(canon_cand) = std::fs::canonicalize(&cand) {
+                        if canon_cand.starts_with(&canonical_dir) {
+                            load_rime_yaml_recursive(&canon_cand, visited, out)?;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -281,13 +295,17 @@ pub fn load_libime_binary_dict(path: impl AsRef<Path>) -> Result<Vec<DictEntryIn
             "unsupported libime .dict magic={magic:#x} version={version}"
         )));
     }
+    const MAX_LIBIME_PAYLOAD_BYTES: u64 = 128 * 1024 * 1024;
     let mut payload = Vec::new();
     if version == 2 {
-        let mut decoder = zstd::stream::Decoder::new(f)
+        let decoder = zstd::stream::Decoder::new(f)
             .map_err(|e| DictError::Parse(format!("zstd decode init: {e}")))?;
-        decoder.read_to_end(&mut payload)?;
+        decoder.take(MAX_LIBIME_PAYLOAD_BYTES + 1).read_to_end(&mut payload)?;
     } else {
-        f.read_to_end(&mut payload)?;
+        f.take(MAX_LIBIME_PAYLOAD_BYTES + 1).read_to_end(&mut payload)?;
+    }
+    if payload.len() as u64 > MAX_LIBIME_PAYLOAD_BYTES {
+        return Err(DictError::Parse("libime .dict exceeds 128MB safety limit".into()));
     }
     // Parse libime Cedar DATrie serialized stream:
     // `[u32 size][u32 capacity][u32 ordered_flag?]` -> actual libime DATrie::load format:
@@ -313,9 +331,18 @@ pub fn load_libime_binary_dict(path: impl AsRef<Path>) -> Result<Vec<DictEntryIn
     }
 
     // Walk Cedar double-array trie from root=0 to extract `encoded_pinyin + '!' + hanzi -> float`
+    // Guard against cyclic/malformed tables with a visited bitvec and max key depth.
     let mut entries = Vec::new();
+    if array_size == 0 {
+        return Ok(entries);
+    }
+    let mut visited = vec![false; array_size];
+    visited[0] = true;
     let mut stack: Vec<(usize, Vec<u8>)> = vec![(0, Vec::new())];
     while let Some((node, key)) = stack.pop() {
+        if key.len() >= 256 {
+            continue;
+        }
         let b = base[node];
         if b < 0 {
             continue;
@@ -358,7 +385,8 @@ pub fn load_libime_binary_dict(path: impl AsRef<Path>) -> Result<Vec<DictEntryIn
         }
         for label in 1u8..=255u8 {
             let next = base_u ^ (label as usize);
-            if next < array_size && next != node && check[next] == node as i32 {
+            if next < array_size && next != node && check[next] == node as i32 && !visited[next] {
+                visited[next] = true;
                 let mut next_key = key.clone();
                 next_key.push(label);
                 stack.push((next, next_key));

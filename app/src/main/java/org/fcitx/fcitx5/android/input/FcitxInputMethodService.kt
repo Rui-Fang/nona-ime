@@ -1,23 +1,23 @@
 package org.fcitx.fcitx5.android.input
 
 import android.content.res.Configuration
-import android.os.Build
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import androidx.annotation.Keep
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.data.InputFeedbacks
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
-import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
+import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceProvider
 import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.engine.NonaEngineManager
 import org.fcitx.fcitx5.android.input.canvas.TextEditingPanelView
 import org.fcitx.fcitx5.android.input.voice.LocalVoiceEngine
-import org.fcitx.fcitx5.android.utils.appContext
-import timber.log.Timber
 
 class FcitxInputMethodService : LifecycleInputMethodService() {
 
@@ -25,23 +25,36 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     private var navBarManager = NavigationBarManager()
     private var isSelecting = false
 
+    @Keep
     private val onThemeChangeListener = ThemeManager.OnThemeChangeListener { theme ->
-        inputView?.applyTheme(theme)
-        updateNavigationBar(theme)
+        inputView?.post {
+            inputView?.applyTheme(theme)
+            updateNavigationBar(theme)
+        }
     }
 
+    @Keep
     private val onClipboardChangeListener = ClipboardManager.OnClipboardUpdateListener { entry ->
-        if (AppPrefs.getInstance().clipboard.clipboardSuggestion.getValue()) {
+        val clipPrefs = AppPrefs.getInstance().clipboard
+        if (clipPrefs.clipboardSuggestion.getValue()) {
+            val masked = entry.sensitive && clipPrefs.clipboardMaskSensitive.getValue()
+            val timeoutSec = clipPrefs.clipboardItemTimeout.getValue()
             inputView?.post {
-                inputView?.showClipboardSuggestion(entry.text)
+                inputView?.showClipboardSuggestion(
+                    rawText = entry.text,
+                    displayText = if (masked) "••••••" else entry.text,
+                    timeoutSeconds = timeoutSec
+                )
             }
         }
     }
 
-    private val enginePrefListener = ManagedPreference.OnChangeListener<Any> { _, _ ->
+    @Keep
+    private val categoryPrefListener = ManagedPreferenceProvider.OnChangeListener { _ ->
         inputView?.post {
             inputView?.syncLayoutFromPrefs()
             inputView?.applyTheme(ThemeManager.activeTheme)
+            updateNavigationBar(ThemeManager.activeTheme)
         }
     }
 
@@ -52,20 +65,22 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         ThemeManager.addOnChangedListener(onThemeChangeListener)
         ClipboardManager.addOnUpdateListener(onClipboardChangeListener)
         val prefs = AppPrefs.getInstance()
-        prefs.keyboard.chineseLayoutMode.registerOnChangeListener(enginePrefListener)
-        prefs.keyboard.toolbarItems.registerOnChangeListener(enginePrefListener)
-        prefs.keyboard.candidateFontSize.registerOnChangeListener(enginePrefListener)
-        prefs.engine.shuangpinScheme.registerOnChangeListener(enginePrefListener)
-        prefs.engine.openccMode.registerOnChangeListener(enginePrefListener)
-        prefs.engine.enablePrediction.registerOnChangeListener(enginePrefListener)
-        prefs.engine.enableT9MixedEnglish.registerOnChangeListener(enginePrefListener)
-        prefs.engine.enableEnglishCompletion.registerOnChangeListener(enginePrefListener)
-        prefs.engine.enableLearning.registerOnChangeListener(enginePrefListener)
+        prefs.engine.registerOnChangeListener(categoryPrefListener)
+        prefs.keyboard.registerOnChangeListener(categoryPrefListener)
+        prefs.symbols.registerOnChangeListener(categoryPrefListener)
+        prefs.advanced.registerOnChangeListener(categoryPrefListener)
+        ThemeManager.prefs.registerOnChangeListener(categoryPrefListener)
     }
 
     override fun onDestroy() {
         ThemeManager.removeOnChangedListener(onThemeChangeListener)
         ClipboardManager.removeOnUpdateListener(onClipboardChangeListener)
+        val prefs = AppPrefs.getInstance()
+        prefs.engine.unregisterOnChangeListener(categoryPrefListener)
+        prefs.keyboard.unregisterOnChangeListener(categoryPrefListener)
+        prefs.symbols.unregisterOnChangeListener(categoryPrefListener)
+        prefs.advanced.unregisterOnChangeListener(categoryPrefListener)
+        ThemeManager.prefs.unregisterOnChangeListener(categoryPrefListener)
         NonaEngineManager.flushUserStore()
         LocalVoiceEngine.unloadIfIdle("service_destroy")
         super.onDestroy()
@@ -79,10 +94,23 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         return view
     }
 
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        val view = inputView ?: return
+        if (view.height <= 0) return
+        val topBarTop = view.topBarTopInWindow()
+        val preeditTop = view.preeditTopInWindow()
+        // Keep host app content anchored to topBar so the floating 26dp preedit bar never causes host-app layout jumps.
+        outInsets.contentTopInsets = topBarTop
+        outInsets.visibleTopInsets = preeditTop
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_VISIBLE
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         InputFeedbacks.syncSystemPrefs()
         NonaEngineManager.ensureInitialized(applicationContext)
+        isSelecting = false
         val view = inputView ?: return
 
         val inputType = info?.inputType ?: 0
@@ -119,6 +147,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
 
         view.onStartInput(
             isSensitive = isSensitive,
+            isPassword = isPassword,
             preferEnglish = preferEnglish,
             preferNumber = preferNumber,
             enterActionLabel = enterLabel,
@@ -127,9 +156,35 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         updateNavigationBar(ThemeManager.activeTheme)
     }
 
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (!AppPrefs.getInstance().advanced.ignoreSystemCursor.getValue()) {
+            if (oldSelStart != newSelStart || oldSelEnd != newSelEnd) {
+                inputView?.onExternalCursorJump()
+            }
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && inputView?.handleBackKey() == true) {
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onFinishInputView(finishingInput: Boolean) {
+        isSelecting = false
         inputView?.onFinishInput()
-        NonaEngineManager.flushUserStore()
+        lifecycleScope.launch(Dispatchers.IO) {
+            NonaEngineManager.flushUserStore()
+        }
         super.onFinishInputView(finishingInput)
     }
 
@@ -137,6 +192,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         super.onConfigurationChanged(newConfig)
         ThemeManager.onSystemPlatteChange(newConfig)
         inputView?.applyTheme(ThemeManager.activeTheme)
+        updateNavigationBar(ThemeManager.activeTheme)
     }
 
     private fun updateNavigationBar(theme: Theme) {

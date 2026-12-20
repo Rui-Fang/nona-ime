@@ -100,7 +100,7 @@ class MainFragment : PaddingPreferenceFragment() {
     private fun buildEngineSummary(): String {
         val ctx = requireContext()
         val eng = AppPrefs.getInstance().engine
-        val occ = ctx.getString(eng.openccMode.getValue().stringRes)
+        val occ = ctx.getString(eng.resolveOpenCcMode().stringRes)
         val sp = ctx.getString(eng.shuangpinScheme.getValue().stringRes)
         return "$occ · $sp"
     }
@@ -193,12 +193,6 @@ class MainFragment : PaddingPreferenceFragment() {
                     R.drawable.ic_baseline_emoji_symbols_24,
                     SettingsRoute.Symbol,
                     summaryText = ctx.getString(R.string.settings_symbol_summary)
-                )
-                addDestinationPreference(
-                    R.string.candidates_window,
-                    R.drawable.ic_baseline_list_alt_24,
-                    SettingsRoute.CandidatesWindow,
-                    summaryText = ctx.getString(R.string.settings_hw_candidates_summary)
                 )
                 addDestinationPreference(
                     R.string.advanced,

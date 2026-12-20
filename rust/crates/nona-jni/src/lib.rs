@@ -5,6 +5,7 @@
 //! - Personal dictionary snapshot, WAL compaction, custom phrases, and voice hotword export
 
 use std::fs::File;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -119,48 +120,59 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
         }
     };
 
-    let Some(bd_f) = map_fd(bd_fd) else { return 0 };
-    let Some(lm_f) = map_fd(lm_fd) else { return 0 };
-    let Ok(base_dict) = (unsafe { NdictView::from_file_slice(&bd_f, bd_off as u64, bd_len as usize) }) else {
-        return 0;
-    };
-    let Ok(lm) = (unsafe { NlmView::from_file_slice(&lm_f, lm_off as u64, lm_len as usize) }) else {
-        return 0;
-    };
+    // Take ownership of all 6 FDs immediately so early returns never leak any FD.
+    let bd_f = map_fd(bd_fd);
+    let lm_f = map_fd(lm_fd);
+    let occ_f = map_fd(occ_fd);
+    let cz_f = map_fd(cz_fd);
+    let st_f = map_fd(st_fd);
+    let en_f = map_fd(en_fd);
 
-    let opencc = map_fd(occ_fd).and_then(|f| {
-        unsafe { OpenCcTable::from_file_slice(&f, occ_off as u64, occ_len as usize) }.ok().map(Arc::new)
-    });
-    let chaizi = map_fd(cz_fd).and_then(|f| {
-        unsafe { ChaiziTable::from_file_slice(&f, cz_off as u64, cz_len as usize) }.ok().map(Arc::new)
-    });
-    let stroke = map_fd(st_fd).and_then(|f| {
-        unsafe { StrokeTable::from_file_slice(&f, st_off as u64, st_len as usize) }.ok().map(Arc::new)
-    });
-    let english = map_fd(en_fd).and_then(|f| {
-        unsafe { EnglishTable::from_file_slice(&f, en_off as u64, en_len as usize) }.ok().map(Arc::new)
-    });
+    catch_unwind(AssertUnwindSafe(move || {
+        let Some(bd_f) = bd_f else { return 0 };
+        let Some(lm_f) = lm_f else { return 0 };
+        let Ok(base_dict) = (unsafe { NdictView::from_file_slice(&bd_f, bd_off as u64, bd_len as usize) }) else {
+            return 0;
+        };
+        let Ok(lm) = (unsafe { NlmView::from_file_slice(&lm_f, lm_off as u64, lm_len as usize) }) else {
+            return 0;
+        };
 
-    let ud_p = jstr(&mut env, &user_dir);
-    let user = if !ud_p.is_empty() {
-        UserStore::open(&ud_p).unwrap_or_else(|_| UserStore::new_in_memory())
-    } else {
-        UserStore::new_in_memory()
-    };
+        let opencc = occ_f.and_then(|f| {
+            unsafe { OpenCcTable::from_file_slice(&f, occ_off as u64, occ_len as usize) }.ok().map(Arc::new)
+        });
+        let chaizi = cz_f.and_then(|f| {
+            unsafe { ChaiziTable::from_file_slice(&f, cz_off as u64, cz_len as usize) }.ok().map(Arc::new)
+        });
+        let stroke = st_f.and_then(|f| {
+            unsafe { StrokeTable::from_file_slice(&f, st_off as u64, st_len as usize) }.ok().map(Arc::new)
+        });
+        let english = en_f.and_then(|f| {
+            unsafe { EnglishTable::from_file_slice(&f, en_off as u64, en_len as usize) }.ok().map(Arc::new)
+        });
 
-    let res = EngineResources {
-        base_dict: Arc::new(base_dict),
-        extra_dicts: Vec::new(),
-        lm: Arc::new(lm),
-        opencc,
-        chaizi,
-        stroke,
-        english,
-    };
-    let session = NonaSession::new(res, user, EngineConfig::default());
-    Box::into_raw(Box::new(EngineHandle {
-        session: Mutex::new(session),
-    })) as jlong
+        let ud_p = jstr(&mut env, &user_dir);
+        let user = if !ud_p.is_empty() {
+            UserStore::open(&ud_p).unwrap_or_else(|_| UserStore::new_in_memory())
+        } else {
+            UserStore::new_in_memory()
+        };
+
+        let res = EngineResources {
+            base_dict: Arc::new(base_dict),
+            extra_dicts: Vec::new(),
+            lm: Arc::new(lm),
+            opencc,
+            chaizi,
+            stroke,
+            english,
+        };
+        let session = NonaSession::new(res, user, EngineConfig::default());
+        Box::into_raw(Box::new(EngineHandle {
+            session: Mutex::new(session),
+        })) as jlong
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -189,6 +201,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 /// - `8`: push_stroke_filter (`arg0 = ascii '1'..='5'`)
 /// - `9`: clear_stroke_filter
 /// - `10`: refresh_snapshot (no state change, e.g. fetch expanded candidates with higher `max_cands`)
+/// - `11`: forget_candidate (`arg0 = candidate index`)
 #[no_mangle]
 pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeProcessEvent(
     env: JNIEnv,
@@ -200,55 +213,61 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
     max_cands: jint,
     out_buf: JByteBuffer,
 ) -> jint {
-    let Some(h) = handle_ref(handle) else { return 0 };
-    let Ok(mut s) = h.session.lock() else { return 0 };
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle_ref(handle) else { return 0 };
+        let Ok(mut s) = h.session.lock() else { return 0 };
 
-    match event_code {
-        1 => {
-            if let Some(ch) = char::from_u32(arg0 as u32) {
-                s.push_char(ch);
+        match event_code {
+            1 => {
+                if let Some(ch) = char::from_u32(arg0 as u32) {
+                    s.push_char(ch);
+                }
             }
+            2 => {
+                s.backspace();
+            }
+            3 => {
+                s.select_candidate(arg0 as usize, arg1);
+            }
+            4 => {
+                s.reset();
+            }
+            5 => {
+                s.commit_raw_input();
+            }
+            6 => {
+                let begin = ((arg0 >> 16) & 0xFFFF) as u16;
+                let end = (arg0 & 0xFFFF) as u16;
+                let syl = SyllableId((arg1 & 0xFFFF) as u16);
+                let expected_rev = ((arg1 as u64) >> 16) & 0xFFFF_FFFF_FFFF;
+                s.lock_t9_syllable(expected_rev, begin, end, syl);
+            }
+            7 => {
+                s.unlock_last_t9_syllable();
+            }
+            8 => {
+                s.push_stroke_filter(arg0 as u8);
+            }
+            9 => {
+                s.clear_stroke_filter();
+            }
+            10 => {}
+            11 => {
+                s.forget_candidate(arg0 as usize);
+            }
+            _ => return 0,
         }
-        2 => {
-            s.backspace();
-        }
-        3 => {
-            s.select_candidate(arg0 as usize, arg1);
-        }
-        4 => {
-            s.reset();
-        }
-        5 => {
-            s.commit_raw_input();
-        }
-        6 => {
-            let begin = ((arg0 >> 16) & 0xFFFF) as u16;
-            let end = (arg0 & 0xFFFF) as u16;
-            let syl = SyllableId((arg1 & 0xFFFF) as u16);
-            let expected_rev = ((arg1 as u64) >> 16) & 0xFFFF_FFFF_FFFF;
-            s.lock_t9_syllable(expected_rev, begin, end, syl);
-        }
-        7 => {
-            s.unlock_last_t9_syllable();
-        }
-        8 => {
-            s.push_stroke_filter(arg0 as u8);
-        }
-        9 => {
-            s.clear_stroke_filter();
-        }
-        10 => {}
-        _ => return 0,
-    }
 
-    let Ok(ptr) = env.get_direct_buffer_address(&out_buf) else { return 0 };
-    let Ok(cap) = env.get_direct_buffer_capacity(&out_buf) else { return 0 };
-    if ptr.is_null() || cap < 32 {
-        return 0;
-    }
-    // SAFETY: Caller provides a valid writable DirectByteBuffer for the duration of this JNI call.
-    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
-    encode_snapshot_to_buf(&mut s, max_cands.max(1) as usize, slice) as jint
+        let Ok(ptr) = env.get_direct_buffer_address(&out_buf) else { return 0 };
+        let Ok(cap) = env.get_direct_buffer_capacity(&out_buf) else { return 0 };
+        if ptr.is_null() || cap < 32 {
+            return 0;
+        }
+        // SAFETY: Caller provides a valid writable DirectByteBuffer for the duration of this JNI call.
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+        encode_snapshot_to_buf(&mut s, max_cands.max(1) as usize, slice) as jint
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -315,24 +334,43 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 ) -> jint {
     let inp = jstr(&mut env, &input_path);
     let out = jstr(&mut env, &output_path);
-    let p = Path::new(&inp);
-    let lower = inp.to_ascii_lowercase();
-    let res = if lower.ends_with(".yaml") || lower.ends_with(".yml") {
-        load_rime_yaml_dict(p)
-    } else if lower.ends_with(".scel") {
-        load_scel_dict(p)
-    } else if lower.ends_with(".dict") {
-        load_libime_binary_dict(p)
-    } else {
-        load_libime_text_dict(p)
-    };
-    match res.and_then(|e| {
-        let count = e.len() as jint;
-        compile_entries_to_file(&e, Path::new(&out)).map(|_| count)
-    }) {
-        Ok(n) => n,
-        Err(_) => -1,
-    }
+    catch_unwind(AssertUnwindSafe(move || {
+        let p = Path::new(&inp);
+        let lower = inp.to_ascii_lowercase();
+        let res = if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+            load_rime_yaml_dict(p)
+        } else if lower.ends_with(".scel") {
+            load_scel_dict(p)
+        } else if lower.ends_with(".dict") {
+            load_libime_binary_dict(p)
+        } else {
+            load_libime_text_dict(p)
+        };
+        match res.and_then(|e| {
+            let count = e.len() as jint;
+            compile_entries_to_file(&e, Path::new(&out)).map(|_| count)
+        }) {
+            Ok(n) => n,
+            Err(_) => -1,
+        }
+    }))
+    .unwrap_or(-1)
+}
+
+/// Validate a prebuilt `.ndict` file (CRC32 + internal index bounds) and return its entry count, or -1 if invalid.
+#[no_mangle]
+pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeInspectNdict(
+    mut env: JNIEnv,
+    _cls: JClass,
+    path: JString,
+) -> jint {
+    let p = jstr(&mut env, &path);
+    catch_unwind(AssertUnwindSafe(move || {
+        NdictView::from_file_verified(&p)
+            .map(|v| v.entry_count() as jint)
+            .unwrap_or(-1)
+    }))
+    .unwrap_or(-1)
 }
 
 /// Mount or replace external `.ndict` slices (hot-reload, zero Private Dirty heap).
@@ -346,7 +384,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 ) -> jint {
     let Some(h) = handle_ref(handle) else { return 0 };
     let Ok(len) = env.get_array_length(&paths) else { return 0 };
-    let mut mounted = Vec::with_capacity(len as usize);
+    let mut pairs = Vec::with_capacity(len as usize);
     for i in 0..len {
         let id_s = env
             .get_object_array_element(&ids, i)
@@ -358,16 +396,23 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
             .ok()
             .map(|o| jstr(&mut env, &JString::from(o)))
             .unwrap_or_default();
-        if let Ok(view) = NdictView::from_file(&path_s) {
-            mounted.push((id_s, Arc::new(view), true));
+        pairs.push((id_s, path_s));
+    }
+    catch_unwind(AssertUnwindSafe(move || {
+        let mut mounted = Vec::with_capacity(pairs.len());
+        for (id_s, path_s) in pairs {
+            if let Ok(view) = NdictView::from_file_verified(&path_s) {
+                mounted.push((id_s, Arc::new(view), true));
+            }
         }
-    }
-    let count = mounted.len() as jint;
-    if let Ok(mut s) = h.session.lock() {
-        s.resources.extra_dicts = mounted;
-        s.reset();
-    }
-    count
+        let count = mounted.len() as jint;
+        if let Ok(mut s) = h.session.lock() {
+            s.resources.extra_dicts = mounted;
+            s.reset();
+        }
+        count
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]

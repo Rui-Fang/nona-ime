@@ -126,7 +126,7 @@ class UserDictionaryManagerFragment : Fragment() {
                     .setMessage(ctx.getString(R.string.user_dict_delete_confirm, e.word, py))
                     .setNegativeButton(android.R.string.cancel, null)
                     .setPositiveButton(android.R.string.ok) { _, _ ->
-                        lifecycleScope.launch(Dispatchers.IO) {
+                        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                             if (e.isUserWord && e.pinyin.isNotBlank()) {
                                 NonaEngineManager.removeUserWord(e.pinyin, e.word)
                             }
@@ -189,7 +189,7 @@ class UserDictionaryManagerFragment : Fragment() {
             holder.toggle.isChecked = item.enabled
             holder.toggle.setOnCheckedChangeListener { _, checked ->
                 val updated = allPhrases.map {
-                    if (it === item) it.copy(enabled = checked) else it
+                    if (it == item) it.copy(enabled = checked) else it
                 }
                 savePhrases(updated)
             }
@@ -198,7 +198,7 @@ class UserDictionaryManagerFragment : Fragment() {
                     .setMessage(ctx.getString(R.string.user_dict_phrase_delete_confirm, item.key, item.value))
                     .setNegativeButton(android.R.string.cancel, null)
                     .setPositiveButton(android.R.string.ok) { _, _ ->
-                        savePhrases(allPhrases.filterNot { it === item })
+                        savePhrases(allPhrases.filterNot { it == item })
                     }
                     .show()
             }
@@ -343,7 +343,7 @@ class UserDictionaryManagerFragment : Fragment() {
     }
 
     private fun clearRecent(windowMs: Long, doneRes: Int) {
-        lifecycleScope.launch(Dispatchers.IO) {
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             val n = NonaEngineManager.clearRecentLearning(windowMs)
             withContext(Dispatchers.Main) {
                 loadAll()
@@ -353,10 +353,11 @@ class UserDictionaryManagerFragment : Fragment() {
     }
 
     private fun loadAll() {
-        lifecycleScope.launch(Dispatchers.IO) {
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             val snap = NonaEngineManager.getUserDictSnapshot()
             val phrases = NonaEngineManager.getCustomPhrases()
             withContext(Dispatchers.Main) {
+                if (!isAdded) return@withContext
                 stats = snap.stats
                 allWords = snap.entries
                 allPhrases = phrases
@@ -459,7 +460,7 @@ class UserDictionaryManagerFragment : Fragment() {
             .setView(box)
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(android.R.string.ok) { _, _ ->
-                val key = keyIn.text?.toString()?.trim().orEmpty()
+                val key = keyIn.text?.toString()?.filterNot { it.isWhitespace() }?.lowercase().orEmpty()
                 val ord = ordIn.text?.toString()?.trim()?.toIntOrNull()?.coerceIn(1, 20) ?: 1
                 val value = valIn.text?.toString().orEmpty()
                 if (key.isEmpty() || value.isEmpty()) return@setPositiveButton
@@ -467,7 +468,7 @@ class UserDictionaryManagerFragment : Fragment() {
                 val updated = if (existing == null) {
                     allPhrases + item
                 } else {
-                    allPhrases.map { if (it === existing) item else it }
+                    allPhrases.map { if (it == existing) item else it }
                 }
                 savePhrases(updated)
             }
@@ -475,7 +476,7 @@ class UserDictionaryManagerFragment : Fragment() {
     }
 
     private fun savePhrases(updated: List<CustomPhraseItem>) {
-        lifecycleScope.launch(Dispatchers.IO) {
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             NonaEngineManager.setCustomPhrases(updated)
             withContext(Dispatchers.Main) { loadAll() }
         }

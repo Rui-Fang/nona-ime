@@ -14,6 +14,8 @@ import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.InputFeedbacks.InputFeedbackMode
 import org.fcitx.fcitx5.android.engine.OpenCcModeOption
 import org.fcitx.fcitx5.android.engine.ShuangpinSchemeOption
+import org.fcitx.fcitx5.android.engine.SimplifiedVariantOption
+import org.fcitx.fcitx5.android.engine.TraditionalVariantOption
 import org.fcitx.fcitx5.android.input.bar.ToolbarItem
 import org.fcitx.fcitx5.android.input.candidates.CandidateEmojiMode
 import org.fcitx.fcitx5.android.input.candidates.expanded.ExpandedCandidateStyle
@@ -50,12 +52,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val ignoreSystemCursor = switch(R.string.ignore_sys_cursor, "ignore_system_cursor", false)
         val hideKeyConfig = switch(R.string.hide_key_config, "hide_key_config", true)
         val disableAnimation = switch(R.string.disable_animation, "disable_animation", false)
-        val vivoKeypressWorkaround = switch(
-            R.string.vivo_keypress_workaround,
-            "vivo_keypress_workaround",
-            // there's some feedback that this workaround is no longer necessary on Origin OS 4, which based on Android 14
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE && DeviceUtil.isVivoOriginOS
-        )
         val ignoreSystemWindowInsets = switch(
             R.string.ignore_system_window_insets, "ignore_system_window_insets", false
         )
@@ -253,7 +249,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
                 R.string.keyboard_height,
                 R.string.portrait,
                 "keyboard_height_percent",
-                30,
+                25,
                 R.string.landscape,
                 "keyboard_height_percent_landscape",
                 49,
@@ -496,10 +492,21 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             "engine_shuangpin_scheme",
             ShuangpinSchemeOption.Xiaohe
         )
-        val openccMode = enumList(
-            R.string.opencc_mode,
-            "engine_opencc_mode",
-            OpenCcModeOption.Off
+        val traditionalEnabled = switch(
+            R.string.opencc_traditional_enabled,
+            "engine_traditional_enabled",
+            false,
+            R.string.opencc_traditional_enabled_summary
+        )
+        val traditionalVariant = enumList(
+            R.string.opencc_traditional_variant,
+            "engine_traditional_variant",
+            TraditionalVariantOption.S2T
+        )
+        val simplifiedVariant = enumList(
+            R.string.opencc_simplified_variant,
+            "engine_simplified_variant",
+            SimplifiedVariantOption.Off
         )
         val enablePrediction = switch(R.string.enable_prediction, "engine_enable_prediction", true)
         val enableT9MixedEnglish = switch(R.string.enable_t9_mixed_english, "engine_enable_t9_mixed", true)
@@ -518,14 +525,21 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val fuzzyIanIang = switch(R.string.fuzzy_ian_iang, "engine_fuzzy_ian_iang", false)
         val fuzzyUanUang = switch(R.string.fuzzy_uan_uang, "engine_fuzzy_uan_uang", false)
 
+        fun resolveOpenCcMode(): OpenCcModeOption =
+            if (traditionalEnabled.getValue()) {
+                traditionalVariant.getValue().toOpenCcMode()
+            } else {
+                simplifiedVariant.getValue().toOpenCcMode()
+            }
+
         fun computeFuzzyBits(): Int {
             var bits = 0
             if (fuzzyZZh.getValue()) bits = bits or (1 shl 0)
             if (fuzzyCCh.getValue()) bits = bits or (1 shl 1)
             if (fuzzySSh.getValue()) bits = bits or (1 shl 2)
             if (fuzzyNL.getValue()) bits = bits or (1 shl 3)
-            if (fuzzyFH.getValue()) bits = bits or (1 shl 4)
-            if (fuzzyRL.getValue()) bits = bits or (1 shl 5)
+            if (fuzzyRL.getValue()) bits = bits or (1 shl 4)
+            if (fuzzyFH.getValue()) bits = bits or (1 shl 5)
             if (fuzzyAnAng.getValue()) bits = bits or (1 shl 6)
             if (fuzzyEnEng.getValue()) bits = bits or (1 shl 7)
             if (fuzzyInIng.getValue()) bits = bits or (1 shl 8)
@@ -561,8 +575,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
                 internal.verboseLog,
                 internal.editorInfoInspector,
                 advanced.ignoreSystemCursor,
-                advanced.disableAnimation,
-                advanced.vivoKeypressWorkaround
+                advanced.disableAnimation
             ).forEach {
                 it.putValueTo(this@edit)
             }

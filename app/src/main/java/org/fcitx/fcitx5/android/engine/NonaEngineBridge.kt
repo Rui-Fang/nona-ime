@@ -36,6 +36,7 @@ object NonaEngineBridge {
     const val EVENT_PUSH_STROKE = 8
     const val EVENT_CLEAR_STROKE = 9
     const val EVENT_REFRESH = 10
+    const val EVENT_FORGET_CANDIDATE = 11
 
     const val USER_OP_ADD_WORD = 1
     const val USER_OP_REMOVE_WORD = 2
@@ -100,6 +101,9 @@ object NonaEngineBridge {
 
     @JvmStatic
     external fun nativeCompileDict(inputPath: String, outputPath: String): Int
+
+    @JvmStatic
+    external fun nativeInspectNdict(path: String): Int
 
     @JvmStatic
     external fun nativeMountExtraDicts(

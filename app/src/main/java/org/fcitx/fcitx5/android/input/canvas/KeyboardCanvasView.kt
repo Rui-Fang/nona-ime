@@ -5,6 +5,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -106,6 +108,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     private var theme: Theme = ThemeManager.activeTheme
     private var keyBorder: Boolean = ThemeManager.prefs.keyBorder.getValue()
+    private var keyBorderStroke: Boolean = ThemeManager.prefs.keyBorderStroke.getValue()
     private var keyRadiusPx: Float = ThemeManager.prefs.keyRadius.getValue() * density
     private var marginHPx: Float = ThemeManager.prefs.keyHorizontalMargin.getValue() * density
     private var marginVPx: Float = ThemeManager.prefs.keyVerticalMargin.getValue() * density
@@ -122,6 +125,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
         private set
     var shuangpinBadge: String = "双"
         private set
+    private var shuangpinNeedsSemicolon: Boolean = false
 
     private var t9Options: List<T9SyllableOption> = emptyList()
     private var t9SideSymbols: List<String> = SidePanelSymbolConfig.DEFAULT_T9_SYMBOLS
@@ -154,9 +158,13 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private var activePopupAnchor: RectF? = null
     private var activePopupSelectedIdx: Int = -1
 
-    // Paints (reused, zero alloc in onDraw)
+    // Paints & geometry scratch objects (reused, zero alloc in onDraw)
     private val bgPaint = Paint()
     private val keyFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val keyStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * density
+    }
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val primaryTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
@@ -166,7 +174,20 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private val popupBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val popupSelPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val popupTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private val railFadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var railFadeBottomCached: Float = -1f
+    private var railFadeColorCached: Int = 0
+    private val iconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 1.8f * density
+    }
+    private val iconPath = Path()
+    private val textBounds = Rect()
     private val drawRect = RectF()
+    private val railDrawRect = RectF()
     private val popupRect = RectF()
     private val popupCellRect = RectF()
 
@@ -219,21 +240,27 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     fun applyTheme(t: Theme, typeface: Typeface? = null) {
         theme = t
+        val isLandscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
         keyBorder = ThemeManager.prefs.keyBorder.getValue()
+        keyBorderStroke = ThemeManager.prefs.keyBorderStroke.getValue()
         keyRadiusPx = ThemeManager.prefs.keyRadius.getValue() * density
-        marginHPx = ThemeManager.prefs.keyHorizontalMargin.getValue() * density
-        marginVPx = ThemeManager.prefs.keyVerticalMargin.getValue() * density
+        marginHPx = (if (isLandscape) ThemeManager.prefs.keyHorizontalMarginLandscape.getValue()
+        else ThemeManager.prefs.keyHorizontalMargin.getValue()) * density
+        marginVPx = (if (isLandscape) ThemeManager.prefs.keyVerticalMarginLandscape.getValue()
+        else ThemeManager.prefs.keyVerticalMargin.getValue()) * density
         t9SideSymbols = AppPrefs.getInstance().symbols.t9SideSymbols.getValue()
             .ifEmpty { SidePanelSymbolConfig.DEFAULT_T9_SYMBOLS }
         numberSideSymbols = AppPrefs.getInstance().symbols.numberSideSymbols.getValue()
             .ifEmpty { SidePanelSymbolConfig.DEFAULT_NUMBER_SYMBOLS }
 
         bgPaint.color = if (keyBorder) t.backgroundColor else t.keyboardColor
+        keyStrokePaint.color = t.dividerColor
         pressPaint.color = t.keyPressHighlightColor
         shadowPaint.color = t.keyShadowColor
         dividerPaint.color = t.dividerColor
         popupBgPaint.color = t.popupBackgroundColor
         popupSelPaint.color = t.accentKeyBackgroundColor
+        railFadeBottomCached = -1f
         if (typeface != null) {
             primaryTextPaint.typeface = typeface
             secondaryTextPaint.typeface = typeface
@@ -280,9 +307,10 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
     }
 
-    fun setShuangpinBadge(badge: String) {
-        if (shuangpinBadge != badge) {
+    fun setShuangpinConfig(badge: String, needsSemicolon: Boolean) {
+        if (shuangpinBadge != badge || shuangpinNeedsSemicolon != needsSemicolon) {
             shuangpinBadge = badge
+            shuangpinNeedsSemicolon = needsSemicolon
             if (layoutKind == LayoutKind.SHUANGPIN_ZH) {
                 rebuildGeometry()
                 invalidate()
@@ -555,17 +583,21 @@ class KeyboardCanvasView(context: Context) : View(context) {
             )
         }
 
-        val row1 = "asdfghjkl"
-        val pad1 = cw0 * 0.5f
+        val row1 = if (layoutKind == LayoutKind.SHUANGPIN_ZH && shuangpinNeedsSemicolon) {
+            "asdfghjkl;"
+        } else {
+            "asdfghjkl"
+        }
+        val pad1 = if (row1.length == 10) 0f else cw0 * 0.5f
         for (i in row1.indices) {
             val ch = row1[i]
-            val disp = if (uppercase) ch.uppercaseChar().toString() else ch.toString()
+            val disp = if (ch.isLetter() && uppercase) ch.uppercaseChar().toString() else ch.toString()
             keys.add(
                 KeyCell(
                     id = id++,
                     role = KeyRole.ALPHA,
                     primary = disp,
-                    codeChar = if (isEn && shiftState != ShiftState.LOWER) ch.uppercaseChar() else ch,
+                    codeChar = if (isEn && ch.isLetter() && shiftState != ShiftState.LOWER) ch.uppercaseChar() else ch,
                     rect = RectF(x0 + pad1 + i * cw0, y0 + rowH, x0 + pad1 + (i + 1) * cw0, y0 + rowH * 2f)
                 )
             )
@@ -578,10 +610,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 id = id++,
                 role = KeyRole.SHIFT,
                 primary = when {
-                    isEn && shiftState == ShiftState.LOCKED -> "⇪"
-                    isEn && shiftState == ShiftState.UPPER -> "⇧"
+                    isEn -> "" // Drawn with crisp Canvas vector Shift/CapsLock icon
                     layoutKind == LayoutKind.SHUANGPIN_ZH -> shuangpinBadge
-                    else -> "⇧"
+                    else -> "'"
                 },
                 isAltStyle = true,
                 isAccentStyle = isEn && shiftState == ShiftState.LOCKED,
@@ -605,20 +636,20 @@ class KeyboardCanvasView(context: Context) : View(context) {
             KeyCell(
                 id = id++,
                 role = KeyRole.BACKSPACE,
-                primary = "⌫",
+                primary = "",
                 isAltStyle = true,
                 rect = RectF(x0 + w - sideW, y0 + rowH * 2f, x0 + w, y0 + rowH * 3f)
             )
         )
 
-        // Bottom row: aligned switch positions (符号, 123, ，, 空格, 。, 中/英, 回车)
+        // Bottom row: cleanly balanced widths matching T9 switch anchors (符号, 123, ，, 空格, 。, 中/英, 回车)
         val by = y0 + rowH * 3f
-        val symW = w * 0.12f
-        val numW = w * 0.13f
-        val commaW = w * 0.09f
-        val dotW = w * 0.09f
-        val langW = w * 0.13f
-        val enterW = w * 0.17f
+        val symW = w * 0.115f
+        val numW = w * 0.12f
+        val commaW = w * 0.085f
+        val dotW = w * 0.085f
+        val langW = w * 0.125f
+        val enterW = w * 0.15f
         val spaceW = w - symW - numW - commaW - dotW - langW - enterW
 
         var cx = x0
@@ -656,10 +687,26 @@ class KeyboardCanvasView(context: Context) : View(context) {
         else -> raw
     }
 
+    private fun railContentRect(): RectF {
+        railDrawRect.set(
+            railRect.left + marginHPx,
+            railRect.top + marginVPx,
+            railRect.right - marginHPx,
+            railRect.bottom - marginVPx
+        )
+        return railDrawRect
+    }
+
+    private fun railContentTopOffset(itemCount: Int, contentH: Float): Float {
+        val totalH = itemCount * railRowHeight
+        return if (totalH < contentH) (contentH - totalH) * 0.5f else 0f
+    }
+
     private fun maxRailScroll(): Float {
         if (railRect.isEmpty) return 0f
+        val contentH = (railRect.height() - marginVPx * 2f).coerceAtLeast(1f)
         val totalH = currentRailItems().size * railRowHeight
-        return (totalH - railRect.height()).coerceAtLeast(0f)
+        return (totalH - contentH).coerceAtLeast(0f)
     }
 
     private fun isKeyPressed(keyId: Int): Boolean {
@@ -671,7 +718,10 @@ class KeyboardCanvasView(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+        // Leave canvas transparent for Theme.Custom so InputView's custom background image displays cleanly
+        if (theme !is Theme.Custom) {
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+        }
 
         // 1. Draw left scrollable rail (T9 / Number)
         if (!railRect.isEmpty) {
@@ -693,34 +743,31 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     private fun drawLeftRail(canvas: Canvas) {
         val items = currentRailItems()
-        val insetH = marginHPx
-        val insetV = marginVPx
-        drawRect.set(
-            railRect.left + insetH,
-            railRect.top + insetV,
-            railRect.right - insetH,
-            railRect.bottom - insetV
-        )
+        val rRect = railContentRect()
         if (keyBorder) {
             keyFillPaint.color = theme.altKeyBackgroundColor
-            canvas.drawRoundRect(drawRect, keyRadiusPx, keyRadiusPx, keyFillPaint)
+            canvas.drawRoundRect(rRect, keyRadiusPx, keyRadiusPx, keyFillPaint)
+            if (keyBorderStroke) {
+                canvas.drawRoundRect(rRect, keyRadiusPx, keyRadiusPx, keyStrokePaint)
+            }
         } else {
             // Borderless mode: clean hairline vertical separator instead of jarring solid box
             canvas.drawLine(
                 railRect.right - 0.5f * density,
-                railRect.top + 8f * density,
+                rRect.top + 8f * density,
                 railRect.right - 0.5f * density,
-                railRect.bottom - 8f * density,
+                rRect.bottom - 8f * density,
                 dividerPaint
             )
         }
 
         canvas.save()
-        canvas.clipRect(drawRect)
-        railTextPaint.textSize = (if (t9Options.isNotEmpty() && layoutKind == LayoutKind.T9_ZH) 15.5f else 17f) * scaledDensity
+        canvas.clipRect(rRect)
+        val isSyllableMode = t9Options.isNotEmpty() && layoutKind == LayoutKind.T9_ZH
+        railTextPaint.textSize = (if (isSyllableMode) 15.5f else 17.5f) * scaledDensity
         railTextPaint.color = theme.altKeyTextColor
         val fm = railTextPaint.fontMetrics
-        val textCenterOffset = -(fm.ascent + fm.descent) * 0.5f
+        val fontCenterOffset = -(fm.ascent + fm.descent) * 0.5f
 
         var pressedRailIdx = -1
         for (i in 0 until activePointers.size()) {
@@ -728,17 +775,18 @@ class KeyboardCanvasView(context: Context) : View(context) {
             if (ps.inRail && !ps.railDragging) pressedRailIdx = ps.pressedRailIndex
         }
 
-        val cx = drawRect.centerX()
+        val cx = rRect.centerX()
+        val topBase = rRect.top + railContentTopOffset(items.size, rRect.height())
         for (i in items.indices) {
-            val top = railRect.top + i * railRowHeight - railScrollY
+            val top = topBase + i * railRowHeight - railScrollY
             val bot = top + railRowHeight
-            if (bot < drawRect.top) continue
-            if (top > drawRect.bottom) break
+            if (bot < rRect.top) continue
+            if (top > rRect.bottom) break
             if (i == pressedRailIdx) {
                 canvas.drawRoundRect(
-                    drawRect.left + 2f * density,
+                    rRect.left + 2f * density,
                     top + 2f * density,
-                    drawRect.right - 2f * density,
+                    rRect.right - 2f * density,
                     bot - 2f * density,
                     keyRadiusPx,
                     keyRadiusPx,
@@ -746,29 +794,49 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 )
             }
             val label = items[i]
-            val cy = (top + bot) * 0.5f + textCenterOffset
-            canvas.drawText(label, cx, cy, railTextPaint)
+            val rowMidY = (top + bot) * 0.5f
+            // Optically center punctuation glyphs (full-width `，。？！` ink sits in bottom-left of em-box!)
+            if (!isSyllableMode && label.length == 1) {
+                railTextPaint.getTextBounds(label, 0, label.length, textBounds)
+                if (!textBounds.isEmpty) {
+                    railTextPaint.textAlign = Paint.Align.LEFT
+                    canvas.drawText(
+                        label,
+                        cx - textBounds.exactCenterX(),
+                        rowMidY - textBounds.exactCenterY(),
+                        railTextPaint
+                    )
+                    railTextPaint.textAlign = Paint.Align.CENTER
+                } else {
+                    canvas.drawText(label, cx, rowMidY + fontCenterOffset, railTextPaint)
+                }
+            } else {
+                canvas.drawText(label, cx, rowMidY + fontCenterOffset, railTextPaint)
+            }
             if (i < items.lastIndex) {
                 canvas.drawLine(
-                    drawRect.left + 8f * density,
+                    rRect.left + 8f * density,
                     bot,
-                    drawRect.right - 8f * density,
+                    rRect.right - 8f * density,
                     bot,
                     dividerPaint
                 )
             }
         }
-        // Subtle scroll hint fade at bottom when scrollable in borderless mode
-        if (!keyBorder && maxRailScroll() > 1f && railScrollY < maxRailScroll() - 1f) {
+        // Subtle scroll hint fade at bottom when scrollable in borderless mode (preallocated Paint, zero onDraw alloc)
+        val maxScroll = maxRailScroll()
+        if (!keyBorder && theme !is Theme.Custom && maxScroll > 1f && railScrollY < maxScroll - 1f) {
             val fadeH = 14f * density
             val bg = theme.keyboardColor
-            val fadePaint = Paint().apply {
-                shader = LinearGradient(
-                    0f, drawRect.bottom - fadeH, 0f, drawRect.bottom,
+            if (railFadeBottomCached != rRect.bottom || railFadeColorCached != bg) {
+                railFadePaint.shader = LinearGradient(
+                    0f, rRect.bottom - fadeH, 0f, rRect.bottom,
                     bg and 0x00FFFFFF, bg, Shader.TileMode.CLAMP
                 )
+                railFadeBottomCached = rRect.bottom
+                railFadeColorCached = bg
             }
-            canvas.drawRect(drawRect.left, drawRect.bottom - fadeH, drawRect.right, drawRect.bottom, fadePaint)
+            canvas.drawRect(rRect.left, rRect.bottom - fadeH, rRect.right, rRect.bottom, railFadePaint)
         }
         canvas.restore()
     }
@@ -783,7 +851,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
         val shouldDrawCard = keyBorder || key.isAccentStyle || key.role == KeyRole.SPACE
         if (shouldDrawCard) {
-            if (keyBorder && theme.keyShadowColor != 0) {
+            if (keyBorder && !keyBorderStroke && theme.keyShadowColor != 0) {
                 canvas.drawRoundRect(
                     drawRect.left,
                     drawRect.top + 1f * density,
@@ -801,6 +869,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 else -> theme.keyBackgroundColor
             }
             canvas.drawRoundRect(drawRect, keyRadiusPx, keyRadiusPx, keyFillPaint)
+            if (keyBorder && keyBorderStroke && !key.isAccentStyle) {
+                canvas.drawRoundRect(drawRect, keyRadiusPx, keyRadiusPx, keyStrokePaint)
+            }
         }
 
         if (pressed) {
@@ -809,6 +880,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
         val textColor = when {
             key.isAccentStyle -> theme.accentKeyTextColor
+            key.role == KeyRole.SHIFT && layoutKind == LayoutKind.ENGLISH && shiftState == ShiftState.UPPER ->
+                theme.accentKeyBackgroundColor
             key.isAltStyle -> theme.altKeyTextColor
             else -> theme.keyTextColor
         }
@@ -818,6 +891,16 @@ class KeyboardCanvasView(context: Context) : View(context) {
         val cy = drawRect.centerY()
 
         when (key.role) {
+            KeyRole.BACKSPACE -> drawBackspaceIcon(canvas, cx, cy, textColor)
+            KeyRole.SHIFT -> {
+                if (layoutKind == LayoutKind.ENGLISH) {
+                    drawShiftIcon(canvas, cx, cy, textColor, shiftState)
+                } else {
+                    primaryTextPaint.textSize = (if (key.primary == "'") 18f else 14.5f) * scaledDensity
+                    val fm = primaryTextPaint.fontMetrics
+                    canvas.drawText(key.primary, cx, cy - (fm.ascent + fm.descent) * 0.5f, primaryTextPaint)
+                }
+            }
             KeyRole.T9_DIGIT -> {
                 primaryTextPaint.textSize = (if (key.codeChar == '1') 15f else 18.5f) * scaledDensity
                 secondaryTextPaint.textSize = 10.5f * scaledDensity
@@ -852,15 +935,69 @@ class KeyboardCanvasView(context: Context) : View(context) {
             }
             else -> {
                 primaryTextPaint.textSize = when (key.role) {
-                    KeyRole.BACKSPACE -> 19f * scaledDensity
-                    KeyRole.ENTER -> 15.5f * scaledDensity
+                    KeyRole.ENTER -> 15f * scaledDensity
                     KeyRole.SPACE -> 14f * scaledDensity
-                    else -> 14.5f * scaledDensity
+                    else -> 14f * scaledDensity
                 }
                 val fm = primaryTextPaint.fontMetrics
                 canvas.drawText(key.primary, cx, cy - (fm.ascent + fm.descent) * 0.5f, primaryTextPaint)
             }
         }
+    }
+
+    private fun drawShiftIcon(canvas: Canvas, cx: Float, cy: Float, color: Int, state: ShiftState) {
+        val s = 8.5f * density
+        val yShift = if (state == ShiftState.LOCKED) -1.2f * density else 0f
+        iconPath.reset()
+        iconPath.moveTo(cx, cy - s + yShift)
+        iconPath.lineTo(cx + s * 0.92f, cy + s * 0.08f + yShift)
+        iconPath.lineTo(cx + s * 0.42f, cy + s * 0.08f + yShift)
+        iconPath.lineTo(cx + s * 0.42f, cy + s * 0.82f + yShift)
+        iconPath.lineTo(cx - s * 0.42f, cy + s * 0.82f + yShift)
+        iconPath.lineTo(cx - s * 0.42f, cy + s * 0.08f + yShift)
+        iconPath.lineTo(cx - s * 0.92f, cy + s * 0.08f + yShift)
+        iconPath.close()
+
+        if (state == ShiftState.LOWER) {
+            iconStrokePaint.color = color
+            iconStrokePaint.strokeWidth = 1.75f * density
+            canvas.drawPath(iconPath, iconStrokePaint)
+        } else {
+            iconFillPaint.color = color
+            canvas.drawPath(iconPath, iconFillPaint)
+            if (state == ShiftState.LOCKED) {
+                val barY = cy + s * 1.18f + yShift
+                iconStrokePaint.color = color
+                iconStrokePaint.strokeWidth = 1.9f * density
+                canvas.drawLine(cx - s * 0.55f, barY, cx + s * 0.55f, barY, iconStrokePaint)
+            }
+        }
+    }
+
+    private fun drawBackspaceIcon(canvas: Canvas, cx: Float, cy: Float, color: Int) {
+        val hw = 10f * density
+        val hh = 6.8f * density
+        val tipX = cx - hw
+        val bodyLeft = cx - hw * 0.42f
+        val bodyRight = cx + hw * 0.92f
+
+        iconPath.reset()
+        iconPath.moveTo(tipX, cy)
+        iconPath.lineTo(bodyLeft, cy - hh)
+        iconPath.lineTo(bodyRight, cy - hh)
+        iconPath.lineTo(bodyRight, cy + hh)
+        iconPath.lineTo(bodyLeft, cy + hh)
+        iconPath.close()
+
+        iconStrokePaint.color = color
+        iconStrokePaint.strokeWidth = 1.7f * density
+        canvas.drawPath(iconPath, iconStrokePaint)
+
+        // Inner '×' centered inside the rectangular body
+        val xCx = (bodyLeft + bodyRight) * 0.5f + 0.4f * density
+        val xr = 2.9f * density
+        canvas.drawLine(xCx - xr, cy - xr, xCx + xr, cy + xr, iconStrokePaint)
+        canvas.drawLine(xCx + xr, cy - xr, xCx - xr, cy + xr, iconStrokePaint)
     }
 
     private fun drawLongPressPopup(
@@ -874,7 +1011,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
         val totalW = cellW * count
         val boxH = 44f * density
         val left = (anchor.centerX() - totalW * 0.5f).coerceIn(6f * density, width - totalW - 6f * density)
-        val top = (anchor.top - boxH - 6f * density).coerceAtLeast(4f * density)
+        // Parent containers have clipChildren=false, so Row-0 popup rises cleanly above Row 0 over the top bar
+        val top = anchor.top - boxH - 6f * density
         popupRect.set(left, top, left + totalW, top + boxH)
 
         canvas.drawRoundRect(popupRect, 8f * density, 8f * density, popupBgPaint)
@@ -1000,6 +1138,19 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 val x = event.getX(idx)
                 val y = event.getY(idx)
 
+                // If a long-press popup was active on another finger, commit/dismiss it before rollover
+                if (activePopupSpec != null) {
+                    val spec = activePopupSpec!!
+                    val sel = activePopupSelectedIdx
+                    activePopupSpec = null
+                    activePopupAnchor = null
+                    activePopupSelectedIdx = -1
+                    activeLongPressPointerId = -1
+                    if (sel in spec.row.indices) {
+                        listener?.onDirectCommit(spec.row[sel], fromLongPressPopup = true)
+                    }
+                }
+
                 // Multi-touch rollover: commit any previous unconsumed primary key immediately
                 for (i in 0 until activePointers.size()) {
                     val prev = activePointers.valueAt(i)
@@ -1015,8 +1166,10 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
                 val inRail = !railRect.isEmpty && railRect.contains(x, y)
                 if (inRail) {
-                    val rIdx = ((y - railRect.top + railScrollY) / railRowHeight).toInt()
                     val items = currentRailItems()
+                    val rRect = railContentRect()
+                    val topBase = rRect.top + railContentTopOffset(items.size, rRect.height())
+                    val rIdx = ((y - topBase + railScrollY) / railRowHeight).toInt()
                     activePointers.put(
                         pid,
                         PointerState(
@@ -1121,17 +1274,22 @@ class KeyboardCanvasView(context: Context) : View(context) {
                             listener?.onBackspaceSwipeLeft()
                         }
                     } else if (!ps.consumed && key != null) {
-                        // Drift tolerance: allow small drift inside expanded rect; cancel long-press if moved far
+                        // Sticky 6dp drift tolerance around current key; only retarget via unexpanded hitTest once outside
                         if (abs(x - ps.downX) > touchSlop * 1.5f || abs(y - ps.downY) > touchSlop * 1.5f) {
                             if (pId == activeLongPressPointerId) {
                                 handler.removeCallbacks(longPressRunnable)
                             }
-                            val drifted = hitTestKey(x, y, expandPx = 6f * density)
-                            if (drifted != null && drifted.id != key.id &&
-                                (drifted.role == KeyRole.T9_DIGIT || drifted.role == KeyRole.ALPHA)
-                            ) {
-                                ps.key = drifted
-                                invalidate()
+                            val pad = 6f * density
+                            val stillSticky = x >= key.rect.left - pad && x <= key.rect.right + pad &&
+                                y >= key.rect.top - pad && y <= key.rect.bottom + pad
+                            if (!stillSticky) {
+                                val drifted = hitTestKey(x, y, expandPx = 0f)
+                                if (drifted != null && drifted.id != key.id &&
+                                    (drifted.role == KeyRole.T9_DIGIT || drifted.role == KeyRole.ALPHA)
+                                ) {
+                                    ps.key = drifted
+                                    invalidate()
+                                }
                             }
                         }
                     }

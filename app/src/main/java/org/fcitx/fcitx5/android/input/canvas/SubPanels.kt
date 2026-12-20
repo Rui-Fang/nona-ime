@@ -4,23 +4,29 @@ import android.content.Context
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.viewpager2.widget.ViewPager2
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.data.InputFeedbacks
+import org.fcitx.fcitx5.android.data.RecentlyUsed
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.clipboard.CommonPhraseManager
 import org.fcitx.fcitx5.android.data.theme.Theme
+import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.input.picker.PickerData
 import splitties.dimensions.dp
+import kotlin.math.ceil
 
 /**
  * Self-contained Clipboard + Common Phrases panel (2 tabs, zero mechdancer DI).
@@ -91,12 +97,13 @@ class ClipboardPanelView(
 
         override fun onBindViewHolder(holder: RowHolder, position: Int) {
             val text = items[position]
+            val radiusPx = dp(ThemeManager.prefs.clipboardEntryRadius.getValue()).toFloat()
             holder.tv.text = text
             theme?.let { t ->
                 holder.tv.setTextColor(t.keyTextColor)
                 holder.tv.background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(8).toFloat()
+                    cornerRadius = radiusPx
                     setColor(t.clipboardEntryColor)
                 }
             }
@@ -129,7 +136,11 @@ class ClipboardPanelView(
 
     fun applyTheme(t: Theme) {
         theme = t
-        setBackgroundColor(t.keyboardColor)
+        if (t is Theme.Custom) {
+            background = null
+        } else {
+            setBackgroundColor(t.keyboardColor)
+        }
         updateTabStyles()
         listAdapter.notifyDataSetChanged()
     }
@@ -161,57 +172,115 @@ class ClipboardPanelView(
 }
 
 /**
- * Self-contained Symbol & Emoji Picker Panel using [PickerData].
+ * Self-contained Symbol & Emoji Picker Panel using horizontal [ViewPager2] swipe paging,
+ * matching v0.1.0 density & typography (Emoji 7x3 @ 24sp, Symbol 10x3 @ 19sp) with RecentlyUsed.
  */
 class SymbolPickerPanelView(
     context: Context,
     private val onCommitSymbol: (String) -> Unit,
     private val onBackspace: () -> Unit,
-    private val onClose: () -> Unit
+    private val onClose: () -> Unit,
+    private val onModeChanged: ((Boolean) -> Unit)? = null
 ) : LinearLayout(context) {
+
+    private data class PageSpec(
+        val catIndex: Int,
+        val pageIndexInCat: Int,
+        val totalPagesInCat: Int,
+        val cols: Int,
+        val rows: Int,
+        val textSizeSp: Float,
+        val items: List<String>
+    )
 
     private var theme: Theme? = null
     private var emojiMode = false
     private var selectedCatIdx = 0
-    private var currentItems: Array<String> = emptyArray()
+    private var pages: List<PageSpec> = emptyList()
+    private var catFirstPage: IntArray = IntArray(0)
+    private var suppressPageCallback = false
+
+    private val recentEmoji = runCatching { RecentlyUsed("emoji", 42) }.getOrNull()
+    private val recentSymbol = runCatching { RecentlyUsed("symbol", 60) }.getOrNull()
 
     private val catBar = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
     }
 
-    private class SymHolder(val tv: TextView) : RecyclerView.ViewHolder(tv)
+    private val pageIndicatorBar = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER
+    }
 
-    private val gridAdapter = object : RecyclerView.Adapter<SymHolder>() {
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SymHolder {
-            val tv = TextView(parent.context).apply {
-                gravity = Gravity.CENTER
-                textSize = 18f
+    private class PageHolder(val container: LinearLayout) : RecyclerView.ViewHolder(container)
+
+    private val pagerAdapter = object : RecyclerView.Adapter<PageHolder>() {
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageHolder {
+            val colLayout = LinearLayout(parent.context).apply {
+                orientation = VERTICAL
+                setPadding(dp(4), dp(2), dp(4), dp(2))
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(44)
+                    ViewGroup.LayoutParams.MATCH_PARENT
                 )
             }
-            return SymHolder(tv)
+            return PageHolder(colLayout)
         }
 
-        override fun getItemCount(): Int = currentItems.size
+        override fun getItemCount(): Int = pages.size
 
-        override fun onBindViewHolder(holder: SymHolder, position: Int) {
-            val sym = currentItems[position]
-            holder.tv.text = sym
-            theme?.let { holder.tv.setTextColor(it.keyTextColor) }
-            holder.tv.setOnClickListener {
-                InputFeedbacks.hapticFeedback(holder.tv)
-                onCommitSymbol(sym)
+        override fun onBindViewHolder(holder: PageHolder, position: Int) {
+            val spec = pages[position]
+            val t = theme
+            holder.container.removeAllViews()
+            var idx = 0
+            for (r in 0 until spec.rows) {
+                val rowView = LinearLayout(holder.container.context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER
+                }
+                for (c in 0 until spec.cols) {
+                    val sym = spec.items.getOrNull(idx++)
+                    val tv = TextView(holder.container.context).apply {
+                        gravity = Gravity.CENTER
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, spec.textSizeSp)
+                        maxLines = 1
+                        includeFontPadding = false
+                        if (sym != null) {
+                            text = sym
+                            t?.let { setTextColor(it.keyTextColor) }
+                            setOnClickListener {
+                                InputFeedbacks.hapticFeedback(this)
+                                if (emojiMode) recentEmoji?.insert(sym) else recentSymbol?.insert(sym)
+                                onCommitSymbol(sym)
+                            }
+                        } else {
+                            text = ""
+                        }
+                    }
+                    rowView.addView(tv, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                }
+                holder.container.addView(rowView, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
             }
         }
     }
 
-    private val rv = RecyclerView(context).apply {
-        layoutManager = GridLayoutManager(context, 7)
-        adapter = gridAdapter
-        itemAnimator = null
+    private val viewPager = ViewPager2(context).apply {
+        orientation = ViewPager2.ORIENTATION_HORIZONTAL
+        offscreenPageLimit = 1
+        adapter = pagerAdapter
+        registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+            override fun onPageSelected(position: Int) {
+                if (suppressPageCallback) return
+                val spec = pages.getOrNull(position) ?: return
+                if (spec.catIndex != selectedCatIdx) {
+                    selectedCatIdx = spec.catIndex
+                    updateCategorySelectionVisuals()
+                }
+                updatePageDots(spec.pageIndexInCat, spec.totalPagesInCat)
+            }
+        })
     }
 
     private val bottomBar = LinearLayout(context).apply {
@@ -222,48 +291,159 @@ class SymbolPickerPanelView(
 
     init {
         orientation = VERTICAL
-        addView(catBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(36)))
-        addView(rv, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-        addView(bottomBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(40)))
+        addView(catBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(34)))
+        addView(viewPager, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        addView(pageIndicatorBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(10)))
+        addView(bottomBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(38)))
     }
 
     fun openMode(emoji: Boolean, t: Theme) {
         theme = t
         emojiMode = emoji
-        selectedCatIdx = 0
-        setBackgroundColor(t.keyboardColor)
+        if (t is Theme.Custom) {
+            background = null
+        } else {
+            setBackgroundColor(t.keyboardColor)
+        }
+        buildPages()
+        // Default to first non-empty category (skip empty RecentlyUsed)
+        val recent = if (emojiMode) recentEmoji?.items.orEmpty() else recentSymbol?.items.orEmpty()
+        selectedCatIdx = if (recent.isNotEmpty()) 0 else 1
         rebuildCategoryBar()
         rebuildBottomBar()
-        loadSelectedCategory()
+        val targetPage = catFirstPage.getOrElse(selectedCatIdx) { 0 }
+        suppressPageCallback = true
+        viewPager.setCurrentItem(targetPage, false)
+        suppressPageCallback = false
+        pages.getOrNull(targetPage)?.let { updatePageDots(it.pageIndexInCat, it.totalPagesInCat) }
     }
 
-    private fun categories(): List<Pair<PickerData.Category, Array<String>>> =
-        if (emojiMode) PickerData.Emoji else PickerData.Symbol
+    private fun categoriesWithRecent(): List<Pair<PickerData.Category, List<String>>> {
+        val recent = if (emojiMode) recentEmoji?.items.orEmpty() else recentSymbol?.items.orEmpty()
+        val base = if (emojiMode) PickerData.Emoji else PickerData.Symbol
+        val out = ArrayList<Pair<PickerData.Category, List<String>>>(base.size + 1)
+        out.add(PickerData.RecentlyUsedCategory to recent)
+        for ((cat, arr) in base) {
+            out.add(cat to arr.toList())
+        }
+        return out
+    }
+
+    private fun buildPages() {
+        val cats = categoriesWithRecent()
+        val built = ArrayList<PageSpec>(64)
+        val firstPages = IntArray(cats.size)
+        val rows = 3
+        cats.forEachIndexed { catIdx, (_, items) ->
+            firstPages[catIdx] = built.size
+            val cols = when {
+                emojiMode -> 7
+                // Paired brackets / wider symbols look better at 7 cols; standard symbols at 10 cols
+                items.any { it.length >= 2 } -> 7
+                else -> 10
+            }
+            val textSp = if (emojiMode) 24f else 19f
+            val perPage = cols * rows
+            val pageCount = maxOf(1, ceil(items.size / perPage.toDouble()).toInt())
+            for (p in 0 until pageCount) {
+                val from = p * perPage
+                val to = minOf(items.size, from + perPage)
+                val slice = if (from < to) items.subList(from, to) else emptyList()
+                built.add(
+                    PageSpec(
+                        catIndex = catIdx,
+                        pageIndexInCat = p,
+                        totalPagesInCat = pageCount,
+                        cols = cols,
+                        rows = rows,
+                        textSizeSp = textSp,
+                        items = slice
+                    )
+                )
+            }
+        }
+        pages = built
+        catFirstPage = firstPages
+        pagerAdapter.notifyDataSetChanged()
+    }
 
     private fun rebuildCategoryBar() {
         catBar.removeAllViews()
         val t = theme ?: return
         catBar.setBackgroundColor(t.barColor)
-        val cats = categories()
+        val cats = categoriesWithRecent()
         cats.forEachIndexed { idx, (cat, _) ->
-            val tv = TextView(context).apply {
-                text = cat.label.ifEmpty { "•" }
-                textSize = 13f
-                gravity = Gravity.CENTER
-                setTextColor(if (idx == selectedCatIdx) t.accentKeyBackgroundColor else t.altKeyTextColor)
-                setOnClickListener {
-                    selectedCatIdx = idx
-                    rebuildCategoryBar()
-                    loadSelectedCategory()
+            val v: View = if (cat.icon != 0 && emojiMode) {
+                ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    setImageResource(cat.icon)
+                    setPadding(dp(4), dp(6), dp(4), dp(6))
+                    setColorFilter(if (idx == selectedCatIdx) t.accentKeyBackgroundColor else t.altKeyTextColor)
+                    setOnClickListener { selectCategory(idx) }
+                }
+            } else {
+                TextView(context).apply {
+                    text = cat.label.ifEmpty { "•" }
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    setTextColor(if (idx == selectedCatIdx) t.accentKeyBackgroundColor else t.altKeyTextColor)
+                    setOnClickListener { selectCategory(idx) }
                 }
             }
-            catBar.addView(tv, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            catBar.addView(v, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        }
+    }
+
+    private fun updateCategorySelectionVisuals() {
+        val t = theme ?: return
+        for (i in 0 until catBar.childCount) {
+            val active = i == selectedCatIdx
+            val color = if (active) t.accentKeyBackgroundColor else t.altKeyTextColor
+            when (val child = catBar.getChildAt(i)) {
+                is ImageView -> child.setColorFilter(color)
+                is TextView -> child.setTextColor(color)
+            }
+        }
+    }
+
+    private fun selectCategory(idx: Int) {
+        selectedCatIdx = idx
+        updateCategorySelectionVisuals()
+        val target = catFirstPage.getOrElse(idx) { 0 }
+        suppressPageCallback = true
+        viewPager.setCurrentItem(target, false)
+        suppressPageCallback = false
+        pages.getOrNull(target)?.let { updatePageDots(it.pageIndexInCat, it.totalPagesInCat) }
+    }
+
+    private fun updatePageDots(pageIdx: Int, totalPages: Int) {
+        pageIndicatorBar.removeAllViews()
+        val t = theme ?: return
+        if (totalPages <= 1) return
+        val maxDots = minOf(totalPages, 12)
+        val activeDot = if (totalPages <= maxDots) pageIdx else (pageIdx * maxDots / totalPages).coerceIn(0, maxDots - 1)
+        val dotSize = dp(4)
+        for (i in 0 until maxDots) {
+            val dot = View(context).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(if (i == activeDot) t.accentKeyBackgroundColor else t.dividerColor)
+                }
+            }
+            pageIndicatorBar.addView(
+                dot,
+                LayoutParams(dotSize, dotSize).apply {
+                    marginStart = dp(3)
+                    marginEnd = dp(3)
+                }
+            )
         }
     }
 
     private fun rebuildBottomBar() {
         bottomBar.removeAllViews()
         val t = theme ?: return
+        val radiusPx = dp(ThemeManager.prefs.keyRadius.getValue()).toFloat()
         fun makeBtn(label: String, accent: Boolean = false, onClick: () -> Unit): TextView =
             TextView(context).apply {
                 text = label
@@ -272,7 +452,7 @@ class SymbolPickerPanelView(
                 setTextColor(if (accent) t.accentKeyBackgroundColor else t.altKeyTextColor)
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(6).toFloat()
+                    cornerRadius = radiusPx
                     setColor(t.altKeyBackgroundColor)
                 }
                 setOnClickListener {
@@ -280,18 +460,10 @@ class SymbolPickerPanelView(
                     onClick()
                 }
             }
-        bottomBar.addView(makeBtn("返回") { onClose() }, LayoutParams(0, dp(34), 1f).apply { marginEnd = dp(4) })
-        bottomBar.addView(makeBtn("符号", !emojiMode) { openMode(false, t) }, LayoutParams(0, dp(34), 1f).apply { marginEnd = dp(4) })
-        bottomBar.addView(makeBtn("表情", emojiMode) { openMode(true, t) }, LayoutParams(0, dp(34), 1f).apply { marginEnd = dp(4) })
-        bottomBar.addView(makeBtn("⌫") { onBackspace() }, LayoutParams(0, dp(34), 1f))
-    }
-
-    private fun loadSelectedCategory() {
-        val cats = categories()
-        currentItems = cats.getOrNull(selectedCatIdx)?.second ?: emptyArray()
-        (rv.layoutManager as? GridLayoutManager)?.spanCount = if (emojiMode) 7 else 6
-        gridAdapter.notifyDataSetChanged()
-        rv.scrollToPosition(0)
+        bottomBar.addView(makeBtn("返回") { onClose() }, LayoutParams(0, dp(32), 1f).apply { marginEnd = dp(4) })
+        bottomBar.addView(makeBtn("符号", !emojiMode) { openMode(false, t); onModeChanged?.invoke(false) }, LayoutParams(0, dp(32), 1f).apply { marginEnd = dp(4) })
+        bottomBar.addView(makeBtn("表情", emojiMode) { openMode(true, t); onModeChanged?.invoke(true) }, LayoutParams(0, dp(32), 1f).apply { marginEnd = dp(4) })
+        bottomBar.addView(makeBtn("⌫") { onBackspace() }, LayoutParams(0, dp(32), 1f))
     }
 }
 
@@ -317,13 +489,25 @@ class TextEditingPanelView(
 
     fun applyTheme(t: Theme) {
         theme = t
-        setBackgroundColor(t.keyboardColor)
+        if (t is Theme.Custom) {
+            background = null
+        } else {
+            setBackgroundColor(t.keyboardColor)
+        }
         rebuild()
+    }
+
+    fun resetSelectionState() {
+        if (selecting) {
+            selecting = false
+            rebuild()
+        }
     }
 
     private fun rebuild() {
         removeAllViews()
         val t = theme ?: return
+        val radiusPx = dp(ThemeManager.prefs.textEditingButtonRadius.getValue()).toFloat()
         val rows = listOf(
             listOf("全选" to EditAction.SELECT_ALL, "↑" to EditAction.UP, "复制" to EditAction.COPY),
             listOf("←" to EditAction.LEFT, (if (selecting) "选择中" else "选择") to EditAction.SELECT_TOGGLE, "→" to EditAction.RIGHT),
@@ -341,7 +525,7 @@ class TextEditingPanelView(
                     setTextColor(if (active) t.accentKeyTextColor else t.keyTextColor)
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(8).toFloat()
+                        cornerRadius = radiusPx
                         setColor(if (active) t.accentKeyBackgroundColor else t.keyBackgroundColor)
                     }
                     setOnClickListener {

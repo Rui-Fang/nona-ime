@@ -39,15 +39,20 @@ object UserDataManager {
     )
 
     private fun writeFileTree(srcDir: File, destPrefix: String, dest: ZipOutputStream) {
+        if (!srcDir.isDirectory) return
         dest.putNextEntry(ZipEntry("$destPrefix/"))
+        dest.closeEntry()
         srcDir.walkTopDown().forEach { f ->
             val related = f.relativeTo(srcDir)
             if (related.path != "") {
+                val rel = related.path.replace(File.separatorChar, '/')
                 if (f.isDirectory) {
-                    dest.putNextEntry(ZipEntry("$destPrefix/${related.path}/"))
+                    dest.putNextEntry(ZipEntry("$destPrefix/$rel/"))
+                    dest.closeEntry()
                 } else if (f.isFile) {
-                    dest.putNextEntry(ZipEntry("$destPrefix/${related.path}"))
-                    f.inputStream().use { it.copyTo(dest) }
+                    dest.putNextEntry(ZipEntry("$destPrefix/$rel"))
+                    f.inputStream().buffered().use { it.copyTo(dest) }
+                    dest.closeEntry()
                 }
             }
         }
@@ -55,7 +60,7 @@ object UserDataManager {
 
     private val sharedPrefsDir = File(appContext.applicationInfo.dataDir, "shared_prefs")
     private val dataBasesDir = File(appContext.applicationInfo.dataDir, "databases")
-    private val externalDir = appContext.getExternalFilesDir(null)!!
+    private val externalDir: File? get() = appContext.getExternalFilesDir(null)
     private val recentlyUsedDir = appContext.filesDir.resolve(RecentlyUsed.DIR_NAME)
     private val commonPhrasesFile = File(appContext.filesDir, "common_phrases.json")
     private val customFontsDir = File(appContext.filesDir, "fonts")
@@ -112,7 +117,9 @@ object UserDataManager {
                     }
             }
             // external (exclude bulky static offline ASR models under external/asr/)
-            writeFileTreeFiltered(externalDir, "external", zipStream, excludeTopLevelDirs = setOf("asr"))
+            externalDir?.let { ext ->
+                writeFileTreeFiltered(ext, "external", zipStream, excludeTopLevelDirs = setOf("asr"))
+            }
             // internal common phrases & custom fonts
             if (commonPhrasesFile.isFile) {
                 zipStream.putNextEntry(ZipEntry("files/common_phrases.json"))
@@ -170,7 +177,7 @@ object UserDataManager {
                     errorRuntime(R.string.exception_user_data_package_name_mismatch)
                 copyDir(File(tempDir, "shared_prefs"), sharedPrefsDir)
                 copyDir(File(tempDir, "databases"), dataBasesDir)
-                copyDir(File(tempDir, "external"), externalDir)
+                externalDir?.let { ext -> copyDir(File(tempDir, "external"), ext) }
                 val importedPhrases = File(tempDir, "files/common_phrases.json")
                 if (importedPhrases.isFile) {
                     commonPhrasesFile.parentFile?.mkdirs()
@@ -184,10 +191,12 @@ object UserDataManager {
                 }
                 val importedUser = File(tempDir, "files/nona_user")
                 if (importedUser.isDirectory) {
+                    nonaUserDir.deleteRecursively()
                     copyDir(importedUser, nonaUserDir)
                 }
                 val importedDicts = File(tempDir, "files/nona_dicts")
                 if (importedDicts.isDirectory) {
+                    nonaDictsDir.deleteRecursively()
                     copyDir(importedDicts, nonaDictsDir)
                 }
                 // keep importing recently_used for backwords compatibility

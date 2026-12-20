@@ -75,7 +75,7 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
             ChineseLayoutMode.Qwerty -> "26键"
             ChineseLayoutMode.Shuangpin -> "双拼"
         }
-        val occMode = prefs.engine.openccMode.getValue()
+        val occMode = prefs.engine.resolveOpenCcMode()
         val occLabel = when (occMode) {
             OpenCcModeOption.Off -> "简体"
             OpenCcModeOption.S2T -> "繁体"
@@ -94,7 +94,7 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
                 ActionId.CYCLE_OPENCC,
                 if (occMode.isTraditional) R.drawable.ic_fcitx_status_chttrans_trad else R.drawable.ic_fcitx_status_chttrans_simp,
                 occLabel,
-                occMode != OpenCcModeOption.Off
+                occMode.isTraditional
             ),
             TileSpec(ActionId.VOICE, R.drawable.ic_baseline_keyboard_voice_24, "语音输入"),
             TileSpec(ActionId.CLIPBOARD, R.drawable.ic_clipboard, "剪贴板"),

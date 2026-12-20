@@ -31,6 +31,11 @@ pub fn encode_snapshot_to_buf(
     if out.len() < 32 {
         return 0;
     }
+    let commit_len_peek = session.pending_commit.as_deref().map(|s| s.len()).unwrap_or(0);
+    let stroke_len_peek = session.stroke_filter().len();
+    if 32 + commit_len_peek + stroke_len_peek > out.len() {
+        return 0;
+    }
     let commit = session.take_commit();
     let commit_bytes = commit.as_deref().unwrap_or("").as_bytes();
     let stroke = session.stroke_filter();

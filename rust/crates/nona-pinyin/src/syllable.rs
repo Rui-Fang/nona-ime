@@ -176,10 +176,13 @@ pub enum Final {
     UE = 34,
     NG = 35,
     Zero = 36,
+    M = 37,
+    N = 38,
+    HM = 39,
 }
 
 impl Final {
-    pub const ALL: [Final; 36] = [
+    pub const ALL: [Final; 39] = [
         Final::A, Final::AI, Final::AN, Final::ANG, Final::AO,
         Final::E, Final::EI, Final::EN, Final::ENG, Final::ER,
         Final::O, Final::ONG, Final::OU,
@@ -188,6 +191,7 @@ impl Final {
         Final::U, Final::UA, Final::UO, Final::UAI, Final::UI,
         Final::UAN, Final::UN, Final::UANG,
         Final::V, Final::VE, Final::UE, Final::NG, Final::Zero,
+        Final::M, Final::N, Final::HM,
     ];
 
     #[inline]
@@ -201,6 +205,7 @@ impl Final {
             24 => Final::U, 25 => Final::UA, 26 => Final::UO, 27 => Final::UAI, 28 => Final::UI,
             29 => Final::UAN, 30 => Final::UN, 31 => Final::UANG,
             32 => Final::V, 33 => Final::VE, 34 => Final::UE, 35 => Final::NG, 36 => Final::Zero,
+            37 => Final::M, 38 => Final::N, 39 => Final::HM,
             _ => Final::Invalid,
         }
     }
@@ -217,6 +222,7 @@ impl Final {
             Final::U => "u", Final::UA => "ua", Final::UO => "uo", Final::UAI => "uai", Final::UI => "ui",
             Final::UAN => "uan", Final::UN => "un", Final::UANG => "uang",
             Final::V => "v", Final::VE => "ve", Final::UE => "ue", Final::NG => "ng",
+            Final::M => "m", Final::N => "n", Final::HM => "hm",
         }
     }
 
@@ -300,12 +306,12 @@ fn parse_canonical(s: &str) -> Option<SyllableId> {
     if s.is_empty() {
         return None;
     }
-    // Special nasal/interjection syllables
+    // Special nasal/interjection syllables (distinct from initial-only Final::Zero abbreviations)
     match s {
-        "m" => return Some(SyllableId::new(Initial::M, Final::Zero)),
-        "n" => return Some(SyllableId::new(Initial::N, Final::Zero)),
+        "m" => return Some(SyllableId::new(Initial::Zero, Final::M)),
+        "n" => return Some(SyllableId::new(Initial::Zero, Final::N)),
         "ng" => return Some(SyllableId::new(Initial::Zero, Final::NG)),
-        "hm" => return Some(SyllableId::new(Initial::H, Final::Zero)),
+        "hm" => return Some(SyllableId::new(Initial::Zero, Final::HM)),
         "hng" => return Some(SyllableId::new(Initial::H, Final::NG)),
         _ => {}
     }

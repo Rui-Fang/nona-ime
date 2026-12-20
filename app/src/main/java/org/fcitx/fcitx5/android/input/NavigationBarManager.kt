@@ -24,9 +24,12 @@ class NavigationBarManager {
     private var shouldUpdateNavbarBackground = false
 
     private fun Window.useSystemNavbarBackground(enabled: Boolean) {
-        // 35+ enforces edge to edge and we must draw behind navbar
+        // On Android 15+ (SDK 35+), edge-to-edge is enforced; explicitly disable decorFitsSystemWindows
+        // so IME views consistently receive navigation bar window insets (except One UI 7).
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             WindowCompat.setDecorFitsSystemWindows(this, enabled)
+        } else if (!DeviceUtil.isSamsungOneUI) {
+            WindowCompat.setDecorFitsSystemWindows(this, false)
         }
     }
 

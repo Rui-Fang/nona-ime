@@ -3,8 +3,10 @@ package org.fcitx.fcitx5.android.engine
 import android.content.Context
 import android.content.res.AssetFileDescriptor
 import android.os.ParcelFileDescriptor
+import androidx.core.os.UserManagerCompat
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.fcitx.fcitx5.android.utils.extract
 import timber.log.Timber
 import java.io.File
 import java.io.InputStream
@@ -85,9 +87,15 @@ object NonaEngineManager {
             if (handle != 0L) return true
             NonaEngineBridge.ensureLoaded()
             val t0 = System.nanoTime()
-            val filesDir = context.filesDir
-            appFilesDir = filesDir
-            val userDir = File(filesDir, "nona_user").apply { mkdirs() }
+            val unlocked = UserManagerCompat.isUserUnlocked(context)
+            val userDirPath = if (unlocked) {
+                val filesDir = context.filesDir
+                appFilesDir = filesDir
+                File(filesDir, "nona_user").apply { mkdirs() }.absolutePath
+            } else {
+                // Direct Boot lock screen: run strictly in-memory without touching CE storage
+                ""
+            }
 
             val bd = openDetachedAssetFd(context, "nona/base.ndict")
             val lm = openDetachedAssetFd(context, "nona/base.nlm")
@@ -103,7 +111,7 @@ object NonaEngineManager {
                 cz.fd, cz.offset, cz.length,
                 st.fd, st.offset, st.length,
                 en.fd, en.offset, en.length,
-                userDir.absolutePath
+                userDirPath
             )
             if (handle == 0L) {
                 Timber.e("Failed to initialize Nona Rust engine from APK asset FDs")
@@ -210,6 +218,9 @@ object NonaEngineManager {
 
     fun refreshSnapshot(maxCands: Int = 120): EngineSnapshot =
         dispatchEvent(NonaEngineBridge.EVENT_REFRESH, 0L, 0L, maxCands)
+
+    fun forgetCandidate(index: Int, maxCands: Int = 48): EngineSnapshot =
+        dispatchEvent(NonaEngineBridge.EVENT_FORGET_CANDIDATE, index.toLong(), 0L, maxCands)
 
     fun setSurroundingContext(textBefore: String) {
         synchronized(lock) {
@@ -432,29 +443,22 @@ object NonaEngineManager {
 
         if (lower.endsWith(".ndict")) {
             outFile.outputStream().use { inputStream.copyTo(it) }
-            entryCount = 0
+            val inspected = NonaEngineBridge.nativeInspectNdict(outFile.absolutePath)
+            if (inspected < 0) {
+                outFile.delete()
+                throw IllegalArgumentException("Invalid or corrupted .ndict dictionary: $displayName")
+            }
+            entryCount = inspected
         } else {
             val tmpDir = File(context.cacheDir, "nona_import_$id").apply { mkdirs() }
             try {
                 val compileInput: File = if (lower.endsWith(".zip")) {
                     ZipInputStream(inputStream).use { zis ->
-                        var entry = zis.nextEntry
-                        while (entry != null) {
-                            val target = File(tmpDir, entry.name).canonicalFile
-                            if (target.path.startsWith(tmpDir.canonicalPath)) {
-                                if (entry.isDirectory) {
-                                    target.mkdirs()
-                                } else {
-                                    target.parentFile?.mkdirs()
-                                    target.outputStream().use { zis.copyTo(it) }
-                                }
-                            }
-                            entry = zis.nextEntry
-                        }
+                        zis.extract(tmpDir, maxTotalBytes = 256L * 1024L * 1024L)
                     }
-                    // Pick top-level .dict.yaml (preferring one containing import_tables, else shallowest)
+                    // Pick top-level .dict.yaml (scanning YAML header line-by-line up to "..." to avoid OOM)
                     val yamls = tmpDir.walkTopDown().filter { it.isFile && it.name.endsWith(".dict.yaml") }.toList()
-                    yamls.firstOrNull { it.readText().contains("import_tables:") }
+                    yamls.firstOrNull { yamlHeaderHasImportTables(it) }
                         ?: yamls.minByOrNull { it.relativeTo(tmpDir).path.length }
                         ?: throw IllegalArgumentException("No .dict.yaml found in zip archive")
                 } else {
@@ -498,6 +502,20 @@ object NonaEngineManager {
         }
         meta
     }
+
+    private fun yamlHeaderHasImportTables(file: File): Boolean = runCatching {
+        file.bufferedReader().use { br ->
+            var lines = 0
+            while (lines < 64) {
+                val line = br.readLine() ?: break
+                lines++
+                val trimmed = line.trim()
+                if (trimmed == "...") break
+                if (trimmed.startsWith("import_tables:")) return@use true
+            }
+            false
+        }
+    }.getOrDefault(false)
 
     private fun remountExternalDictsLocked() {
         if (handle == 0L || appFilesDir == null) return

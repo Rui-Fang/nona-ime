@@ -199,7 +199,9 @@ class PinyinDictionaryFragment : Fragment() {
         val ctx = requireContext()
         val cr = ctx.contentResolver
         lifecycleScope.withLoadingDialog(ctx, R.string.external_dict_compiling) {
-            val fileName = cr.queryFileName(uri) ?: "imported.dict.yaml"
+            val fileName = cr.queryFileName(uri)
+                ?: uri.lastPathSegment?.substringAfterLast('/')
+                ?: "imported.dict.yaml"
             val result = withContext(Dispatchers.IO) {
                 cr.openInputStream(uri)?.use { stream ->
                     NonaEngineManager.importExternalDict(ctx.applicationContext, fileName, stream)

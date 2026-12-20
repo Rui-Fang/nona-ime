@@ -70,6 +70,7 @@ class PreeditBarView(context: Context) : View(context) {
             totalW += textPaint.measureText(spans[i].text)
             if (i < spans.lastIndex) totalW += 3f * density
         }
+        val innerMaxW = (width - 12f * density) - padH * 2f
         val pillW = (totalW + padH * 2f).coerceAtMost(width - 12f * density)
         pillRect.set(6f * density, padV, 6f * density + pillW, height - padV)
         val radius = 8f * density
@@ -77,7 +78,9 @@ class PreeditBarView(context: Context) : View(context) {
 
         canvas.save()
         canvas.clipRect(pillRect.left + padH * 0.5f, 0f, pillRect.right - padH * 0.5f, height.toFloat())
-        var x = pillRect.left + padH
+        // Keep active typing tail visible when long sentence exceeds available bar width
+        val overflow = (totalW - innerMaxW).coerceAtLeast(0f)
+        var x = pillRect.left + padH - overflow
         val underlineY = baseline + 2.5f * density
         for (i in spans.indices) {
             val sp = spans[i]

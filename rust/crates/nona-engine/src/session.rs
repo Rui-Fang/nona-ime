@@ -10,7 +10,7 @@ use nona_text::{ChaiziTable, EnglishTable, OpenCcMode, OpenCcTable, StrokeTable}
 use nona_user::UserStore;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
-use crate::arena::{DecodeConfig, DecoderMode, IncrementalDecoder};
+use crate::arena::{DecodeConfig, DecodedSegment, DecoderMode, IncrementalDecoder};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 #[repr(u8)]
@@ -59,6 +59,8 @@ pub struct CandidateItem {
     pub consume_end: u16,
     pub syllables: SmallVec<[SyllableId; 6]>,
     pub is_user_word: bool,
+    /// Word-level segments for `CandidateSource::Sentence` (for per-word learning and LM context).
+    pub segments: Vec<DecodedSegment>,
 }
 
 #[derive(Clone, Debug)]
@@ -179,11 +181,7 @@ impl NonaSession {
     }
 
     pub fn is_chaizi_mode(&self) -> bool {
-        self.raw_buffer.starts_with('u')
-            && matches!(
-                self.config.input_mode,
-                InputMode::ChineseQwerty | InputMode::ChineseShuangpin
-            )
+        self.raw_buffer.starts_with('u') && self.config.input_mode == InputMode::ChineseQwerty
     }
 
     pub fn candidates(&self) -> &[CandidateItem] {
@@ -213,7 +211,11 @@ impl NonaSession {
     pub fn set_config(&mut self, cfg: EngineConfig) {
         let mode_changed = cfg.input_mode != self.config.input_mode
             || cfg.shuangpin_scheme != self.config.shuangpin_scheme;
+        let learning_disabled = !cfg.enable_learning;
         self.config = cfg;
+        if learning_disabled {
+            self.surrounding_word = None;
+        }
         if mode_changed {
             self.reset();
         } else {
@@ -222,7 +224,7 @@ impl NonaSession {
     }
 
     pub fn set_surrounding_context(&mut self, text_before_cursor: &str) {
-        if text_before_cursor.is_empty() {
+        if !self.config.enable_learning || text_before_cursor.is_empty() {
             self.surrounding_word = None;
             return;
         }
@@ -298,11 +300,8 @@ impl NonaSession {
             return;
         }
 
-        // 2. `u`-mode Chaizi radical lookup (in 26-key Full Pinyin or Shuangpin when starting with `u`)
-        if matches!(
-            self.config.input_mode,
-            InputMode::ChineseQwerty | InputMode::ChineseShuangpin
-        ) {
+        // 2. `u`-mode Chaizi radical lookup (strictly 26-key Full Pinyin only; never hijack Shuangpin `sh-`/`zh-`!)
+        if self.config.input_mode == InputMode::ChineseQwerty {
             if self.decoder.input().is_empty() && self.raw_buffer.is_empty() && ch == 'u' {
                 self.raw_buffer.push('u');
                 self.refresh_chaizi_outputs();
@@ -317,7 +316,32 @@ impl NonaSession {
             }
         }
 
-        // 3. Chinese Pinyin (T9 / QWERTY / Shuangpin)
+        // 3. Validate ASCII input for Chinese Pinyin modes (T9 / QWERTY / Shuangpin)
+        let norm_ch = match self.config.input_mode {
+            InputMode::ChineseT9 => {
+                if ('1'..='9').contains(&ch) || ch == '\'' {
+                    ch
+                } else {
+                    return;
+                }
+            }
+            InputMode::ChineseQwerty => {
+                if ch.is_ascii_alphabetic() || ch == '\'' {
+                    ch.to_ascii_lowercase()
+                } else {
+                    return;
+                }
+            }
+            InputMode::ChineseShuangpin => {
+                if ch.is_ascii_alphabetic() || ch == ';' || ch == '\'' {
+                    ch.to_ascii_lowercase()
+                } else {
+                    return;
+                }
+            }
+            InputMode::EnglishQwerty => unreachable!(),
+        };
+
         if self.decoder.input().is_empty() {
             let bos = self.initial_lm_state();
             self.decoder
@@ -327,7 +351,7 @@ impl NonaSession {
         let mut dcfg = self.config.decode;
         dcfg.fuzzy = self.config.fuzzy;
         self.decoder
-            .push_char(ch, &dicts, &self.resources.lm, &self.user, &dcfg);
+            .push_char(norm_ch, &dicts, &self.resources.lm, &self.user, &dcfg);
         self.refresh_outputs();
     }
 
@@ -440,7 +464,9 @@ impl NonaSession {
             | CandidateSource::CustomPhrase
             | CandidateSource::MixedEnglish => {
                 let committed = item.display.clone();
-                if item.source == CandidateSource::Chaizi || item.source == CandidateSource::Prediction {
+                if self.config.enable_learning
+                    && (item.source == CandidateSource::Chaizi || item.source == CandidateSource::Prediction)
+                {
                     self.surrounding_word = Some(item.raw_simplified.clone());
                 }
                 self.reset();
@@ -457,26 +483,62 @@ impl NonaSession {
         if item.consume_end >= input_len || item.source == CandidateSource::Sentence {
             // Full commit!
             let mut full_raw = String::new();
+            let mut full_syls: SmallVec<[SyllableId; 8]> = SmallVec::new();
             let mut learn_segs: Vec<(String, String, bool)> = Vec::new();
+            let mut last_word = String::new();
+            let had_prefix = !self.committed_prefix.is_empty();
+
             for (w, syls, _) in &self.committed_prefix {
                 full_raw.push_str(w);
+                full_syls.extend_from_slice(syls);
                 let py = syls.iter().map(|s| s.to_pinyin_string()).collect::<Vec<_>>().join("'");
                 learn_segs.push((w.clone(), py, false));
+                last_word = w.clone();
             }
-            full_raw.push_str(&item.raw_simplified);
-            let py = item
-                .syllables
-                .iter()
-                .map(|s| s.to_pinyin_string())
-                .collect::<Vec<_>>()
-                .join("'");
-            learn_segs.push((item.raw_simplified.clone(), py, item.is_user_word));
+
+            if !item.segments.is_empty() {
+                for seg in &item.segments {
+                    full_raw.push_str(&seg.word);
+                    full_syls.extend_from_slice(&seg.syllables);
+                    let seg_py = seg
+                        .syllables
+                        .iter()
+                        .map(|s| s.to_pinyin_string())
+                        .collect::<Vec<_>>()
+                        .join("'");
+                    learn_segs.push((seg.word.clone(), seg_py, seg.is_user_word));
+                    last_word = seg.word.clone();
+                }
+            } else {
+                full_raw.push_str(&item.raw_simplified);
+                full_syls.extend_from_slice(&item.syllables);
+                let py = item
+                    .syllables
+                    .iter()
+                    .map(|s| s.to_pinyin_string())
+                    .collect::<Vec<_>>()
+                    .join("'");
+                learn_segs.push((item.raw_simplified.clone(), py, item.is_user_word));
+                last_word = item.raw_simplified.clone();
+            }
 
             let display = self.apply_opencc(&full_raw);
             if self.config.enable_learning {
                 self.user.learn_sentence(&learn_segs, now_ms);
+                // Coin manually assembled multi-part phrases (2..=8 chars) into UserDict
+                let char_cnt = full_raw.chars().count();
+                if had_prefix && (2..=8).contains(&char_cnt) && !full_syls.is_empty() {
+                    let full_py = full_syls
+                        .iter()
+                        .map(|s| s.to_pinyin_string())
+                        .collect::<Vec<_>>()
+                        .join("'");
+                    let _ = self.user.add_user_word(&full_py, &full_raw, now_ms);
+                }
+                self.surrounding_word = if last_word.is_empty() { None } else { Some(last_word) };
+            } else {
+                self.surrounding_word = None;
             }
-            self.surrounding_word = Some(item.raw_simplified);
             self.reset();
             if self.config.enable_prediction {
                 self.populate_predictions();
@@ -492,6 +554,33 @@ impl NonaSession {
             self.refresh_outputs();
             None
         }
+    }
+
+    /// Forget a candidate (by index) using its underlying Simplified text, removing personal words if applicable.
+    pub fn forget_candidate(&mut self, idx: usize) -> bool {
+        let Some(item) = self.candidates.get(idx).cloned() else {
+            return false;
+        };
+        let py = item
+            .syllables
+            .iter()
+            .map(|s| s.to_pinyin_string())
+            .collect::<Vec<_>>()
+            .join("'");
+        let changed = if item.is_user_word {
+            self.user.remove_user_word(&py, &item.raw_simplified)
+        } else {
+            self.user.forget_history_word(&item.raw_simplified)
+        };
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+            if self.is_composing() {
+                self.refresh_outputs();
+            } else if self.config.enable_prediction {
+                self.populate_predictions();
+            }
+        }
+        changed
     }
 
     pub fn commit_raw_input(&mut self) -> Option<String> {
@@ -540,6 +629,7 @@ impl NonaSession {
                     consume_end: self.raw_buffer.len() as u16,
                     syllables: SmallVec::new(),
                     is_user_word: false,
+                    segments: Vec::new(),
                 });
             }
         }
@@ -566,6 +656,7 @@ impl NonaSession {
             consume_end: self.raw_buffer.len() as u16,
             syllables: SmallVec::new(),
             is_user_word: false,
+            segments: Vec::new(),
         });
         if let Some(ref en) = self.resources.english {
             for w in en.complete_prefix(&self.raw_buffer, 24) {
@@ -578,6 +669,7 @@ impl NonaSession {
                         consume_end: self.raw_buffer.len() as u16,
                         syllables: SmallVec::new(),
                         is_user_word: false,
+                        segments: Vec::new(),
                     });
                 }
             }
@@ -599,6 +691,7 @@ impl NonaSession {
                 consume_end: 0,
                 syllables: SmallVec::new(),
                 is_user_word: false,
+                segments: Vec::new(),
             });
         }
     }
@@ -631,8 +724,9 @@ impl NonaSession {
         }
         if let Some(best) = nbest.first() {
             let locks = self.decoder.locks();
+            let mut covered_end = frontier;
             for seg in &best.segments {
-                if (seg.end as usize) <= frontier {
+                if (seg.start as usize) < frontier {
                     continue;
                 }
                 let seg_start = seg.start as usize;
@@ -649,49 +743,69 @@ impl NonaSession {
                     });
                     cur_byte = next_byte;
                 }
+                covered_end = covered_end.max(seg.end as usize);
             }
-        } else {
+            if covered_end < input.len() {
+                self.preedit_spans.push(PreeditSpan {
+                    text: input[covered_end..].to_string(),
+                    locked: false,
+                });
+            }
+        } else if frontier < input.len() {
             self.preedit_spans.push(PreeditSpan {
                 text: input[frontier..].to_string(),
                 locked: false,
             });
         }
 
-        // 2. Custom phrases matching full input
-        let custom_hits = if self.config.input_mode == InputMode::ChineseT9 {
-            self.user.lookup_custom_phrase_t9(&input)
-        } else {
-            self.user
-                .lookup_custom_phrase_qwerty(&input)
-                .into_iter()
-                .cloned()
-                .collect()
-        };
-        for cp in custom_hits {
-            if seen.insert(cp.value.clone()) {
-                self.candidates.push(CandidateItem {
-                    display: cp.value.clone(),
-                    raw_simplified: cp.value,
-                    comment: String::new(),
-                    source: CandidateSource::CustomPhrase,
-                    consume_end: input.len() as u16,
-                    syllables: SmallVec::new(),
-                    is_user_word: true,
-                });
+        // 2. Custom phrases matching full input (only when no partial prefix has been committed)
+        if frontier == 0 {
+            let custom_hits = if self.config.input_mode == InputMode::ChineseT9 {
+                self.user.lookup_custom_phrase_t9(&input)
+            } else {
+                self.user
+                    .lookup_custom_phrase_qwerty(&input)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            };
+            for cp in custom_hits {
+                if seen.insert(cp.value.clone()) {
+                    self.candidates.push(CandidateItem {
+                        display: cp.value.clone(),
+                        raw_simplified: cp.value,
+                        comment: String::new(),
+                        source: CandidateSource::CustomPhrase,
+                        consume_end: input.len() as u16,
+                        syllables: SmallVec::new(),
+                        is_user_word: true,
+                        segments: Vec::new(),
+                    });
+                }
             }
         }
 
-        // 3. Full N-best sentence candidates
+        // 3. Full N-best sentence candidates (only segments aligned at or after `frontier`)
         for path in &nbest {
             let mut rem_raw = String::new();
             let mut rem_syls = SmallVec::new();
+            let mut rem_segs: Vec<DecodedSegment> = Vec::new();
+            let mut expected_pos = frontier;
+            let mut aligned = true;
             for seg in &path.segments {
-                if (seg.end as usize) > frontier {
-                    rem_raw.push_str(&seg.word);
-                    rem_syls.extend_from_slice(&seg.syllables);
+                if (seg.end as usize) <= frontier {
+                    continue;
                 }
+                if (seg.start as usize) < expected_pos {
+                    aligned = false;
+                    break;
+                }
+                rem_raw.push_str(&seg.word);
+                rem_syls.extend_from_slice(&seg.syllables);
+                rem_segs.push(seg.clone());
+                expected_pos = seg.end as usize;
             }
-            if !rem_raw.is_empty() && seen.insert(rem_raw.clone()) {
+            if aligned && !rem_raw.is_empty() && seen.insert(rem_raw.clone()) {
                 let display = self.apply_opencc(&rem_raw);
                 self.candidates.push(CandidateItem {
                     display,
@@ -701,6 +815,7 @@ impl NonaSession {
                     consume_end: input.len() as u16,
                     syllables: rem_syls,
                     is_user_word: false,
+                    segments: rem_segs,
                 });
             }
         }
@@ -720,6 +835,7 @@ impl NonaSession {
                     consume_end: end_pos,
                     syllables: syls,
                     is_user_word: is_user,
+                    segments: Vec::new(),
                 });
             }
         }
@@ -733,10 +849,12 @@ impl NonaSession {
                 let mixed = en.lookup_t9_mixed(&input, 3);
                 if !mixed.is_empty() {
                     let insert_pos = self.candidates.len().min(4);
-                    for (offset, w) in mixed.into_iter().enumerate() {
+                    let mut inserted = 0usize;
+                    for w in mixed {
                         if seen.insert(w.to_string()) {
+                            let target = (insert_pos + inserted).min(self.candidates.len());
                             self.candidates.insert(
-                                insert_pos + offset,
+                                target,
                                 CandidateItem {
                                     display: w.to_string(),
                                     raw_simplified: w.to_string(),
@@ -745,8 +863,10 @@ impl NonaSession {
                                     consume_end: input.len() as u16,
                                     syllables: SmallVec::new(),
                                     is_user_word: false,
+                                    segments: Vec::new(),
                                 },
                             );
+                            inserted += 1;
                         }
                     }
                 }

@@ -40,7 +40,7 @@ class EngineSnapshotDecodeTest {
         // 1 candidate
         val disp = "你好".toByteArray(StandardCharsets.UTF_8)
         val comm = "nǐ hǎo".toByteArray(StandardCharsets.UTF_8)
-        buf.put(EngineCandidate.SOURCE_DECODER.toByte())
+        buf.put(EngineCandidate.SOURCE_SENTENCE.toByte())
         buf.putShort(disp.size.toShort())
         buf.putShort(comm.size.toShort())
         buf.put(disp)

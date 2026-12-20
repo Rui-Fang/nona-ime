@@ -3,10 +3,13 @@ package org.fcitx.fcitx5.android.input
 import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
+import android.os.Build
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -21,7 +24,6 @@ import org.fcitx.fcitx5.android.engine.EngineCandidate
 import org.fcitx.fcitx5.android.engine.EngineSnapshot
 import org.fcitx.fcitx5.android.engine.NonaEngineManager
 import org.fcitx.fcitx5.android.engine.NonaInputMode
-import org.fcitx.fcitx5.android.engine.OpenCcModeOption
 import org.fcitx.fcitx5.android.engine.ShuangpinSchemeOption
 import org.fcitx.fcitx5.android.engine.T9SyllableOption
 import org.fcitx.fcitx5.android.input.bar.ToolbarItem
@@ -40,10 +42,11 @@ import org.fcitx.fcitx5.android.input.voice.LocalVoiceEngine
 import org.fcitx.fcitx5.android.input.voice.VoiceEngineStage
 import org.fcitx.fcitx5.android.input.voice.VoiceInputEngine
 import org.fcitx.fcitx5.android.input.voice.VoiceInputUi
-import org.fcitx.fcitx5.android.input.voice.VoiceModelLocator
 import org.fcitx.fcitx5.android.input.voice.VoicePermissionActivity
 import org.fcitx.fcitx5.android.ui.main.MainActivity
+import org.fcitx.fcitx5.android.utils.DeviceUtil
 import org.fcitx.fcitx5.android.utils.InputMethodUtil
+import org.fcitx.fcitx5.android.utils.navbarFrameHeight
 import splitties.dimensions.dp
 
 /**
@@ -71,11 +74,16 @@ class InputView(
     private var lastChineseLayout: KeyboardCanvasView.LayoutKind = KeyboardCanvasView.LayoutKind.T9_ZH
     private var lastSnapshot: EngineSnapshot = EngineSnapshot.EMPTY
     private var sensitiveField: Boolean = false
+    private var passwordField: Boolean = false
     private var voiceSessionId: Long = -1L
+    private var lastShiftTapTimeMs: Long = 0L
 
     val preeditBar = PreeditBarView(context).apply { visibility = GONE }
     val topBar = InputTopBarView(context)
-    private val bodySlot = FrameLayout(context)
+    private val bodySlot = FrameLayout(context).apply {
+        clipChildren = false
+        clipToPadding = false
+    }
     val keyboardView = KeyboardCanvasView(context)
 
     // Lazy sub-panels (inflated only when opened)
@@ -87,24 +95,20 @@ class InputView(
     private var voiceUi: VoiceInputUi? = null
 
     private var systemNavBarBottomPx: Int = 0
+    private var systemNavLeftPx: Int = 0
+    private var systemNavRightPx: Int = 0
 
     init {
         orientation = VERTICAL
+        clipChildren = false
+        clipToPadding = false
         addView(preeditBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(44)))
         addView(bodySlot, LayoutParams(LayoutParams.MATCH_PARENT, computeKeyboardHeightPx()))
         bodySlot.addView(keyboardView, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
-            val navBottom = if (AppPrefs.getInstance().advanced.ignoreSystemWindowInsets.getValue()) {
-                0
-            } else {
-                insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars()).bottom
-            }
-            if (navBottom != systemNavBarBottomPx) {
-                systemNavBarBottomPx = navBottom
-                updateKeyboardPaddingAndHeight()
-            }
+        ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+            applyWindowInsets(insets)
             insets
         }
 
@@ -112,6 +116,51 @@ class InputView(
         applyTheme(ThemeManager.activeTheme)
         syncLayoutFromPrefs()
     }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // Mandatory on Android 15 (SDK 35+) / OriginOS edge-to-edge IME windows so inset callback actually fires.
+        ViewCompat.requestApplyInsets(this)
+        ViewCompat.getRootWindowInsets(this)?.let { applyWindowInsets(it) }
+    }
+
+    private fun applyWindowInsets(insets: WindowInsetsCompat) {
+        val ignore = AppPrefs.getInstance().advanced.ignoreSystemWindowInsets.getValue()
+        val navBottom: Int
+        val sideLeft: Int
+        val sideRight: Int
+        if (ignore) {
+            navBottom = 0
+            sideLeft = 0
+            sideRight = 0
+        } else {
+            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val mand = insets.getInsets(WindowInsetsCompat.Type.mandatorySystemGestures())
+            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val cut = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val rawBottom = maxOf(nav.bottom, mand.bottom)
+            navBottom = if (rawBottom > 0) {
+                rawBottom
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && !DeviceUtil.isSamsungOneUI) {
+                // OriginOS / Android 15 edge-to-edge fallback when fitSides omits BOTTOM
+                context.navbarFrameHeight()
+            } else {
+                0
+            }
+            sideLeft = maxOf(sys.left, cut.left)
+            sideRight = maxOf(sys.right, cut.right)
+        }
+        if (navBottom != systemNavBarBottomPx || sideLeft != systemNavLeftPx || sideRight != systemNavRightPx) {
+            systemNavBarBottomPx = navBottom
+            systemNavLeftPx = sideLeft
+            systemNavRightPx = sideRight
+            updateKeyboardPaddingAndHeight()
+        }
+    }
+
+    fun topBarTopInWindow(): Int = topBar.top
+
+    fun preeditTopInWindow(): Int = if (preeditBar.visibility == VISIBLE) preeditBar.top else topBar.top
 
     private fun computeKeyboardHeightPx(): Int {
         val dm = resources.displayMetrics
@@ -132,12 +181,12 @@ class InputView(
         theme = t
         val tf = resolveTypeface()
         val keyBorder = ThemeManager.prefs.keyBorder.getValue()
-        setBackgroundColor(if (keyBorder) t.backgroundColor else t.keyboardColor)
+        background = t.backgroundDrawable(keyBorder)
         preeditBar.applyTheme(t, tf)
         topBar.applyTheme(t, tf)
-        topBar.updateOpenCcMode(AppPrefs.getInstance().engine.openccMode.getValue())
+        topBar.updateOpenCcMode(AppPrefs.getInstance().engine.resolveOpenCcMode())
         keyboardView.applyTheme(t, tf)
-        expandedPanel?.applyTheme(t)
+        expandedPanel?.applyTheme(t, tf)
         quickSettingsPanel?.applyThemeAndRefresh(t)
         clipboardPanel?.applyTheme(t)
         textEditPanel?.applyTheme(t)
@@ -149,10 +198,19 @@ class InputView(
         val kb = AppPrefs.getInstance().keyboard
         val sideDp = if (isLandscape) kb.keyboardSidePaddingLandscape.getValue() else kb.keyboardSidePadding.getValue()
         val bottomDp = if (isLandscape) kb.keyboardBottomPaddingLandscape.getValue() else kb.keyboardBottomPadding.getValue()
-        setPadding(dp(sideDp), 0, dp(sideDp), dp(bottomDp) + systemNavBarBottomPx)
-        bodySlot.layoutParams = (bodySlot.layoutParams as LayoutParams).apply {
-            height = computeKeyboardHeightPx()
+        setPadding(
+            dp(sideDp) + systemNavLeftPx,
+            0,
+            dp(sideDp) + systemNavRightPx,
+            dp(bottomDp) + systemNavBarBottomPx
+        )
+        val targetH = computeKeyboardHeightPx()
+        val lp = bodySlot.layoutParams as LayoutParams
+        if (lp.height != targetH) {
+            lp.height = targetH
+            bodySlot.layoutParams = lp
         }
+        requestLayout()
     }
 
     fun syncLayoutFromPrefs() {
@@ -164,15 +222,19 @@ class InputView(
             ChineseLayoutMode.Shuangpin -> KeyboardCanvasView.LayoutKind.SHUANGPIN_ZH
         }
         val spScheme = prefs.engine.shuangpinScheme.getValue()
-        keyboardView.setShuangpinBadge(
-            when (spScheme) {
+        val needsSemicolon = spScheme == ShuangpinSchemeOption.Microsoft ||
+            spScheme == ShuangpinSchemeOption.Sogou ||
+            spScheme == ShuangpinSchemeOption.Ziguang
+        keyboardView.setShuangpinConfig(
+            badge = when (spScheme) {
                 ShuangpinSchemeOption.Xiaohe -> "鹤"
                 ShuangpinSchemeOption.Ziranma -> "自"
                 ShuangpinSchemeOption.Microsoft -> "微"
                 ShuangpinSchemeOption.Sogou -> "搜"
                 ShuangpinSchemeOption.Ziguang -> "紫"
                 ShuangpinSchemeOption.SmartAbc -> "智"
-            }
+            },
+            needsSemicolon = needsSemicolon
         )
         if (!sensitiveField && keyboardView.layoutKind != KeyboardCanvasView.LayoutKind.ENGLISH &&
             keyboardView.layoutKind != KeyboardCanvasView.LayoutKind.NUMBER
@@ -180,7 +242,8 @@ class InputView(
             setActiveLayout(lastChineseLayout)
         }
         syncEngineConfig()
-        topBar.updateOpenCcMode(prefs.engine.openccMode.getValue())
+        topBar.updateOpenCcMode(prefs.engine.resolveOpenCcMode())
+        updateKeyboardPaddingAndHeight()
     }
 
     fun syncEngineConfig() {
@@ -195,23 +258,26 @@ class InputView(
         NonaEngineManager.updateConfig(
             inputMode = engMode,
             shuangpinScheme = prefs.engine.shuangpinScheme.getValue(),
-            openCcMode = prefs.engine.openccMode.getValue(),
+            openCcMode = prefs.engine.resolveOpenCcMode(),
             fuzzyBits = prefs.engine.computeFuzzyBits(),
             enablePrediction = !sensitiveField && prefs.engine.enablePrediction.getValue(),
             enableT9Mixed = prefs.engine.enableT9MixedEnglish.getValue(),
-            enableEnglishComp = prefs.engine.enableEnglishCompletion.getValue(),
+            enableEnglishComp = !passwordField && prefs.engine.enableEnglishCompletion.getValue(),
             enableLearning = !sensitiveField && prefs.engine.enableLearning.getValue()
         )
     }
 
     fun onStartInput(
         isSensitive: Boolean,
+        isPassword: Boolean,
         preferEnglish: Boolean,
         preferNumber: Boolean,
         enterActionLabel: String,
         surroundingBefore: String
     ) {
         sensitiveField = isSensitive
+        passwordField = isPassword
+        textEditPanel?.resetSelectionState()
         keyboardView.setEnterLabel(enterActionLabel)
         showPanel(ActivePanel.KEYBOARD)
         val targetLayout = when {
@@ -227,18 +293,43 @@ class InputView(
             NonaEngineManager.setSurroundingContext("")
         }
         renderSnapshot(snap)
+        ViewCompat.requestApplyInsets(this)
     }
 
     fun onFinishInput() {
         cancelVoiceIfRunning()
+        topBar.clearClipboardSuggestion()
+        textEditPanel?.resetSelectionState()
+        NonaEngineManager.setSurroundingContext("")
         showPanel(ActivePanel.KEYBOARD)
         val snap = NonaEngineManager.reset()
         renderSnapshot(snap)
     }
 
-    fun showClipboardSuggestion(text: String?) {
+    fun onExternalCursorJump() {
+        if (lastSnapshot.composing) {
+            renderSnapshot(NonaEngineManager.reset())
+            if (activePanel == ActivePanel.EXPANDED_CANDIDATES) {
+                showPanel(ActivePanel.KEYBOARD)
+            }
+        }
+    }
+
+    fun handleBackKey(): Boolean {
+        if (activePanel != ActivePanel.KEYBOARD) {
+            showPanel(ActivePanel.KEYBOARD)
+            return true
+        }
+        if (lastSnapshot.composing) {
+            renderSnapshot(NonaEngineManager.reset())
+            return true
+        }
+        return false
+    }
+
+    fun showClipboardSuggestion(rawText: String?, displayText: String? = rawText, timeoutSeconds: Int = 30) {
         if (!sensitiveField && !lastSnapshot.composing) {
-            topBar.showClipboardSuggestion(text)
+            topBar.showClipboardSuggestion(rawText, displayText, timeoutSeconds)
         }
     }
 
@@ -271,16 +362,16 @@ class InputView(
             }
             ActivePanel.EXPANDED_CANDIDATES -> {
                 val p = expandedPanel ?: ExpandedCandidatePanelView(context).also { ep ->
-                    ep.applyTheme(theme)
+                    ep.applyTheme(theme, resolveTypeface())
                     ep.listener = object : ExpandedCandidatePanelView.Listener {
                         override fun onCandidateClick(engineIndex: Int, candidate: EngineCandidate) {
                             handleSelectCandidate(engineIndex)
                         }
-                        override fun onPushStroke(digit: Char) {
-                            renderSnapshot(NonaEngineManager.pushStrokeFilter(digit, maxCands = 120))
+                        override fun onCandidateLongPress(engineIndex: Int, candidate: EngineCandidate) {
+                            handleForgetCandidate(engineIndex, candidate)
                         }
-                        override fun onClearStroke() {
-                            renderSnapshot(NonaEngineManager.clearStrokeFilter(maxCands = 120))
+                        override fun onT9SyllableClick(option: T9SyllableOption) {
+                            renderSnapshot(NonaEngineManager.lockT9Syllable(lastSnapshot.revision, option, maxCands = 120))
                         }
                         override fun onClose() {
                             showPanel(ActivePanel.KEYBOARD)
@@ -290,7 +381,7 @@ class InputView(
                 }
                 val snap = NonaEngineManager.refreshSnapshot(maxCands = 120)
                 lastSnapshot = snap
-                p.update(snap.candidates, snap.strokeFilter, snap.composing)
+                p.update(snap.candidates, snap.t9Options)
                 bodySlot.addView(p, lp)
                 topBar.showCandidates(snap.candidates, expanded = true)
             }
@@ -329,7 +420,10 @@ class InputView(
                         }
                     },
                     onBackspace = { service.sendBackspaceKey() },
-                    onClose = { showPanel(ActivePanel.KEYBOARD) }
+                    onClose = { showPanel(ActivePanel.KEYBOARD) },
+                    onModeChanged = { isEmoji ->
+                        topBar.showPanelTitle(if (isEmoji) "表情" else "符号")
+                    }
                 ).also { symbolPanel = it }
                 p.openMode(emoji = (title == "表情"), t = theme)
                 bodySlot.addView(p, lp)
@@ -365,11 +459,20 @@ class InputView(
             if (snap.candidates.isEmpty()) {
                 showPanel(ActivePanel.KEYBOARD)
             } else {
-                expandedPanel?.update(snap.candidates, snap.strokeFilter, snap.composing)
+                expandedPanel?.update(snap.candidates, snap.t9Options)
                 topBar.showCandidates(snap.candidates, expanded = true)
             }
         } else if (activePanel == ActivePanel.KEYBOARD) {
             topBar.showCandidates(snap.candidates, expanded = false)
+        }
+    }
+
+    private fun handleForgetCandidate(engineIndex: Int, candidate: EngineCandidate) {
+        if (candidate.display.isNotEmpty()) {
+            val maxC = if (activePanel == ActivePanel.EXPANDED_CANDIDATES) 120 else 48
+            val snap = NonaEngineManager.forgetCandidate(engineIndex, maxCands = maxC)
+            Toast.makeText(context, "已遗忘「${candidate.display}」", Toast.LENGTH_SHORT).show()
+            renderSnapshot(snap)
         }
     }
 
@@ -440,11 +543,7 @@ class InputView(
             }
 
             override fun onCandidateLongPress(engineIndex: Int, candidate: EngineCandidate) {
-                if (candidate.display.isNotEmpty()) {
-                    NonaEngineManager.forgetHistoryWord(candidate.display)
-                    Toast.makeText(context, "已遗忘「${candidate.display}」", Toast.LENGTH_SHORT).show()
-                    renderSnapshot(NonaEngineManager.refreshSnapshot(maxCands = 48))
-                }
+                handleForgetCandidate(engineIndex, candidate)
             }
         }
 
@@ -455,7 +554,8 @@ class InputView(
 
             override fun onAlphaChar(ch: Char) {
                 if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
-                    if (!AppPrefs.getInstance().engine.enableEnglishCompletion.getValue() || sensitiveField) {
+                    // Static read-only en_words.ntab works everywhere except password fields
+                    if (!AppPrefs.getInstance().engine.enableEnglishCompletion.getValue() || passwordField) {
                         service.commitText(ch.toString())
                     } else {
                         renderSnapshot(NonaEngineManager.pushChar(ch))
@@ -566,33 +666,50 @@ class InputView(
             }
 
             override fun onShiftToggle() {
-                if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
-                    val next = when (keyboardView.shiftState) {
-                        KeyboardCanvasView.ShiftState.LOWER -> KeyboardCanvasView.ShiftState.UPPER
-                        KeyboardCanvasView.ShiftState.UPPER -> KeyboardCanvasView.ShiftState.LOCKED
-                        KeyboardCanvasView.ShiftState.LOCKED -> KeyboardCanvasView.ShiftState.LOWER
+                when (keyboardView.layoutKind) {
+                    KeyboardCanvasView.LayoutKind.ENGLISH -> {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        val next = when (keyboardView.shiftState) {
+                            KeyboardCanvasView.ShiftState.LOWER -> KeyboardCanvasView.ShiftState.UPPER
+                            KeyboardCanvasView.ShiftState.UPPER ->
+                                if (now - lastShiftTapTimeMs <= 300L) KeyboardCanvasView.ShiftState.LOCKED
+                                else KeyboardCanvasView.ShiftState.LOWER
+                            KeyboardCanvasView.ShiftState.LOCKED -> KeyboardCanvasView.ShiftState.LOWER
+                        }
+                        lastShiftTapTimeMs = now
+                        keyboardView.setLayout(KeyboardCanvasView.LayoutKind.ENGLISH, next)
                     }
-                    keyboardView.setLayout(KeyboardCanvasView.LayoutKind.ENGLISH, next)
-                } else if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.SHUANGPIN_ZH) {
-                    // Cycle Shuangpin scheme on tap or open quick settings
-                    val all = ShuangpinSchemeOption.entries
-                    val cur = AppPrefs.getInstance().engine.shuangpinScheme.getValue()
-                    val next = all[(cur.ordinal + 1) % all.size]
-                    AppPrefs.getInstance().engine.shuangpinScheme.setValue(next)
-                    syncLayoutFromPrefs()
-                    Toast.makeText(context, context.getString(next.stringRes), Toast.LENGTH_SHORT).show()
+                    KeyboardCanvasView.LayoutKind.QWERTY_ZH -> {
+                        if (lastSnapshot.composing) {
+                            renderSnapshot(NonaEngineManager.pushChar('\''))
+                        } else {
+                            service.commitText("'")
+                        }
+                    }
+                    KeyboardCanvasView.LayoutKind.SHUANGPIN_ZH -> {
+                        if (!lastSnapshot.composing) {
+                            val all = ShuangpinSchemeOption.entries
+                            val cur = AppPrefs.getInstance().engine.shuangpinScheme.getValue()
+                            val next = all[(cur.ordinal + 1) % all.size]
+                            AppPrefs.getInstance().engine.shuangpinScheme.setValue(next)
+                            syncLayoutFromPrefs()
+                            Toast.makeText(context, context.getString(next.stringRes), Toast.LENGTH_SHORT).show()
+                        } else {
+                            renderSnapshot(NonaEngineManager.pushChar('\''))
+                        }
+                    }
+                    else -> {}
                 }
             }
         }
     }
 
     private fun toggleOpenCcTraditional() {
-        val pref = AppPrefs.getInstance().engine.openccMode
-        val cur = pref.getValue()
-        val next = if (cur.isTraditional) OpenCcModeOption.Off else OpenCcModeOption.S2T
-        pref.setValue(next)
+        val eng = AppPrefs.getInstance().engine
+        eng.traditionalEnabled.setValue(!eng.traditionalEnabled.getValue())
+        val resolved = eng.resolveOpenCcMode()
         syncEngineConfig()
-        topBar.updateOpenCcMode(next)
+        topBar.updateOpenCcMode(resolved)
     }
 
     private fun handleQuickAction(action: QuickSettingsPanelView.ActionId) {
@@ -607,18 +724,7 @@ class InputView(
                 showPanel(ActivePanel.KEYBOARD)
             }
             QuickSettingsPanelView.ActionId.CYCLE_OPENCC -> {
-                val cycle = listOf(
-                    OpenCcModeOption.Off,
-                    OpenCcModeOption.S2T,
-                    OpenCcModeOption.S2TW,
-                    OpenCcModeOption.S2HK
-                )
-                val cur = prefs.engine.openccMode.getValue()
-                val idx = cycle.indexOf(cur)
-                val next = cycle[(idx + 1) % cycle.size]
-                prefs.engine.openccMode.setValue(next)
-                syncEngineConfig()
-                topBar.updateOpenCcMode(next)
+                toggleOpenCcTraditional()
                 quickSettingsPanel?.rebuildGrid()
             }
             QuickSettingsPanelView.ActionId.VOICE -> triggerVoiceEntry()

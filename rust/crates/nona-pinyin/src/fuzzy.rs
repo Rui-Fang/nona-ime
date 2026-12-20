@@ -90,6 +90,13 @@ pub fn expand_fuzzy(syl: SyllableId, flags: FuzzyFlags) -> SmallVec<[(SyllableId
         if f0 == Final::U { finals.push(Final::OU); }
         else if f0 == Final::OU { finals.push(Final::U); }
     }
+    if flags.contains(FuzzyFlags::VE_UE) {
+        if f0 == Final::VE {
+            finals.push(Final::UE);
+        } else if f0 == Final::UE {
+            finals.push(Final::VE);
+        }
+    }
     if flags.contains(FuzzyFlags::V_U) {
         if f0 == Final::V { finals.push(Final::U); }
         else if f0 == Final::U && (i0 == Initial::L || i0 == Initial::N) {

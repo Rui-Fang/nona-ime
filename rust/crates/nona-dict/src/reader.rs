@@ -4,7 +4,7 @@ use memmap2::Mmap;
 use nona_pinyin::SyllableId;
 use crate::format::{
     read_posting, read_syl_node, read_t9_node, NdictHeader, Posting, SylNode, T9Node,
-    POSTING_SIZE, SYL_NODE_SIZE, T9_NODE_SIZE,
+    HEADER_SIZE, POSTING_SIZE, SYL_NODE_SIZE, T9_NODE_SIZE,
 };
 use crate::DictError;
 
@@ -46,6 +46,67 @@ impl NdictView {
         let mmap = unsafe { Mmap::map(&file)? };
         let len = mmap.len();
         Self::from_backing(Backing::Mmap(mmap), 0, len)
+    }
+
+    /// Open a `.ndict` file and verify full CRC32 + internal index bounds (used for external user-imported dicts).
+    pub fn from_file_verified(path: impl AsRef<Path>) -> Result<Self, DictError> {
+        let view = Self::from_file(path)?;
+        view.validate_integrity()?;
+        Ok(view)
+    }
+
+    /// Validate CRC32 checksum and every internal section index so crafted/corrupted files are rejected upfront.
+    pub fn validate_integrity(&self) -> Result<(), DictError> {
+        let raw = self.raw();
+        if raw.len() < HEADER_SIZE {
+            return Err(DictError::InvalidHeader);
+        }
+        let actual_crc = crc32fast::hash(&raw[HEADER_SIZE..]);
+        if actual_crc != self.header.crc32 {
+            return Err(DictError::Corrupted("crc32 mismatch"));
+        }
+        let syl_n = self.header.syl_nodes_len as usize;
+        let t9_n = self.header.t9_nodes_len as usize;
+        let t9_idx_n = self.header.t9_idx_len as usize;
+        let post_n = self.header.postings_len as usize;
+        let seq_n = self.header.syl_seqs_len as usize;
+        let str_n = self.header.strings_len as usize;
+
+        let syl_bytes = self.syl_nodes_bytes();
+        for i in 0..syl_n {
+            let n = read_syl_node(syl_bytes, i);
+            let c_end = (n.child_start as usize).saturating_add(n.child_count as usize);
+            let p_end = (n.post_start as usize).saturating_add(n.post_count as usize);
+            if c_end > syl_n || p_end > post_n {
+                return Err(DictError::Corrupted("syl node index out of bounds"));
+            }
+        }
+        let t9_bytes = self.t9_nodes_bytes();
+        for i in 0..t9_n {
+            let n = read_t9_node(t9_bytes, i);
+            let c_end = (n.child_start as usize).saturating_add(n.child_mask.count_ones() as usize);
+            let p_end = (n.post_start as usize).saturating_add(n.post_count as usize);
+            if c_end > t9_n || p_end > t9_idx_n {
+                return Err(DictError::Corrupted("t9 node index out of bounds"));
+            }
+        }
+        let t9_idx = self.t9_idx_bytes();
+        for i in 0..t9_idx_n {
+            let o = i * 4;
+            let pid = u32::from_le_bytes([t9_idx[o], t9_idx[o + 1], t9_idx[o + 2], t9_idx[o + 3]]) as usize;
+            if pid >= post_n {
+                return Err(DictError::Corrupted("t9 posting index out of bounds"));
+            }
+        }
+        let posts = self.postings_bytes();
+        for i in 0..post_n {
+            let p = read_posting(posts, i);
+            let w_end = (p.word_off as usize).saturating_add(p.word_len as usize);
+            if w_end > str_n || (p.syl_seq_off as usize) >= seq_n {
+                return Err(DictError::Corrupted("posting string/syllable offset out of bounds"));
+            }
+        }
+        Ok(())
     }
 
     /// Map a slice directly out of a file descriptor (e.g., uncompressed APK asset via `AAsset_openFileDescriptor`).
@@ -145,8 +206,11 @@ impl NdictView {
     fn posting_to_ref(&self, p: Posting) -> DictEntryRef<'_> {
         let s = self.strings_bytes();
         let start = p.word_off as usize;
-        let end = start + p.word_len as usize;
-        let word = std::str::from_utf8(&s[start..end]).unwrap_or("");
+        let end = start.saturating_add(p.word_len as usize);
+        let word = s
+            .get(start..end)
+            .and_then(|sl| std::str::from_utf8(sl).ok())
+            .unwrap_or("");
         DictEntryRef {
             word,
             cost_q1000: p.cost_q1000,
@@ -184,6 +248,9 @@ impl NdictView {
             return None;
         }
         let p = off + 2 + idx * 2;
+        if p + 2 > b.len() {
+            return None;
+        }
         Some(SyllableId(u16::from_le_bytes([b[p], b[p + 1]])))
     }
 
@@ -206,7 +273,7 @@ impl NdictView {
         }
         let node: SylNode = read_syl_node(nodes, node_idx as usize);
         let mut lo = node.child_start as usize;
-        let mut hi = lo + node.child_count as usize;
+        let mut hi = lo.saturating_add(node.child_count as usize).min(self.header.syl_nodes_len as usize);
         let target = syl.0;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -233,7 +300,7 @@ impl NdictView {
         }
         let node = read_syl_node(nodes, node_idx as usize);
         let start = node.child_start as usize;
-        let end = start + node.child_count as usize;
+        let end = start.saturating_add(node.child_count as usize).min(self.header.syl_nodes_len as usize);
         let target_hi = (initial as u16) << 8;
         let target_end = ((initial as u16) + 1) << 8;
         // Binary search for lower bound of `target_hi`
@@ -271,7 +338,7 @@ impl NdictView {
         let node = read_syl_node(self.syl_nodes_bytes(), node_idx as usize);
         let posts = self.postings_bytes();
         let start = node.post_start as usize;
-        let end = start + node.post_count as usize;
+        let end = start.saturating_add(node.post_count as usize).min(self.header.postings_len as usize);
         for idx in start..end {
             let entry = self.posting_to_ref(read_posting(posts, idx));
             if !f(entry) {
@@ -307,7 +374,12 @@ impl NdictView {
             return None;
         }
         let rank = (node.child_mask & (bit - 1)).count_ones();
-        Some(node.child_start + rank)
+        let next = node.child_start.saturating_add(rank);
+        if next < self.header.t9_nodes_len {
+            Some(next)
+        } else {
+            None
+        }
     }
 
     /// Visit postings at T9 node `node_idx` (sorted best cost first).
@@ -319,10 +391,14 @@ impl NdictView {
         let t9_idx = self.t9_idx_bytes();
         let posts = self.postings_bytes();
         let start = node.post_start as usize;
-        let end = start + node.post_count as usize;
+        let end = start.saturating_add(node.post_count as usize).min(self.header.t9_idx_len as usize);
+        let max_post = self.header.postings_len as usize;
         for i in start..end {
             let o = i * 4;
             let post_id = u32::from_le_bytes([t9_idx[o], t9_idx[o + 1], t9_idx[o + 2], t9_idx[o + 3]]) as usize;
+            if post_id >= max_post {
+                continue;
+            }
             let entry = self.posting_to_ref(read_posting(posts, post_id));
             if !f(entry) {
                 break;

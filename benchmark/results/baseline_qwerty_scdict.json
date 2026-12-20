@@ -1,0 +1,72 @@
+{
+  "mode": "qwerty",
+  "dataset": "/mnt/d/local_workspace/1218_fcitx-android-t9/benchmark/datasets/zh_t9_bench_v1.tsv",
+  "dict": "/root/libime_data/sc.dict",
+  "lm": "/root/libime_data/zh_CN.lm",
+  "extra_dict": "",
+  "config": {"nbest":2,"beam":20,"frame":40,"warmup":1,"iters":2},
+  "load_ms": 49.3598,
+  "overall_accuracy": {"eval_count":340,"sent1_hits":231,"sent5_hits":275,"sent1_pct":67.9412,"sent5_pct":80.8824,"char_acc1_pct":92.0647,"edit_dist":216,"ref_chars":2722},
+  "backspace_consistency": {"checks":8534,"mismatches":0},
+  "latency_ms": {
+    "all_type": {"n":17068,"p50":1.4852,"p95":14.0724,"p99":34.4834,"max":56.0103},
+    "all_parse_only": {"n":17068,"p50":0.0071,"p95":0.0210,"p99":0.0351,"max":0.8152},
+    "all_backspace": {"n":17068,"p50":1.2136,"p95":12.7021,"p99":33.7874,"max":57.4434}
+  },
+  "by_domain": {
+    "ambiguity": {"eval_count":40,"sent1_pct":82.5000,"sent5_pct":87.5000,"char_acc1_pct":95.1852,"type_ms":{"n":1714,"p50":1.5544,"p95":19.7940,"p99":37.1691,"max":47.2291},"back_ms":{"n":1714,"p50":1.1815,"p95":19.1514,"p99":38.0440,"max":45.5638}},
+    "colloquial": {"eval_count":150,"sent1_pct":64.0000,"sent5_pct":75.3333,"char_acc1_pct":90.8797,"type_ms":{"n":7306,"p50":1.4190,"p95":12.3595,"p99":33.9451,"max":54.4568},"back_ms":{"n":7306,"p50":1.1783,"p95":11.2676,"p99":33.4993,"max":57.4434}},
+    "stress": {"eval_count":3,"sent1_pct":33.3333,"sent5_pct":66.6667,"char_acc1_pct":96.3636,"type_ms":{"n":784,"p50":1.5156,"p95":13.5820,"p99":26.3634,"max":42.7978},"back_ms":{"n":784,"p50":1.2871,"p95":12.3944,"p99":22.9523,"max":39.9083}},
+    "written": {"eval_count":150,"sent1_pct":68.0000,"sent5_pct":84.6667,"char_acc1_pct":92.5804,"type_ms":{"n":7264,"p50":1.5295,"p95":14.2490,"p99":33.8912,"max":56.0103},"back_ms":{"n":7264,"p50":1.2380,"p95":13.0119,"p99":33.3476,"max":50.9275}}
+  },
+  "by_key_len": {
+    "01_10": {"n":80,"p50":2.0947,"p95":12.7786,"p99":24.3596,"max":25.4144},
+    "11_20": {"n":4474,"p50":1.3637,"p95":14.8130,"p99":34.8162,"max":46.6020},
+    "21_30": {"n":6384,"p50":1.5192,"p95":16.8301,"p99":37.7793,"max":54.4568},
+    "31_plus": {"n":6130,"p50":1.5410,"p95":11.8856,"p99":29.8369,"max":56.0103}
+  },
+  "slowest_keystrokes": [
+    {"id":"colloquial_108","domain":"colloquial","prefix":"xuduotongxueyuwen","len":17,"ms":53.9733},
+    {"id":"written_112","domain":"written","prefix":"shijieshiyongliangzuidade","len":25,"ms":51.2431},
+    {"id":"colloquial_113","domain":"colloquial","prefix":"zaochengfadongjitingc","len":21,"ms":50.7066},
+    {"id":"colloquial_076","domain":"colloquial","prefix":"dangranjiagequeshi","len":18,"ms":50.5805},
+    {"id":"colloquial_105","domain":"colloquial","prefix":"dengluhunanweishihuangjind","len":26,"ms":50.3550},
+    {"id":"written_104","domain":"written","prefix":"mashangzailiulan","len":16,"ms":49.9723},
+    {"id":"colloquial_060","domain":"colloquial","prefix":"tuichubalixied","len":14,"ms":49.9502},
+    {"id":"ambiguity_036","domain":"ambiguity","prefix":"zheduanyinyuerang","len":17,"ms":47.2291},
+    {"id":"written_081","domain":"written","prefix":"yuanlaideanquanx","len":16,"ms":47.1991},
+    {"id":"colloquial_070","domain":"colloquial","prefix":"zhegebenzisha","len":13,"ms":45.5460},
+    {"id":"written_044","domain":"written","prefix":"yidanyanfac","len":11,"ms":45.2829},
+    {"id":"colloquial_135","domain":"colloquial","prefix":"yigerenruguotebie","len":17,"ms":44.1165},
+    {"id":"written_107","domain":"written","prefix":"xunlianguochengkeshihua","len":23,"ms":44.0273},
+    {"id":"written_044","domain":"written","prefix":"yidanyanfache","len":13,"ms":43.7632},
+    {"id":"written_149","domain":"written","prefix":"ganjuebiyiwangre","len":16,"ms":43.7122}
+  ],
+  "error_samples": [
+    {"id":"written_003","domain":"written","input":"xipuxuanbu","ref":"希普宣布","pred":"系谱宣布"},
+    {"id":"written_009","domain":"written","input":"huolexialai","ref":"活了下来","pred":"火了下来"},
+    {"id":"written_011","domain":"written","input":"tajiuzainali","ref":"它就在那里","pred":"他就在哪里"},
+    {"id":"written_012","domain":"written","input":"bencishijian","ref":"本次事件","pred":"本次时间"},
+    {"id":"written_014","domain":"written","input":"lirunbaozhang","ref":"利润暴涨","pred":"利润保障"},
+    {"id":"written_021","domain":"written","input":"youjishihoutui","ref":"右击是后退","pred":"游击式后退"},
+    {"id":"written_022","domain":"written","input":"anzhuangbaojin","ref":"安装包仅","pred":"安装包近"},
+    {"id":"written_027","domain":"written","input":"xianzaishiyong","ref":"现在是用","pred":"现在使用"},
+    {"id":"written_028","domain":"written","input":"shuizaizhaoren","ref":"谁在招人","pred":"水再找人"},
+    {"id":"written_037","domain":"written","input":"jiuchuxianledadie","ref":"就出现了大跌","pred":"就出现了大碟"},
+    {"id":"written_040","domain":"written","input":"heweizhishuxingzhi","ref":"和位置属性值","pred":"和未知数性质"},
+    {"id":"written_046","domain":"written","input":"yibanrenkenengyiwei","ref":"一般人可能以为","pred":"一般人可能意味"},
+    {"id":"written_049","domain":"written","input":"tamenkeyiziwogaijin","ref":"它们可以自我改进","pred":"他们可以自我改进"},
+    {"id":"written_050","domain":"written","input":"kehuquanbuyongxiang","ref":"客户全部涌向","pred":"客户全部用想"},
+    {"id":"written_055","domain":"written","input":"gugechuleshenmewenti","ref":"谷歌出了什么问题","pred":"骨骼除了什么问题"},
+    {"id":"written_056","domain":"written","input":"douyoukenengbeipojie","ref":"都有可能被破解","pred":"都有可能被迫节"},
+    {"id":"written_059","domain":"written","input":"taweizaoyonghupinglun","ref":"它伪造用户评论","pred":"他伪造用户评论"},
+    {"id":"written_062","domain":"written","input":"pojietongyangweishude","ref":"破解同样位数的","pred":"破解同样未熟的"},
+    {"id":"written_066","domain":"written","input":"weishumeijianshaoyiwei","ref":"位数每减少一位","pred":"为树莓减少以为"},
+    {"id":"written_068","domain":"written","input":"benwenshixipuzhuanfang","ref":"本文是希普专访","pred":"本文是系谱专访"},
+    {"id":"written_069","domain":"written","input":"shuigeixinpianjiangwen","ref":"水给芯片降温","pred":"谁给芯片降温"},
+    {"id":"written_077","domain":"written","input":"pohuailebeiqiequdedaima","ref":"破坏了被窃取的代码","pred":"破坏了悲切取得代码"},
+    {"id":"written_081","domain":"written","input":"yuanlaideanquanxingweishu","ref":"原来的安全性位数","pred":"原来的安全性为数"},
+    {"id":"written_082","domain":"written","input":"mimaxuefashengleshenmeshi","ref":"密码学发生了什么事","pred":"密码学发生了什么是"},
+    {"id":"written_086","domain":"written","input":"diertianshouruzhizhangdao","ref":"第二天收入只涨到","pred":"第二天收入纸张到"}
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "version": "zh_t9_bench_v1",
+  "sources": {
+    "written": "gaboolic/rime-schema-compare data/corpus/public_articles_2026-12-14.txt (Ruanyf Weekly #423)",
+    "colloquial": "gaboolic/rime-schema-compare data/corpus/zhihu_hotlist_2026-11-18.txt",
+    "ambiguity": "curated boundary/polyphone/T9-collision phrases",
+    "stress": "PLAN.md Phase 4 adversarial & long-sentence cases"
+  },
+  "counts": {
+    "total": 357,
+    "written_pool": 432,
+    "colloquial_pool": 3929,
+    "written": 150,
+    "colloquial": 150,
+    "ambiguity": 40,
+    "stress": 17
+  },
+  "key_len_distribution": {
+    "1_10": 4,
+    "11_20": 142,
+    "21_30": 127,
+    "31_plus": 84
+  }
+}

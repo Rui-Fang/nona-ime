@@ -1,0 +1,11 @@
+[package]
+name = "nona-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nona-pinyin.workspace = true
+memmap2.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true

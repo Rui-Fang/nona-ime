@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nona-pinyin",
+    "crates/nona-dict",
+    "crates/nona-lm",
+    "crates/nona-text",
+    "crates/nona-user",
+    "crates/nona-engine",
+    "crates/nona-jni",
+    "crates/nona-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "LGPL-2.1-or-later"
+
+[workspace.dependencies]
+nona-pinyin = { path = "crates/nona-pinyin" }
+nona-dict = { path = "crates/nona-dict" }
+nona-lm = { path = "crates/nona-lm" }
+nona-text = { path = "crates/nona-text" }
+nona-user = { path = "crates/nona-user" }
+nona-engine = { path = "crates/nona-engine" }
+memmap2 = "0.9"
+crc32fast = "1.4"
+thiserror = "2.0"
+bitflags = "2.6"
+rustc-hash = "2.1"
+smallvec = "1.13"
+zstd = { version = "0.13", default-features = false }
+jni = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.bench]
+opt-level = 3
+lto = "thin"

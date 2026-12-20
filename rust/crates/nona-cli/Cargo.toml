@@ -1,0 +1,13 @@
+[package]
+name = "nona-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nona-pinyin.workspace = true
+nona-dict.workspace = true
+nona-lm.workspace = true
+nona-text.workspace = true
+nona-user.workspace = true
+nona-engine.workspace = true

@@ -1,0 +1,83 @@
+{
+  "mode": "t9",
+  "dataset": "/mnt/d/local_workspace/1218_fcitx-android-t9/benchmark/datasets/zh_t9_bench_v1.tsv",
+  "dict": "/root/libime_data/sc.dict",
+  "lm": "/root/libime_data/zh_CN.lm",
+  "extra_dict": "",
+  "config": {"nbest":2,"beam":20,"frame":40,"warmup":1,"iters":2,"t9_allow_abbrev":true,"t9_max_abbr_len":6,"t9_max_pos":128,"t9_max_paths":64,"t9_tail_penalty":15,"t9_abbrev_penalty":1},
+  "load_ms": 23.3390,
+  "overall_accuracy": {"eval_count":340,"sent1_hits":167,"sent5_hits":216,"sent1_pct":49.1176,"sent5_pct":63.5294,"char_acc1_pct":83.2843,"edit_dist":455,"ref_chars":2722},
+  "backspace_consistency": {"checks":8534,"mismatches":0},
+  "latency_ms": {
+    "all_type": {"n":17068,"p50":2.6195,"p95":6.4183,"p99":9.4854,"max":22.7441},
+    "all_parse_only": {"n":17068,"p50":0.0168,"p95":0.0396,"p99":0.0590,"max":7.6738},
+    "all_backspace": {"n":17068,"p50":1.9305,"p95":5.6684,"p99":9.6424,"max":22.9769}
+  },
+  "stage_profile_ms": {
+    "parse": {"n":8534,"p50":0.0080,"p95":0.0370,"p99":0.2690,"max":0.7430},
+    "merge": {"n":8534,"p50":0.0475,"p95":0.1313,"p99":0.2297,"max":2.2910},
+    "build_lattice": {"n":8534,"p50":0.5400,"p95":2.5644,"p99":3.8490,"max":13.7720},
+    "forward_search": {"n":8534,"p50":1.3500,"p95":2.8540,"p99":4.0477,"max":13.6170},
+    "backward_nbest": {"n":8534,"p50":0.0300,"p95":0.1070,"p99":0.1697,"max":1.1270},
+    "candidates": {"n":8534,"p50":0.4390,"p95":1.4590,"p99":2.2970,"max":14.0830},
+    "max_trie_states": 2617,
+    "max_matched_paths": 90,
+    "max_dict_callbacks": 6458
+  },
+  "by_domain": {
+    "ambiguity": {"eval_count":40,"sent1_pct":70.0000,"sent5_pct":77.5000,"char_acc1_pct":88.5185,"type_ms":{"n":1714,"p50":2.9468,"p95":6.7147,"p99":8.7586,"max":10.9038},"back_ms":{"n":1714,"p50":2.1731,"p95":6.1988,"p99":9.3181,"max":17.8369}},
+    "colloquial": {"eval_count":150,"sent1_pct":46.0000,"sent5_pct":60.6667,"char_acc1_pct":81.2752,"type_ms":{"n":7306,"p50":2.5609,"p95":6.3432,"p99":9.5565,"max":22.7441},"back_ms":{"n":7306,"p50":1.8722,"p95":5.5493,"p99":9.8906,"max":22.9769}},
+    "stress": {"eval_count":3,"sent1_pct":33.3333,"sent5_pct":33.3333,"char_acc1_pct":81.8182,"type_ms":{"n":784,"p50":2.2970,"p95":5.2633,"p99":7.2777,"max":10.0607},"back_ms":{"n":784,"p50":1.6580,"p95":4.3228,"p99":8.0594,"max":13.8011}},
+    "written": {"eval_count":150,"sent1_pct":46.6667,"sent5_pct":62.6667,"char_acc1_pct":84.1715,"type_ms":{"n":7264,"p50":2.6534,"p95":6.4897,"p99":9.7471,"max":21.6254},"back_ms":{"n":7264,"p50":1.9730,"p95":5.7890,"p99":9.6661,"max":20.9797}}
+  },
+  "by_key_len": {
+    "01_10": {"n":80,"p50":3.1392,"p95":7.2973,"p99":8.5046,"max":9.9684},
+    "11_20": {"n":4474,"p50":2.6771,"p95":7.0746,"p99":11.8431,"max":22.7441},
+    "21_30": {"n":6384,"p50":2.6400,"p95":6.4388,"p99":9.1382,"max":19.5334},
+    "31_plus": {"n":6130,"p50":2.5662,"p95":5.7998,"p99":8.1712,"max":17.9798}
+  },
+  "slowest_keystrokes": [
+    {"id":"colloquial_034","domain":"colloquial","prefix":"9439","len":4,"ms":22.7441},
+    {"id":"written_035","domain":"written","prefix":"54264","len":5,"ms":21.6254},
+    {"id":"colloquial_034","domain":"colloquial","prefix":"943","len":3,"ms":20.1923},
+    {"id":"colloquial_064","domain":"colloquial","prefix":"426943","len":6,"ms":19.2293},
+    {"id":"written_079","domain":"written","prefix":"66946","len":5,"ms":17.4386},
+    {"id":"colloquial_034","domain":"colloquial","prefix":"94398","len":5,"ms":17.3501},
+    {"id":"colloquial_034","domain":"colloquial","prefix":"943986","len":6,"ms":16.8365},
+    {"id":"colloquial_081","domain":"colloquial","prefix":"9466","len":4,"ms":16.4616},
+    {"id":"colloquial_150","domain":"colloquial","prefix":"94644374647426","len":14,"ms":16.1341},
+    {"id":"colloquial_031","domain":"colloquial","prefix":"94364","len":5,"ms":14.9852},
+    {"id":"colloquial_055","domain":"colloquial","prefix":"9836263","len":7,"ms":14.2641},
+    {"id":"written_066","domain":"written","prefix":"934748","len":6,"ms":14.1642},
+    {"id":"written_090","domain":"written","prefix":"3426949","len":7,"ms":13.7837},
+    {"id":"colloquial_141","domain":"colloquial","prefix":"52658326543486989269424289426335249426","len":38,"ms":13.6950},
+    {"id":"written_035","domain":"written","prefix":"5426","len":4,"ms":13.6023}
+  ],
+  "error_samples": [
+    {"id":"written_003","domain":"written","input":"9478982628","ref":"希普宣布","pred":"习俗宣布"},
+    {"id":"written_006","domain":"written","input":"32698983248","ref":"到五月初","pred":"胆俞穴出"},
+    {"id":"written_009","domain":"written","input":"48653942524","ref":"活了下来","pred":"过了下来"},
+    {"id":"written_011","domain":"written","input":"825489246254","ref":"它就在那里","pred":"他留在哪里"},
+    {"id":"written_012","domain":"written","input":"236247445426","ref":"本次事件","pred":"本次时间"},
+    {"id":"written_014","domain":"written","input":"5478622694264","ref":"利润暴涨","pred":"利润保障"},
+    {"id":"written_016","domain":"written","input":"5853267444854","ref":"库克博士估计","pred":"旅客博士鼓励"},
+    {"id":"written_017","domain":"written","input":"9892624664943","ref":"语言重写","pred":"需要重写"},
+    {"id":"written_021","domain":"written","input":"96854744468884","ref":"右击是后退","pred":"有理式后退"},
+    {"id":"written_022","domain":"written","input":"26948264226546","ref":"安装包仅","pred":"安装包近"},
+    {"id":"written_027","domain":"written","input":"94269247449664","ref":"现在是用","pred":"现在使用"},
+    {"id":"written_028","domain":"written","input":"74849249426736","ref":"谁在招人","pred":"水灾现任"},
+    {"id":"written_032","domain":"written","input":"2426926534848744","ref":"编造客户故事","pred":"表演客户故事"},
+    {"id":"written_034","domain":"written","input":"3269432649249474","ref":"翻译放在一起","pred":"弹子房在一起"},
+    {"id":"written_035","domain":"written","input":"54264984742698926","ref":"加密最少需要","pred":"将最少需要"},
+    {"id":"written_037","domain":"written","input":"54824894265332343","ref":"就出现了大跌","pred":"就出现了大碟"},
+    {"id":"written_040","domain":"written","input":"439349447489464944","ref":"和位置属性值","pred":"个未知数性质"},
+    {"id":"written_043","domain":"written","input":"726494866426942983","ref":"让桌面下雪","pred":"让桌面下月"},
+    {"id":"written_045","domain":"written","input":"9432678263223476543","ref":"一旦算法被破解","pred":"这安全法被破裂"},
+    {"id":"written_046","domain":"written","input":"9422673653636494934","ref":"一般人可能以为","pred":"一般人可能意味"},
+    {"id":"written_049","domain":"written","input":"8263653949496424546","ref":"它们可以自我改进","pred":"他们可以自我改进"},
+    {"id":"written_050","domain":"written","input":"5348782628966494264","ref":"客户全部涌向","pred":"客户全部纵向"},
+    {"id":"written_055","domain":"written","input":"48432485374366393684","ref":"谷歌出了什么问题","pred":"回答顾客什么问题"},
+    {"id":"written_056","domain":"written","input":"36896853636423476543","ref":"都有可能被破解","pred":"都有可能被迫节"},
+    {"id":"written_057","domain":"written","input":"743663939426428248524","ref":"什么也长不出来","pred":"什么也想不出来"}
+  ]
+}

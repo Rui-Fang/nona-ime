@@ -1,0 +1,18 @@
+[package]
+name = "nona-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nona_engine"
+crate-type = ["cdylib"]
+
+[dependencies]
+nona-pinyin.workspace = true
+nona-dict.workspace = true
+nona-lm.workspace = true
+nona-text.workspace = true
+nona-user.workspace = true
+nona-engine.workspace = true
+jni.workspace = true

@@ -1,0 +1,53 @@
+package org.fcitx.fcitx5.android.input
+
+import android.view.inputmethod.InputConnection
+
+object SurroundingContextExtractor {
+
+    const val DEFAULT_MAX_CHARS = 8
+
+    private fun isZeroWidth(c: Char): Boolean =
+        c == '\u200B' || c == '\u200C' || c == '\u200D' || c == '\uFEFF'
+
+    private fun isCjkIdeograph(c: Char): Boolean {
+        val code = c.code
+        return (code in 0x4E00..0x9FFF) || (code in 0x3400..0x4DBF)
+    }
+
+    fun extract(textBeforeCursor: CharSequence?, maxChars: Int = DEFAULT_MAX_CHARS): String {
+        if (textBeforeCursor.isNullOrEmpty() || maxChars <= 0) return ""
+        var end = textBeforeCursor.length
+        while (end > 0 && isZeroWidth(textBeforeCursor[end - 1])) {
+            end--
+        }
+        if (end == 0) return ""
+        var start = end
+        var count = 0
+        while (start > 0 && count < maxChars) {
+            val ch = textBeforeCursor[start - 1]
+            if (isZeroWidth(ch)) {
+                start--
+                continue
+            }
+            if (!isCjkIdeograph(ch)) {
+                break
+            }
+            start--
+            count++
+        }
+        if (count == 0) return ""
+        val sb = StringBuilder(count)
+        for (i in start until end) {
+            val ch = textBeforeCursor[i]
+            if (!isZeroWidth(ch)) {
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    fun extractBeforeCursor(ic: InputConnection?, maxChars: Int = DEFAULT_MAX_CHARS): String {
+        val before = ic?.getTextBeforeCursor(maxChars + 4, 0) ?: return ""
+        return extract(before, maxChars)
+    }
+}

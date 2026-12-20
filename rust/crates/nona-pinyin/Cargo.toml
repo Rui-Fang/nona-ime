@@ -1,0 +1,10 @@
+[package]
+name = "nona-pinyin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true

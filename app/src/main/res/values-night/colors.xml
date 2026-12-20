@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Material 3 Tonal Fallback Palette (Dark; overridden by DynamicColors on Android 12+) -->
+    <color name="settings_primary">#A9C7FF</color>
+    <color name="settings_on_primary">#003063</color>
+    <color name="settings_primary_container">#08458D</color>
+    <color name="settings_on_primary_container">#D6E3FF</color>
+    <color name="settings_secondary_container">#3B4456</color>
+    <color name="settings_on_secondary_container">#D7E2F7</color>
+    <color name="settings_canvas">#111318</color>
+    <color name="settings_surface_container_lowest">#0C0E13</color>
+    <color name="settings_card_surface">#1A1D24</color>
+    <color name="settings_surface_container_low">#1A1D24</color>
+    <color name="settings_surface_container">#1F222A</color>
+    <color name="settings_surface_container_high">#292D36</color>
+    <color name="settings_surface_container_highest">#343842</color>
+    <color name="settings_card_divider">#44474E</color>
+    <color name="settings_icon_bg_neutral">#252A34</color>
+    <color name="settings_icon_fg_neutral">#C4C7D0</color>
+    <color name="settings_ripple">#22A9C7FF</color>
+</resources>

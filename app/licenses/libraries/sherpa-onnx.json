@@ -1,0 +1,11 @@
+{
+    "uniqueId": "k2-fsa/sherpa-onnx",
+    "artifactVersion": "2.0.4",
+    "description": "Offline on-device speech recognition engine powered by ONNX Runtime",
+    "name": "sherpa-onnx",
+    "website": "https://github.com/k2-fsa/sherpa-onnx",
+    "tag": "native",
+    "licenses": [
+        "Apache-2.0"
+    ]
+}

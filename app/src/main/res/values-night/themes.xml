@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+
+    <style name="Theme.FcitxAppTheme" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/settings_primary</item>
+        <item name="colorOnPrimary">@color/settings_on_primary</item>
+        <item name="colorPrimaryContainer">@color/settings_primary_container</item>
+        <item name="colorOnPrimaryContainer">@color/settings_on_primary_container</item>
+        <item name="colorSecondaryContainer">@color/settings_secondary_container</item>
+        <item name="colorOnSecondaryContainer">@color/settings_on_secondary_container</item>
+        <item name="colorAccent">@color/settings_primary</item>
+        <item name="android:colorPrimary">@color/settings_primary</item>
+        <item name="android:colorAccent">@color/settings_primary</item>
+        <!-- Proper Material 3 tonal surface progression (Dark) -->
+        <item name="android:colorBackground">@color/settings_canvas</item>
+        <item name="colorSurface">@color/settings_canvas</item>
+        <item name="android:windowBackground">?attr/colorSurface</item>
+        <item name="colorSurfaceContainerLowest">@color/settings_surface_container_lowest</item>
+        <item name="colorSurfaceContainerLow">@color/settings_surface_container_low</item>
+        <item name="colorSurfaceContainer">@color/settings_surface_container</item>
+        <item name="colorSurfaceContainerHigh">@color/settings_surface_container_high</item>
+        <item name="colorSurfaceContainerHighest">@color/settings_surface_container_highest</item>
+        <item name="colorOutlineVariant">@color/settings_card_divider</item>
+        <!-- Authentic Material 3 component defaults -->
+        <item name="textInputStyle">@style/Widget.Material3.TextInputLayout.OutlinedBox</item>
+        <item name="materialSwitchStyle">@style/Widget.Material3.CompoundButton.MaterialSwitch</item>
+        <item name="tabStyle">@style/Widget.Material3.TabLayout</item>
+        <item name="alertDialogTheme">@style/ThemeOverlay.Material3.MaterialAlertDialog</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.Material3.MaterialAlertDialog</item>
+        <item name="colorLogFatal">@color/red_A700</item>
+        <item name="colorLogError">@color/red_400</item>
+        <item name="colorLogWarning">@color/yellow_500</item>
+        <item name="colorLogInfo">@color/blue_500</item>
+        <item name="colorLogDebug">@color/grey_400</item>
+        <item name="colorLogVerbose">@color/grey_400</item>
+    </style>
+
+    <style name="Theme.InputViewTheme" parent="@android:style/Theme.DeviceDefault" />
+
+    <style name="Theme.DialogTheme" parent="Theme.Material3.DayNight.Dialog">
+        <item name="windowNoTitle">true</item>
+        <item name="colorPrimary">@color/settings_primary</item>
+        <item name="colorOnPrimary">@color/settings_on_primary</item>
+        <item name="colorPrimaryContainer">@color/settings_primary_container</item>
+        <item name="colorOnPrimaryContainer">@color/settings_on_primary_container</item>
+        <item name="colorSecondaryContainer">@color/settings_secondary_container</item>
+        <item name="colorOnSecondaryContainer">@color/settings_on_secondary_container</item>
+        <item name="colorSurface">@color/settings_canvas</item>
+        <item name="colorSurfaceContainerHigh">@color/settings_surface_container_high</item>
+        <item name="colorOutlineVariant">@color/settings_card_divider</item>
+        <item name="textInputStyle">@style/Widget.Material3.TextInputLayout.OutlinedBox</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
+
+    <style name="InputViewSnackbarTheme" parent="Theme.Material3.DayNight.NoActionBar" />
+</resources>

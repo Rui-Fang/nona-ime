@@ -1,0 +1,15 @@
+[package]
+name = "nona-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nona-pinyin.workspace = true
+nona-dict.workspace = true
+nona-lm.workspace = true
+nona-text.workspace = true
+nona-user.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true

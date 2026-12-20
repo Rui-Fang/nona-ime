@@ -1,0 +1,894 @@
+//! Incremental prefix-Arena Lattice decoder for T9, 26-key Full Pinyin, and Shuangpin.
+//!
+//! Each input byte position `0..=N` owns a column in `Arena`:
+//! - Appending a key extends ONLY column `N` (reusing columns `0..N-1` verbatim).
+//! - Backspacing truncates `columns.truncate(N)` in O(1), guaranteeing exact forward/backward parity.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use nona_dict::NdictView;
+use nona_lm::{LmState, NlmView};
+use nona_pinyin::graph::{
+    build_qwerty_graph, build_shuangpin_graph, build_t9_graph, SegEdgeKind, SegmentGraph,
+    SyllableLock,
+};
+use nona_pinyin::{FuzzyFlags, ShuangpinScheme, SyllableId};
+use nona_user::UserStore;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
+
+#[derive(Copy, Clone, Debug)]
+pub struct DecodeConfig {
+    pub beam_size: usize,
+    pub frame_size: usize,
+    pub nbest: usize,
+    pub fuzzy: FuzzyFlags,
+    pub t9_allow_abbrev: bool,
+    pub t9_max_abbr_len: usize,
+    pub t9_tail_penalty_q1000: i32,
+}
+
+impl Default for DecodeConfig {
+    fn default() -> Self {
+        Self {
+            beam_size: 24,
+            frame_size: 36,
+            nbest: 5,
+            fuzzy: FuzzyFlags::empty(),
+            t9_allow_abbrev: true,
+            t9_max_abbr_len: 6,
+            t9_tail_penalty_q1000: -15_000,
+        }
+    }
+}
+
+/// Active cursor inside one mounted `.ndict`'s T9 digit trie.
+#[derive(Copy, Clone, Debug)]
+struct T9Cursor {
+    start: u16,
+    dict_idx: u16,
+    node_idx: u32,
+}
+
+/// Active cursor inside one mounted `.ndict`'s 16-bit syllable CSR trie.
+#[derive(Copy, Clone, Debug)]
+struct SylCursor {
+    start: u16,
+    dict_idx: u16,
+    node_idx: u32,
+    penalty_q1000: i16,
+}
+
+/// A word candidate span ending at column `end` in the Arena.
+#[derive(Clone, Debug)]
+pub struct WordEdge {
+    pub start: u16,
+    pub end: u16,
+    pub word: String,
+    pub word_id: u32,
+    pub dict_cost_q1000: i32,
+    pub is_user_word: bool,
+    pub syllables: SmallVec<[SyllableId; 6]>,
+}
+
+/// A beam hypothesis ending at column `pos`.
+#[derive(Clone, Debug)]
+struct BeamNode {
+    score: i32,
+    lm_state: LmState,
+    prev_col: u16,
+    prev_beam_idx: u16,
+    edge_idx: u16,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Column {
+    t9_cursors: Vec<T9Cursor>,
+    syl_cursors: Vec<SylCursor>,
+    edges: Vec<WordEdge>,
+    beam: Vec<BeamNode>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecodedPath {
+    pub sentence: String,
+    pub score: i32,
+    pub segments: Vec<DecodedSegment>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecodedSegment {
+    pub start: u16,
+    pub end: u16,
+    pub word: String,
+    pub syllables: SmallVec<[SyllableId; 6]>,
+    pub is_user_word: bool,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum DecoderMode {
+    T9,
+    Qwerty,
+    Shuangpin(ShuangpinScheme),
+}
+
+pub struct IncrementalDecoder {
+    mode: DecoderMode,
+    input: String,
+    locks: Vec<SyllableLock>,
+    prefix_lm_state: LmState,
+    prefix_prev_word: Option<String>,
+    columns: Vec<Column>,
+    graph: SegmentGraph,
+    /// Cached syllable scratch buffer to avoid per-posting allocations.
+    syl_scratch: Vec<SyllableId>,
+}
+
+impl IncrementalDecoder {
+    pub fn new(mode: DecoderMode, bos_state: LmState) -> Self {
+        let mut col0 = Column::default();
+        col0.beam.push(BeamNode {
+            score: 0,
+            lm_state: bos_state,
+            prev_col: 0,
+            prev_beam_idx: 0,
+            edge_idx: u16::MAX,
+        });
+        Self {
+            mode,
+            input: String::new(),
+            locks: Vec::new(),
+            prefix_lm_state: bos_state,
+            prefix_prev_word: None,
+            columns: vec![col0],
+            graph: SegmentGraph::default(),
+            syl_scratch: Vec::with_capacity(8),
+        }
+    }
+
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    pub fn mode(&self) -> DecoderMode {
+        self.mode
+    }
+
+    pub fn locks(&self) -> &[SyllableLock] {
+        &self.locks
+    }
+
+    pub fn graph(&self) -> &SegmentGraph {
+        &self.graph
+    }
+
+    pub fn reset(&mut self, mode: DecoderMode, bos_state: LmState, prev_word: Option<String>) {
+        self.mode = mode;
+        self.input.clear();
+        self.locks.clear();
+        self.prefix_lm_state = bos_state;
+        self.prefix_prev_word = prev_word;
+        self.columns.clear();
+        let mut col0 = Column::default();
+        col0.beam.push(BeamNode {
+            score: 0,
+            lm_state: bos_state,
+            prev_col: 0,
+            prev_beam_idx: 0,
+            edge_idx: u16::MAX,
+        });
+        self.columns.push(col0);
+        self.graph = SegmentGraph::default();
+    }
+
+    /// Push one key character and incrementally extend column `input.len()`.
+    pub fn push_char(
+        &mut self,
+        ch: char,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+    ) {
+        if self.input.len() >= 96 {
+            return;
+        }
+        self.input.push(ch);
+        let new_len = self.input.len();
+
+        // In T9 mode when `new_len == cfg.t9_max_abbr_len + 1`, abbreviation eligibility changes
+        // for earlier columns, so rebuild cleanly once at that boundary; otherwise O(1) incremental!
+        let need_full_rebuild = match self.mode {
+            DecoderMode::T9 => {
+                (cfg.t9_allow_abbrev && new_len == cfg.t9_max_abbr_len + 1)
+                    || new_len <= 1
+            }
+            DecoderMode::Qwerty | DecoderMode::Shuangpin(_) => false,
+        };
+
+        self.rebuild_graph(cfg);
+        if need_full_rebuild {
+            self.rebuild_from(1, dicts, lm, user, cfg);
+        } else {
+            self.columns.resize_with(new_len + 1, Column::default);
+            self.compute_column(new_len, dicts, lm, user, cfg);
+        }
+    }
+
+    /// Pop last character in O(1) by truncating Arena columns (exact forward/backward consistency).
+    pub fn pop_char(
+        &mut self,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+    ) -> bool {
+        if self.input.is_empty() {
+            return false;
+        }
+        self.input.pop();
+        let new_len = self.input.len();
+        self.locks.retain(|lk| (lk.end as usize) <= new_len);
+        self.rebuild_graph(cfg);
+
+        // Handle exact crossing back into `<= t9_max_abbr_len` so backspace matches forward typing 100%!
+        let crossed_abbr_threshold =
+            self.mode == DecoderMode::T9 && cfg.t9_allow_abbrev && new_len == cfg.t9_max_abbr_len;
+        if crossed_abbr_threshold {
+            self.columns.truncate(1);
+            self.rebuild_from(1, dicts, lm, user, cfg);
+        } else {
+            self.columns.truncate(new_len + 1);
+        }
+        true
+    }
+
+    /// Apply a T9 syllable lock at `[begin..end]` and recompute from `begin + 1`.
+    pub fn add_lock(
+        &mut self,
+        lock: SyllableLock,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+    ) -> bool {
+        if (lock.end as usize) > self.input.len() || lock.begin >= lock.end {
+            return false;
+        }
+        self.locks.retain(|l| l.end <= lock.begin || l.begin >= lock.end);
+        self.locks.push(lock);
+        self.locks.sort_by_key(|l| l.begin);
+        self.rebuild_graph(cfg);
+        let start_col = (lock.begin as usize) + 1;
+        self.columns.truncate(start_col);
+        self.rebuild_from(start_col, dicts, lm, user, cfg);
+        true
+    }
+
+    pub fn pop_last_lock(
+        &mut self,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+    ) -> bool {
+        let Some(removed) = self.locks.pop() else {
+            return false;
+        };
+        self.rebuild_graph(cfg);
+        let start_col = (removed.begin as usize) + 1;
+        self.columns.truncate(start_col);
+        self.rebuild_from(start_col, dicts, lm, user, cfg);
+        true
+    }
+
+    fn rebuild_graph(&mut self, cfg: &DecodeConfig) {
+        self.graph = match self.mode {
+            DecoderMode::T9 => build_t9_graph(
+                &self.input,
+                &self.locks,
+                cfg.fuzzy,
+                cfg.t9_allow_abbrev,
+                cfg.t9_max_abbr_len,
+            ),
+            DecoderMode::Qwerty => build_qwerty_graph(&self.input, cfg.fuzzy),
+            DecoderMode::Shuangpin(scheme) => build_shuangpin_graph(&self.input, scheme, cfg.fuzzy),
+        };
+    }
+
+    fn rebuild_from(
+        &mut self,
+        from_col: usize,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+    ) {
+        let n = self.input.len();
+        self.columns.truncate(from_col);
+        self.columns.resize_with(n + 1, Column::default);
+        for col in from_col..=n {
+            self.compute_column(col, dicts, lm, user, cfg);
+        }
+    }
+
+    /// Compute word spans, active trie cursors, and Viterbi beam states ending at `col` (`1..=n`).
+    fn compute_column(
+        &mut self,
+        col: usize,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+    ) {
+        let mut next_t9_cursors: Vec<T9Cursor> = Vec::new();
+        let mut next_syl_cursors: Vec<SylCursor> = Vec::new();
+        // Per `(start, word)` deduplication keeping best score
+        let mut frame_buckets: FxHashMap<u16, Vec<(i32, WordEdge)>> = FxHashMap::default();
+
+        let bytes = self.input.as_bytes();
+        let last_b = bytes[col - 1];
+
+        // 0. Separator edge (`'` or T9 `1`): carry beam forward cleanly without emitting a word
+        if last_b == b'\'' || (self.mode == DecoderMode::T9 && last_b == b'1') {
+            let mut col_data = Column::default();
+            let prev_beam = self.columns[col - 1].beam.clone();
+            for (bi, bn) in prev_beam.into_iter().enumerate() {
+                col_data.beam.push(BeamNode {
+                    score: bn.score,
+                    lm_state: bn.lm_state,
+                    prev_col: (col - 1) as u16,
+                    prev_beam_idx: bi as u16,
+                    edge_idx: u16::MAX,
+                });
+            }
+            self.columns[col] = col_data;
+            return;
+        }
+
+        let locks = &self.locks;
+        let check_locks = |start: usize, end: usize, syls: &[SyllableId]| -> bool {
+            if locks.is_empty() {
+                return true;
+            }
+            for lk in locks {
+                let lb = lk.begin as usize;
+                let le = lk.end as usize;
+                if le <= start || lb >= end {
+                    continue;
+                }
+                // Any word overlapping a locked syllable must align with lock boundary and match syllable!
+                if start > lb || end < le {
+                    return false;
+                }
+                // Verify the syllable at byte offset `lb - start` matches `lk.syllable`
+                let mut cursor_pos = start;
+                let mut matched = false;
+                for &s in syls {
+                    let slen = s.to_pinyin_string().len();
+                    if cursor_pos == lb && cursor_pos + slen == le && s == lk.syllable {
+                        matched = true;
+                        break;
+                    }
+                    cursor_pos += slen;
+                    if cursor_pos > lb {
+                        break;
+                    }
+                }
+                if !matched {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let mut push_candidate = |start: u16,
+                                  word: &str,
+                                  dict_cost_q1000: i32,
+                                  is_user_word: bool,
+                                  syls: SmallVec<[SyllableId; 6]>| {
+            let word_id = lm.word_id_or_unk(word);
+            let uni = lm.unigram_score(word_id);
+            let rank_score = uni + dict_cost_q1000;
+            let bucket = frame_buckets.entry(start).or_default();
+            if let Some(existing) = bucket.iter_mut().find(|(_, e)| e.word == word) {
+                if dict_cost_q1000 > existing.1.dict_cost_q1000 {
+                    existing.0 = rank_score;
+                    existing.1.dict_cost_q1000 = dict_cost_q1000;
+                    existing.1.syllables = syls;
+                }
+            } else {
+                bucket.push((
+                    rank_score,
+                    WordEdge {
+                        start,
+                        end: col as u16,
+                        word: word.to_string(),
+                        word_id,
+                        dict_cost_q1000,
+                        is_user_word,
+                        syllables: syls,
+                    },
+                ));
+            }
+        };
+
+        // 1. Fast T9 O(1) popcount digit-trie stepping (handles all exact full-syllable T9 multi-char & single-char words!)
+        if self.mode == DecoderMode::T9 && cfg.fuzzy.is_empty() && (b'2'..=b'9').contains(&last_b) {
+            // Advance existing cursors from col - 1
+            let prev_t9 = &self.columns[col - 1].t9_cursors;
+            for &c in prev_t9 {
+                let dict = dicts[c.dict_idx as usize];
+                if let Some(next_node) = dict.step_t9_digit(c.node_idx, last_b) {
+                    next_t9_cursors.push(T9Cursor {
+                        start: c.start,
+                        dict_idx: c.dict_idx,
+                        node_idx: next_node,
+                    });
+                }
+            }
+            // Spawn fresh root cursors at `col - 1` if `col - 1` is reachable by beam
+            if !self.columns[col - 1].beam.is_empty() {
+                let start_pos = (col - 1) as u16;
+                // Don't start strictly inside a locked span
+                let inside_lock = locks
+                    .iter()
+                    .any(|lk| start_pos > lk.begin && start_pos < lk.end);
+                if !inside_lock {
+                    for (di, dict) in dicts.iter().enumerate() {
+                        if let Some(next_node) = dict.step_t9_digit(0, last_b) {
+                            next_t9_cursors.push(T9Cursor {
+                                start: start_pos,
+                                dict_idx: di as u16,
+                                node_idx: next_node,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Emit postings from active T9 cursors ending at `col`
+            for &c in &next_t9_cursors {
+                let dict = dicts[c.dict_idx as usize];
+                let mut emitted = 0usize;
+                let max_per_cursor = if dict.is_lm_presorted() {
+                    cfg.frame_size
+                } else {
+                    usize::MAX
+                };
+                dict.for_each_t9_posting(c.node_idx, |entry| {
+                    dict.read_syllables(entry.syl_seq_off, &mut self.syl_scratch);
+                    if check_locks(c.start as usize, col, &self.syl_scratch) {
+                        let syls: SmallVec<[SyllableId; 6]> =
+                            self.syl_scratch.iter().copied().collect();
+                        push_candidate(c.start, entry.word, entry.cost_q1000 as i32, false, syls);
+                        emitted += 1;
+                    }
+                    emitted < max_per_cursor
+                });
+            }
+
+            // Also check UserDict T9 matches ending at `col`
+            for start in col.saturating_sub(24)..col {
+                if self.columns[start].beam.is_empty() {
+                    continue;
+                }
+                let span = &self.input[start..col];
+                if span.bytes().any(|b| !(b'2'..=b'9').contains(&b)) {
+                    continue;
+                }
+                for (syls, word) in user.lookup_user_t9(span) {
+                    if check_locks(start, col, syls) {
+                        let sv: SmallVec<[SyllableId; 6]> = syls.iter().copied().collect();
+                        push_candidate(start as u16, word, 0, true, sv);
+                    }
+                }
+            }
+        }
+
+        // 2. Syllable CSR Trie stepping:
+        //    - Always used for QWERTY & Shuangpin & fuzzy T9
+        //    - Also used in T9 for abbreviation edges when `input.len() <= t9_max_abbr_len`
+        let use_syl_trie_full = self.mode != DecoderMode::T9 || !cfg.fuzzy.is_empty();
+        let edges_here = &self.graph.edges_ending_at[col];
+
+        for seg_edge in edges_here {
+            if seg_edge.kind == SegEdgeKind::Separator {
+                continue;
+            }
+            if !use_syl_trie_full && seg_edge.kind != SegEdgeKind::Abbrev {
+                continue;
+            }
+            let begin = seg_edge.begin as usize;
+            if self.columns[begin].beam.is_empty() {
+                continue;
+            }
+
+            // Step existing syllable cursors from `begin` -> `col`
+            let prev_syls = self.columns[begin].syl_cursors.clone();
+            for &(syl, edge_pen) in &seg_edge.syllables {
+                // a) Extend multi-syllable cursors
+                for sc in &prev_syls {
+                    let dict = dicts[sc.dict_idx as usize];
+                    let total_pen = sc.penalty_q1000.saturating_add(edge_pen);
+                    if syl.is_abbrev() {
+                        let mut ab_count = 0usize;
+                        dict.step_initial(sc.node_idx, syl.initial() as u8, |nid, _| {
+                            if ab_count < 16 {
+                                next_syl_cursors.push(SylCursor {
+                                    start: sc.start,
+                                    dict_idx: sc.dict_idx,
+                                    node_idx: nid,
+                                    penalty_q1000: total_pen,
+                                });
+                                ab_count += 1;
+                            }
+                        });
+                    } else if let Some(nid) = dict.step_syllable(sc.node_idx, syl) {
+                        next_syl_cursors.push(SylCursor {
+                            start: sc.start,
+                            dict_idx: sc.dict_idx,
+                            node_idx: nid,
+                            penalty_q1000: total_pen,
+                        });
+                    }
+                }
+
+                // b) Start new root cursors at `begin`
+                for (di, dict) in dicts.iter().enumerate() {
+                    if syl.is_abbrev() {
+                        let mut ab_count = 0usize;
+                        dict.step_initial(0, syl.initial() as u8, |nid, _| {
+                            if ab_count < 16 {
+                                next_syl_cursors.push(SylCursor {
+                                    start: seg_edge.begin,
+                                    dict_idx: di as u16,
+                                    node_idx: nid,
+                                    penalty_q1000: edge_pen,
+                                });
+                                ab_count += 1;
+                            }
+                        });
+                    } else if let Some(nid) = dict.step_syllable(0, syl) {
+                        next_syl_cursors.push(SylCursor {
+                            start: seg_edge.begin,
+                            dict_idx: di as u16,
+                            node_idx: nid,
+                            penalty_q1000: edge_pen,
+                        });
+                    }
+                }
+
+                // c) Single-syllable UserDict words
+                if !syl.is_abbrev() {
+                    for w in user.lookup_user_syllables(&[syl]) {
+                        let mut sv = SmallVec::new();
+                        sv.push(syl);
+                        push_candidate(seg_edge.begin, w, edge_pen as i32, true, sv);
+                    }
+                }
+            }
+        }
+
+        // Deduplicate & cap `next_syl_cursors` for bounded worst-case latency on stress strings
+        if next_syl_cursors.len() > 192 {
+            next_syl_cursors.sort_unstable_by(|a, b| {
+                b.penalty_q1000
+                    .cmp(&a.penalty_q1000)
+                    .then_with(|| a.start.cmp(&b.start))
+            });
+            next_syl_cursors.truncate(192);
+        }
+
+        for sc in &next_syl_cursors {
+            let dict = dicts[sc.dict_idx as usize];
+            let mut emitted = 0usize;
+            let limit = if sc.penalty_q1000 < -500 {
+                12
+            } else if dict.is_lm_presorted() {
+                cfg.frame_size
+            } else {
+                usize::MAX
+            };
+            dict.for_each_syl_posting(sc.node_idx, |entry| {
+                dict.read_syllables(entry.syl_seq_off, &mut self.syl_scratch);
+                let sv: SmallVec<[SyllableId; 6]> = self.syl_scratch.iter().copied().collect();
+                push_candidate(
+                    sc.start,
+                    entry.word,
+                    entry.cost_q1000 as i32 + sc.penalty_q1000 as i32,
+                    false,
+                    sv,
+                );
+                emitted += 1;
+                emitted < limit
+            });
+        }
+
+        // 3. Truncate each `(start -> col)` frame to top `cfg.frame_size` by `unigram + dict_cost`
+        let mut all_edges: Vec<WordEdge> = Vec::new();
+        let mut starts: Vec<u16> = frame_buckets.keys().copied().collect();
+        starts.sort_unstable();
+        for st in starts {
+            let mut bucket = frame_buckets.remove(&st).unwrap();
+            bucket.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.word.cmp(&b.1.word)));
+            bucket.truncate(cfg.frame_size);
+            for (_, edge) in bucket {
+                all_edges.push(edge);
+            }
+        }
+
+        // 4. Forward Viterbi Beam Search into column `col`
+        let mut best_by_state: FxHashMap<LmState, BeamNode> = FxHashMap::default();
+        for (ei, edge) in all_edges.iter().enumerate() {
+            let prev_col = edge.start as usize;
+            let prev_beam = &self.columns[prev_col].beam;
+            if prev_beam.is_empty() {
+                continue;
+            }
+            for (bi, pnode) in prev_beam.iter().enumerate() {
+                let (lm_p, next_state) = lm.score(pnode.lm_state, edge.word_id);
+                let prev_word_str = if prev_col == 0 {
+                    self.prefix_prev_word.as_deref()
+                } else {
+                    let prev_e = pnode.edge_idx;
+                    if prev_e != u16::MAX {
+                        Some(self.columns[prev_col].edges[prev_e as usize].word.as_str())
+                    } else {
+                        None
+                    }
+                };
+                let user_boost = user.score_boost_q1000(lm, prev_word_str, &edge.word);
+                let total = pnode.score + lm_p + edge.dict_cost_q1000 + user_boost;
+
+                best_by_state
+                    .entry(next_state)
+                    .and_modify(|cur| {
+                        if total > cur.score {
+                            *cur = BeamNode {
+                                score: total,
+                                lm_state: next_state,
+                                prev_col: edge.start,
+                                prev_beam_idx: bi as u16,
+                                edge_idx: ei as u16,
+                            };
+                        }
+                    })
+                    .or_insert(BeamNode {
+                        score: total,
+                        lm_state: next_state,
+                        prev_col: edge.start,
+                        prev_beam_idx: bi as u16,
+                        edge_idx: ei as u16,
+                    });
+            }
+        }
+
+        let mut beam: Vec<BeamNode> = best_by_state.into_values().collect();
+        beam.sort_unstable_by(|a, b| b.score.cmp(&a.score));
+        beam.truncate(cfg.beam_size);
+
+        self.columns[col] = Column {
+            t9_cursors: next_t9_cursors,
+            syl_cursors: next_syl_cursors,
+            edges: all_edges,
+            beam,
+        };
+    }
+
+    /// Extract Top-K distinct full-sentence paths using A* backward search over the flat Arena columns.
+    pub fn nbest_sentences(&self, lm: &NlmView, max_k: usize) -> Vec<DecodedPath> {
+        let n = self.input.len();
+        if n == 0 || n >= self.columns.len() {
+            return Vec::new();
+        }
+        let mut end_col = n;
+        while end_col > 0 && self.columns[end_col].beam.is_empty() {
+            end_col -= 1;
+        }
+        if end_col == 0 {
+            return Vec::new();
+        }
+
+        let eos_id = lm.eos_id();
+
+        #[derive(Clone)]
+        struct AStarNode {
+            f_score: i32,        // exact suffix score + forward best score at `col`
+            suffix_score: i32,   // exact score of suffix edges chosen so far
+            col: u16,            // current frontier moving backward toward 0
+            beam_idx: u16,       // target forward beam node at `col`
+            /// Suffix edges accumulated in reverse order: `(end_col, edge_idx)`
+            rev_edges: Vec<(u16, u16)>,
+        }
+        impl Eq for AStarNode {}
+        impl PartialEq for AStarNode {
+            fn eq(&self, other: &Self) -> bool {
+                self.f_score == other.f_score
+            }
+        }
+        impl Ord for AStarNode {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.f_score.cmp(&other.f_score)
+            }
+        }
+        impl PartialOrd for AStarNode {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut heap = BinaryHeap::new();
+        for (bi, bn) in self.columns[end_col].beam.iter().enumerate() {
+            let (eos_p, _) = if eos_id != u32::MAX {
+                lm.score(bn.lm_state, eos_id)
+            } else {
+                (0, bn.lm_state)
+            };
+            heap.push(AStarNode {
+                f_score: bn.score + eos_p,
+                suffix_score: eos_p,
+                col: end_col as u16,
+                beam_idx: bi as u16,
+                rev_edges: Vec::new(),
+            });
+        }
+
+        let mut seen = FxHashSet::default();
+        let mut results = Vec::with_capacity(max_k);
+        let mut expansions = 0usize;
+
+        while let Some(node) = heap.pop() {
+            if node.col == 0 {
+                let mut segs = Vec::with_capacity(node.rev_edges.len());
+                let mut sentence = String::new();
+                for &(ec, ei) in node.rev_edges.iter().rev() {
+                    let edge = &self.columns[ec as usize].edges[ei as usize];
+                    sentence.push_str(&edge.word);
+                    segs.push(DecodedSegment {
+                        start: edge.start,
+                        end: edge.end,
+                        word: edge.word.clone(),
+                        syllables: edge.syllables.clone(),
+                        is_user_word: edge.is_user_word,
+                    });
+                }
+                if seen.insert(sentence.clone()) {
+                    results.push(DecodedPath {
+                        sentence,
+                        score: node.f_score,
+                        segments: segs,
+                    });
+                    if results.len() >= max_k {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            expansions += 1;
+            if expansions > max_k * 48 {
+                break;
+            }
+
+            let cur_col = node.col as usize;
+            let bn = &self.columns[cur_col].beam[node.beam_idx as usize];
+            if bn.edge_idx == u16::MAX {
+                // Separator hop
+                heap.push(AStarNode {
+                    f_score: node.f_score,
+                    suffix_score: node.suffix_score,
+                    col: bn.prev_col,
+                    beam_idx: bn.prev_beam_idx,
+                    rev_edges: node.rev_edges,
+                });
+                continue;
+            }
+
+            let chosen_edge = &self.columns[cur_col].edges[bn.edge_idx as usize];
+            // 1. Always push the primary Viterbi backpointer
+            {
+                let prev_score = self.columns[bn.prev_col as usize].beam[bn.prev_beam_idx as usize].score;
+                let step_cost = bn.score - prev_score;
+                let mut rev = node.rev_edges.clone();
+                rev.push((node.col, bn.edge_idx));
+                heap.push(AStarNode {
+                    f_score: prev_score + step_cost + node.suffix_score,
+                    suffix_score: step_cost + node.suffix_score,
+                    col: bn.prev_col,
+                    beam_idx: bn.prev_beam_idx,
+                    rev_edges: rev,
+                });
+            }
+
+            // 2. Also branch to top alternative previous beam states entering `chosen_edge` for true N-best diversity
+            if max_k > 1 {
+                let prev_col = chosen_edge.start as usize;
+                for (pbi, pnode) in self.columns[prev_col].beam.iter().enumerate().take(6) {
+                    if pbi as u16 == bn.prev_beam_idx {
+                        continue;
+                    }
+                    let (lm_p, next_st) = lm.score(pnode.lm_state, chosen_edge.word_id);
+                    if next_st != bn.lm_state {
+                        continue;
+                    }
+                    let step_cost = lm_p + chosen_edge.dict_cost_q1000;
+                    let mut rev = node.rev_edges.clone();
+                    rev.push((node.col, bn.edge_idx));
+                    heap.push(AStarNode {
+                        f_score: pnode.score + step_cost + node.suffix_score,
+                        suffix_score: step_cost + node.suffix_score,
+                        col: chosen_edge.start,
+                        beam_idx: pbi as u16,
+                        rev_edges: rev,
+                    });
+                }
+            }
+        }
+        results
+    }
+
+    /// Collect prefix candidates starting at `from_pos` (e.g., partial words & single characters for selection).
+    pub fn prefix_candidates_from(
+        &self,
+        from_pos: usize,
+        lm: &NlmView,
+        limit: usize,
+    ) -> Vec<(String, u16, i32, SmallVec<[SyllableId; 6]>, bool)> {
+        let n = self.input.len();
+        if from_pos >= n {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, u16, i32, SmallVec<[SyllableId; 6]>, bool)> = Vec::new();
+        let mut seen: FxHashSet<String> = FxHashSet::default();
+
+        // Longer spans first (multi-char words before single chars), ranked by unigram + dict cost
+        for end_col in (from_pos + 1..=n).rev() {
+            let mut span_edges: Vec<&WordEdge> = self.columns[end_col]
+                .edges
+                .iter()
+                .filter(|e| e.start as usize == from_pos)
+                .collect();
+            span_edges.sort_unstable_by(|a, b| {
+                let sa = lm.unigram_score(a.word_id) + a.dict_cost_q1000;
+                let sb = lm.unigram_score(b.word_id) + b.dict_cost_q1000;
+                sb.cmp(&sa)
+            });
+            for e in span_edges {
+                if seen.insert(e.word.clone()) {
+                    let score = lm.unigram_score(e.word_id) + e.dict_cost_q1000;
+                    out.push((e.word.clone(), e.end, score, e.syllables.clone(), e.is_user_word));
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Collect left-panel T9 syllable options starting at `frontier` (after locked spans).
+    pub fn t9_options_at(&self, frontier: usize) -> Vec<(u16, u16, SyllableId, String)> {
+        if self.mode != DecoderMode::T9 || frontier >= self.input.len() {
+            return Vec::new();
+        }
+        let mut seen = FxHashSet::default();
+        let mut opts = Vec::new();
+        if let Some(edges) = self.graph.edges_starting_at.get(frontier) {
+            // Prefer longer full syllables first
+            let mut sorted: Vec<&nona_pinyin::SegEdge> = edges
+                .iter()
+                .filter(|e| e.kind == SegEdgeKind::Full || e.kind == SegEdgeKind::Locked)
+                .collect();
+            sorted.sort_by(|a, b| b.end.cmp(&a.end));
+            for e in sorted {
+                for &(syl, _) in &e.syllables {
+                    if !syl.is_abbrev() && seen.insert((e.begin, e.end, syl)) {
+                        opts.push((e.begin, e.end, syl, syl.to_pinyin_string()));
+                    }
+                }
+            }
+        }
+        opts
+    }
+}

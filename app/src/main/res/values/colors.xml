@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="red_A700">#D50000</color>
+    <color name="red_400">#EF5350</color>
+    <color name="yellow_500">#FFEB3B</color>
+    <color name="yellow_800">#F9A825</color>
+    <color name="blue_500">#2196F3</color>
+    <color name="grey_400">#BDBDBD</color>
+    <color name="grey_700">#616161</color>
+
+    <!-- Material 3 Tonal Fallback Palette (Light; overridden by DynamicColors on Android 12+) -->
+    <color name="settings_primary">#2B5EA7</color>
+    <color name="settings_on_primary">#FFFFFF</color>
+    <color name="settings_primary_container">#D6E3FF</color>
+    <color name="settings_on_primary_container">#001B3E</color>
+    <color name="settings_secondary_container">#DCE3F2</color>
+    <color name="settings_on_secondary_container">#141C2B</color>
+    <color name="settings_canvas">#F7F9FC</color>
+    <color name="settings_surface_container_lowest">#FFFFFF</color>
+    <color name="settings_card_surface">#FFFFFF</color>
+    <color name="settings_surface_container_low">#F1F4F9</color>
+    <color name="settings_surface_container">#EBEEF5</color>
+    <color name="settings_surface_container_high">#E5E9F1</color>
+    <color name="settings_surface_container_highest">#DFE3EC</color>
+    <color name="settings_card_divider">#C4C7D0</color>
+    <color name="settings_icon_bg_neutral">#E8EDF5</color>
+    <color name="settings_icon_fg_neutral">#44474E</color>
+    <color name="settings_ripple">#142B5EA7</color>
+</resources>

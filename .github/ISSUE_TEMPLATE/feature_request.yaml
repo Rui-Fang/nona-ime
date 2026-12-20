@@ -1,0 +1,16 @@
+name: Feature Request / 功能建议
+description: Suggest an improvement for Nona IME
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case / 使用场景
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior / 期望方案
+    validations:
+      required: true

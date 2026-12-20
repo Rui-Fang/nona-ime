@@ -306,12 +306,20 @@ class InputView(
         renderSnapshot(snap)
     }
 
-    fun onExternalCursorJump() {
-        if (lastSnapshot.composing) {
+    fun onExternalCursorJump(fromOwnCommit: Boolean = false) {
+        if (lastSnapshot.composing || (!fromOwnCommit && lastSnapshot.candidates.isNotEmpty())) {
+            NonaEngineManager.setSurroundingContext("")
             renderSnapshot(NonaEngineManager.reset())
             if (activePanel == ActivePanel.EXPANDED_CANDIDATES) {
                 showPanel(ActivePanel.KEYBOARD)
             }
+        }
+    }
+
+    private fun clearStalePredictions() {
+        if (!lastSnapshot.composing && lastSnapshot.candidates.isNotEmpty()) {
+            NonaEngineManager.setSurroundingContext("")
+            renderSnapshot(NonaEngineManager.reset())
         }
     }
 
@@ -580,6 +588,7 @@ class InputView(
                     renderSnapshot(NonaEngineManager.selectCandidate(0))
                 }
                 service.commitText(text)
+                clearStalePredictions()
             }
 
             override fun onBackspace() {
@@ -587,6 +596,7 @@ class InputView(
                     renderSnapshot(NonaEngineManager.backspace())
                 } else {
                     service.sendBackspaceKey()
+                    clearStalePredictions()
                 }
             }
 
@@ -595,6 +605,7 @@ class InputView(
                     renderSnapshot(NonaEngineManager.reset())
                 } else {
                     service.sendBackspaceKey()
+                    clearStalePredictions()
                 }
             }
 
@@ -603,6 +614,7 @@ class InputView(
                     renderSnapshot(NonaEngineManager.commitRawInput())
                 } else {
                     service.sendEnterKey()
+                    clearStalePredictions()
                 }
             }
 
@@ -614,6 +626,7 @@ class InputView(
                     }
                 } else {
                     service.commitText(" ")
+                    clearStalePredictions()
                 }
             }
 

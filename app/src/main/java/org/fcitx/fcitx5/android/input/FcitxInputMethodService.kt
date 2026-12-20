@@ -24,6 +24,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     private var inputView: InputView? = null
     private var navBarManager = NavigationBarManager()
     private var isSelecting = false
+    private var lastSelfCommitMs = 0L
 
     @Keep
     private val onThemeChangeListener = ThemeManager.OnThemeChangeListener { theme ->
@@ -167,7 +168,8 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         if (!AppPrefs.getInstance().advanced.ignoreSystemCursor.getValue()) {
             if (oldSelStart != newSelStart || oldSelEnd != newSelEnd) {
-                inputView?.onExternalCursorJump()
+                val fromOwnCommit = (android.os.SystemClock.uptimeMillis() - lastSelfCommitMs) < 350L
+                inputView?.onExternalCursorJump(fromOwnCommit)
             }
         }
     }
@@ -216,6 +218,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     }
 
     fun commitText(text: String) {
+        lastSelfCommitMs = android.os.SystemClock.uptimeMillis()
         currentInputConnection?.commitText(text, 1)
     }
 

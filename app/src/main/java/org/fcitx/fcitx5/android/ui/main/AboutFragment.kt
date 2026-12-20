@@ -36,8 +36,8 @@ class AboutFragment : PaddingPreferenceFragment() {
             ) {
                 navigateWithAnim(SettingsRoute.License)
             }
-            addPreference(R.string.nona_upstream_credits_title, R.string.nona_upstream_credits_summary) {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Const.upstreamRepo)))
+            addPreference(R.string.nona_project_repo_title, R.string.nona_project_repo_summary) {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Const.projectRepo)))
             }
             addPreference(R.string.license, Const.licenseSpdxId) {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Const.licenseUrl)))

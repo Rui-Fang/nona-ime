@@ -243,7 +243,7 @@
     <string name="reset_keyboard_on_focus_change">Switch back to keyboard when the focus changes</string>
     <string name="export_user_data">Export user data</string>
     <string name="import_user_data">Import user data</string>
-    <string name="exception_user_data_filename">The filename extension of %1$s does not indicate fcitx5-android user data</string>
+    <string name="exception_user_data_filename">The filename extension of %1$s does not indicate Nona IME user data</string>
     <string name="exception_user_data_metadata">Unable to find metadata of user data</string>
     <string name="exception_user_data_package_name_mismatch">User data does not match current application</string>
     <string name="user_data_imported">User data on %1$s has been imported, restarting…</string>
@@ -401,7 +401,7 @@
     <string name="settings_hw_candidates_summary">Physical keyboard only (use Keyboard &amp; Candidates for touch bar)</string>
     <string name="settings_im_list_summary">Enable and reorder Chinese / English input methods</string>
     <string name="settings_addons_summary">Traditional/Simplified conversion, punctuation &amp; quick phrases</string>
-    <string name="settings_global_options_summary">Input method switching and core Fcitx5 behavior</string>
+    <string name="settings_global_options_summary">Input method switching and core engine behavior</string>
     <string name="settings_cat_keyboard_layout">Layout &amp; Gestures</string>
     <string name="settings_cat_26key_only">26-Key &amp; English Keyboard</string>
     <string name="settings_cat_candidates">Candidate Bar</string>
@@ -483,8 +483,8 @@
     <string name="theme_empty_custom">No custom themes yet. Tap \"New\" to create or import one.</string>
     <string name="nona_privacy_summary">Strictly offline · Zero network permissions</string>
     <string name="nona_privacy_dialog_message">Nona IME does not declare INTERNET or network permissions and does not upload keystrokes, user dictionaries, clipboard history, or voice audio.\n\n• Optional RECORD_AUDIO permission is used solely for on-device offline speech recognition (sherpa-onnx).\n• Android cloud auto-backup is disabled (allowBackup=false).\n• Password, email, URL, and no-personalized-learning fields bypass dictionary learning and context biasing.</string>
-    <string name="nona_upstream_credits_title">Upstream Projects &amp; Credits</string>
-    <string name="nona_upstream_credits_summary">Built on fcitx5-android, libime, fcitx5-chinese-addons (LGPL-2.1) &amp; sherpa-onnx (Apache-2.0)</string>
+    <string name="nona_project_repo_title">Source Repository</string>
+    <string name="nona_project_repo_summary">github.com/Rui-Fang/nona-ime · Pure-Rust offline T9 IME</string>
     <string name="hw_candidates_notice_title">For physical keyboards only</string>
     <string name="hw_candidates_notice_summary">This popup applies only when typing on a hardware keyboard. Tap here to adjust touch-screen candidate font size and bar layout.</string>
     <string name="hw_candidates_group_title">Floating Popup Appearance</string>

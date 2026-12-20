@@ -243,7 +243,7 @@
     <string name="reset_keyboard_on_focus_change">焦点改变时切换回键盘</string>
     <string name="export_user_data">导出用户数据</string>
     <string name="import_user_data">导入用户数据</string>
-    <string name="exception_user_data_filename">文件 %1$s 的拓展名不是 fcitx5-android 用户数据</string>
+    <string name="exception_user_data_filename">文件 %1$s 的扩展名不是 Nona 输入法用户数据</string>
     <string name="exception_user_data_metadata">找不到用户数据的元数据</string>
     <string name="exception_user_data_package_name_mismatch">用户数据与当前应用不匹配</string>
     <string name="user_data_imported">已导入来自 %1$s 的用户数据，正在重启…</string>
@@ -483,8 +483,8 @@
     <string name="theme_empty_custom">暂无自定义主题，点击右上角「新建」即可创建或导入。</string>
     <string name="nona_privacy_summary">严格离线 · 零联网权限</string>
     <string name="nona_privacy_dialog_message">Nona 输入法未声明任何网络权限（无 INTERNET 权限），不会上传按键记录、个人词库、剪贴板或语音数据。\n\n• 可选麦克风权限（RECORD_AUDIO）仅用于端侧 sherpa-onnx 离线语音识别。\n• 已禁用 Android 云端自动备份（allowBackup=false）。\n• 密码、邮箱、网址及禁止个性化学习输入框会自动跳过词频学习与前文上下文提取。</string>
-    <string name="nona_upstream_credits_title">上游项目与致谢</string>
-    <string name="nona_upstream_credits_summary">基于 fcitx5-android、libime、fcitx5-chinese-addons（LGPL-2.1）与 sherpa-onnx（Apache-2.0）</string>
+    <string name="nona_project_repo_title">项目源码</string>
+    <string name="nona_project_repo_summary">github.com/Rui-Fang/nona-ime · 纯 Rust 离线九键输入法</string>
     <string name="hw_candidates_notice_title">此页面仅用于外接物理键盘</string>
     <string name="hw_candidates_notice_summary">外接实体键盘时悬浮候选窗才会显示；手机触屏的候选词字号与样式请点此前往「键盘与候选」。</string>
     <string name="hw_candidates_group_title">悬浮候选窗外观</string>

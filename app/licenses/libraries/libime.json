@@ -1,8 +1,8 @@
 {
-    "uniqueId": "fcitx/libime",
-    "artifactVersion": "1.1.15",
-    "description": "library to support generic input method implementation",
-    "name": "fcitx/libime",
+    "uniqueId": "fcitx/libime-data",
+    "artifactVersion": "20260703",
+    "description": "Open Chinese Pinyin dictionary, stroke table, English lexicon, and ARPA language model data tarballs",
+    "name": "libime Linguistic Data",
     "website": "https://github.com/fcitx/libime",
     "tag": "native",
     "licenses": [

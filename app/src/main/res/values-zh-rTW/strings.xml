@@ -247,7 +247,7 @@
     <string name="reset_keyboard_on_focus_change">焦點改變時切換回鍵盤</string>
     <string name="export_user_data">匯出使用者資料</string>
     <string name="import_user_data">匯入使用者資料</string>
-    <string name="exception_user_data_filename">%1$s 副檔名並不是 fcitx5-android 使用者資料</string>
+    <string name="exception_user_data_filename">%1$s 副檔名並不是 Nona 輸入法使用者資料</string>
     <string name="exception_user_data_metadata">無法找到使用者資料的中繼資料</string>
     <string name="exception_user_data_package_name_mismatch">使用者資料與目前應用程式不符合</string>
     <string name="user_data_imported">已匯入來自 %1$s 的使用者資料，正在重新啟動</string>
@@ -483,8 +483,8 @@
     <string name="theme_empty_custom">尚無自訂主題，點擊右上角「新增」即可建立或匯入。</string>
     <string name="nona_privacy_summary">嚴格離線 · 零連網權限</string>
     <string name="nona_privacy_dialog_message">Nona 輸入法未宣告任何網路權限（無 INTERNET 權限），不會上傳按鍵紀錄、個人詞庫、剪貼簿或語音資料。\n\n• 選用麥克風權限（RECORD_AUDIO）僅用於端側 sherpa-onnx 離線語音辨識。\n• 已停用 Android 雲端自動備份（allowBackup=false）。\n• 密碼、電子郵件、網址及停用個人化學習欄位會自動略過詞頻學習與前文上下文擷取。</string>
-    <string name="nona_upstream_credits_title">上游專案與致謝</string>
-    <string name="nona_upstream_credits_summary">基於 fcitx5-android、libime、fcitx5-chinese-addons（LGPL-2.1）與 sherpa-onnx（Apache-2.0）</string>
+    <string name="nona_project_repo_title">專案原始碼</string>
+    <string name="nona_project_repo_summary">github.com/Rui-Fang/nona-ime · 純 Rust 離線九鍵輸入法</string>
     <string name="hw_candidates_notice_title">此頁面僅用於外接實體鍵盤</string>
     <string name="hw_candidates_notice_summary">外接實體鍵盤時懸浮候選窗才會顯示；手機觸控候選詞字號與樣式請點此前往「鍵盤與候選」。</string>
     <string name="hw_candidates_group_title">懸浮候選窗外觀</string>

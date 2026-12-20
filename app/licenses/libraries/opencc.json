@@ -1,9 +1,9 @@
 {
     "uniqueId": "BYVoid/OpenCC",
-    "artifactVersion": "1.2.0",
-    "description": "opensource project for conversions between Traditional Chinese, Simplified Chinese and Japanese Kanji (Shinjitai).",
-    "name": "BYVoid/OpenCC",
-    "website": "https://opencc.byvoid.com/",
+    "artifactVersion": "1.4.2",
+    "description": "Simplified/Traditional Chinese conversion dictionary tables compiled into opencc.ntab",
+    "name": "OpenCC Dictionaries",
+    "website": "https://github.com/BYVoid/OpenCC",
     "tag": "native",
     "licenses": [
         "Apache-2.0"

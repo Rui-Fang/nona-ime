@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
 import android.os.Build
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -12,10 +14,14 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.BuildConfig
 import org.fcitx.fcitx5.android.R
+import org.fcitx.fcitx5.android.data.InputFeedbacks
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.theme.FontManager
 import org.fcitx.fcitx5.android.data.theme.Theme
@@ -48,6 +54,7 @@ import org.fcitx.fcitx5.android.utils.DeviceUtil
 import org.fcitx.fcitx5.android.utils.InputMethodUtil
 import org.fcitx.fcitx5.android.utils.navbarFrameHeight
 import splitties.dimensions.dp
+import java.util.Locale
 
 /**
  * Root IME View with explicit typed wiring (zero DI framework) and minimal view count (<= 14 in typing mode).
@@ -75,8 +82,25 @@ class InputView(
     private var lastSnapshot: EngineSnapshot = EngineSnapshot.EMPTY
     private var sensitiveField: Boolean = false
     private var passwordField: Boolean = false
-    private var voiceSessionId: Long = -1L
     private var lastShiftTapTimeMs: Long = 0L
+
+    // Hold-to-talk voice touch & session state (matching v0.1.0 VoiceInputWindow)
+    private var activeTouchPointerId: Int = MotionEvent.INVALID_POINTER_ID
+    private var lastTouchY: Float = 0f
+    private var isPointerDown: Boolean = false
+    private var voiceSessionId: Long = -1L
+    private var voiceHoldActive: Boolean = false
+    private var voiceHoldPointerId: Int = MotionEvent.INVALID_POINTER_ID
+    private var voiceHoldStartY: Float = 0f
+    private var voiceHoldStartTimeMs: Long = 0L
+    private var voiceInCancelZone: Boolean = false
+    private var voiceHasSpeech: Boolean = false
+    private var voicePendingFinishAfterLoad: Boolean = false
+    private var voiceFinishing: Boolean = false
+    private var voiceCurrentStage: VoiceEngineStage = VoiceEngineStage.Idle
+    private var voiceListenStartMs: Long = 0L
+    private var voiceLoadJob: Job? = null
+    private var voiceTimerJob: Job? = null
 
     val preeditBar = PreeditBarView(context).apply { visibility = GONE }
     val topBar = InputTopBarView(context)
@@ -272,6 +296,7 @@ class InputView(
         isPassword: Boolean,
         preferEnglish: Boolean,
         preferNumber: Boolean,
+        restarting: Boolean = false,
         enterActionLabel: String,
         surroundingBefore: String
     ) {
@@ -279,13 +304,24 @@ class InputView(
         passwordField = isPassword
         textEditPanel?.resetSelectionState()
         keyboardView.setEnterLabel(enterActionLabel)
-        showPanel(ActivePanel.KEYBOARD)
-        val targetLayout = when {
-            preferNumber -> KeyboardCanvasView.LayoutKind.NUMBER
-            preferEnglish -> KeyboardCanvasView.LayoutKind.ENGLISH
-            else -> lastChineseLayout
+        val resetOnFocus = AppPrefs.getInstance().keyboard.focusChangeResetKeyboard.getValue()
+        if (resetOnFocus || !restarting) {
+            showPanel(ActivePanel.KEYBOARD)
+            val targetLayout = when {
+                preferNumber -> KeyboardCanvasView.LayoutKind.NUMBER
+                preferEnglish -> KeyboardCanvasView.LayoutKind.ENGLISH
+                else -> lastChineseLayout
+            }
+            setActiveLayout(targetLayout)
+        } else {
+            if (preferNumber) {
+                setActiveLayout(KeyboardCanvasView.LayoutKind.NUMBER)
+            } else if (preferEnglish) {
+                setActiveLayout(KeyboardCanvasView.LayoutKind.ENGLISH)
+            } else {
+                syncEngineConfig()
+            }
         }
-        setActiveLayout(targetLayout)
         val snap = NonaEngineManager.reset()
         if (!isSensitive && surroundingBefore.isNotEmpty()) {
             NonaEngineManager.setSurroundingContext(surroundingBefore)
@@ -449,8 +485,8 @@ class InputView(
                 val ui = VoiceInputUi(context, theme)
                 voiceUi = ui
                 bodySlot.addView(ui.root, lp)
-                topBar.showPanelTitle(title ?: "离线语音输入")
-                startVoiceInput(ui)
+                topBar.showPanelTitle(title ?: context.getString(R.string.voice_panel_title))
+                startVoiceInput(ui, triggeredByHold = voiceHoldActive)
             }
         }
     }
@@ -498,6 +534,7 @@ class InputView(
             renderSnapshot(rawSnap)
         }
         service.commitText(text)
+        clearStalePredictions()
         if (checkPairedCursor && text in PAIRED_BRACKETS) {
             service.moveCursorBy(-1)
         }
@@ -525,7 +562,7 @@ class InputView(
                         ToolbarItem.Builtin.StatusArea -> showPanel(ActivePanel.QUICK_SETTINGS, "快捷设置")
                         ToolbarItem.Builtin.HideKeyboard -> service.requestHideSelf(0)
                         ToolbarItem.Builtin.SwitchInputMethod -> InputMethodUtil.showPicker()
-                        ToolbarItem.Builtin.VoiceInput -> triggerVoiceEntry()
+                        ToolbarItem.Builtin.VoiceInput -> triggerVoiceEntry(fromSpaceHold = false)
                     }
                 }
             }
@@ -557,6 +594,11 @@ class InputView(
 
         keyboardView.listener = object : KeyboardCanvasView.Listener {
             override fun onT9Digit(digit: Char) {
+                // In T9, key '1' (分词) is a syllable separator during composing only; ignore when idle
+                if (digit == '1' && !lastSnapshot.composing) {
+                    clearStalePredictions()
+                    return
+                }
                 renderSnapshot(NonaEngineManager.pushChar(digit))
             }
 
@@ -594,18 +636,20 @@ class InputView(
             override fun onBackspace() {
                 if (lastSnapshot.composing) {
                     renderSnapshot(NonaEngineManager.backspace())
+                } else if (lastSnapshot.candidates.isNotEmpty()) {
+                    // Match fcitx5 two-stage Backspace: 1st tap dismisses next-word predictions without deleting text
+                    clearStalePredictions()
                 } else {
                     service.sendBackspaceKey()
-                    clearStalePredictions()
                 }
             }
 
             override fun onBackspaceSwipeLeft() {
-                if (lastSnapshot.composing) {
+                if (lastSnapshot.composing || lastSnapshot.candidates.isNotEmpty()) {
+                    NonaEngineManager.setSurroundingContext("")
                     renderSnapshot(NonaEngineManager.reset())
                 } else {
                     service.sendBackspaceKey()
-                    clearStalePredictions()
                 }
             }
 
@@ -632,7 +676,7 @@ class InputView(
 
             override fun onSpaceLongPress() {
                 when (AppPrefs.getInstance().keyboard.spaceKeyLongPressBehavior.getValue()) {
-                    SpaceLongPressBehavior.VoiceInput -> triggerVoiceEntry()
+                    SpaceLongPressBehavior.VoiceInput -> triggerVoiceEntry(fromSpaceHold = true)
                     SpaceLongPressBehavior.None -> {}
                     else -> InputMethodUtil.showPicker()
                 }
@@ -655,6 +699,8 @@ class InputView(
             override fun onToggleNumberLayout() {
                 if (lastSnapshot.composing) {
                     renderSnapshot(NonaEngineManager.selectCandidate(0))
+                } else {
+                    clearStalePredictions()
                 }
                 if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.NUMBER) {
                     setActiveLayout(lastNonNumberLayout)
@@ -665,7 +711,13 @@ class InputView(
 
             override fun onToggleLang() {
                 if (lastSnapshot.composing) {
-                    renderSnapshot(NonaEngineManager.commitRawInput())
+                    if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.T9_ZH) {
+                        renderSnapshot(NonaEngineManager.selectCandidate(0))
+                    } else {
+                        renderSnapshot(NonaEngineManager.commitRawInput())
+                    }
+                } else {
+                    clearStalePredictions()
                 }
                 if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
                     setActiveLayout(lastChineseLayout)
@@ -740,7 +792,7 @@ class InputView(
                 toggleOpenCcTraditional()
                 quickSettingsPanel?.rebuildGrid()
             }
-            QuickSettingsPanelView.ActionId.VOICE -> triggerVoiceEntry()
+            QuickSettingsPanelView.ActionId.VOICE -> triggerVoiceEntry(fromSpaceHold = false)
             QuickSettingsPanelView.ActionId.CLIPBOARD -> showPanel(ActivePanel.CLIPBOARD, "剪贴板与常用语")
             QuickSettingsPanelView.ActionId.TEXT_EDIT -> showPanel(ActivePanel.TEXT_EDIT, "文本编辑")
             QuickSettingsPanelView.ActionId.THEMES -> launchSettings("theme")
@@ -783,64 +835,145 @@ class InputView(
         service.requestHideSelf(0)
     }
 
-    private fun triggerVoiceEntry() {
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                activeTouchPointerId = ev.getPointerId(0)
+                lastTouchY = ev.y
+                isPointerDown = true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (voiceHoldActive) {
+                    val idx = ev.findPointerIndex(voiceHoldPointerId)
+                    if (idx >= 0) {
+                        val y = ev.getY(idx)
+                        lastTouchY = y
+                        onVoiceHoldMove(y - voiceHoldStartY)
+                    }
+                    return true
+                }
+                val idx = ev.findPointerIndex(activeTouchPointerId)
+                if (idx >= 0) {
+                    lastTouchY = ev.getY(idx)
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val upIdx = ev.actionIndex
+                val upPid = ev.getPointerId(upIdx)
+                if (voiceHoldActive && upPid == voiceHoldPointerId) {
+                    val y = ev.getY(upIdx)
+                    val heldMs = SystemClock.uptimeMillis() - voiceHoldStartTimeMs
+                    onVoiceHoldRelease(y - voiceHoldStartY, heldMs, isSystemCancel = false)
+                    return true
+                }
+                if (upPid == activeTouchPointerId) {
+                    isPointerDown = false
+                    activeTouchPointerId = MotionEvent.INVALID_POINTER_ID
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val wasCancel = ev.actionMasked == MotionEvent.ACTION_CANCEL
+                isPointerDown = false
+                if (voiceHoldActive) {
+                    val idx = ev.findPointerIndex(voiceHoldPointerId)
+                    val y = if (idx >= 0) ev.getY(idx) else lastTouchY
+                    val heldMs = SystemClock.uptimeMillis() - voiceHoldStartTimeMs
+                    activeTouchPointerId = MotionEvent.INVALID_POINTER_ID
+                    onVoiceHoldRelease(y - voiceHoldStartY, heldMs, isSystemCancel = wasCancel)
+                    return true
+                }
+                activeTouchPointerId = MotionEvent.INVALID_POINTER_ID
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun switchToSystemVoiceIme() {
+        val preferred = AppPrefs.getInstance().keyboard.preferredVoiceInput.getValue()
+        val target = InputMethodUtil.findVoiceSubtype(preferred)
+        if (target != null) {
+            InputMethodUtil.switchInputMethod(service, target.first, target.second)
+        } else {
+            Toast.makeText(context, R.string.voice_input_not_enabled, Toast.LENGTH_SHORT).show()
+            InputMethodUtil.showPicker()
+        }
+    }
+
+    private fun triggerVoiceEntry(fromSpaceHold: Boolean = false) {
+        if (sensitiveField || passwordField) return
         val engine = AppPrefs.getInstance().keyboard.voiceInputEngine.getValue()
         if (engine == VoiceInputEngine.SystemVoiceIme || !BuildConfig.VOICE_FEATURE_ENABLED) {
             if (!BuildConfig.VOICE_FEATURE_ENABLED) {
                 Toast.makeText(context, R.string.voice_lite_unavailable, Toast.LENGTH_SHORT).show()
             } else {
-                InputMethodUtil.showPicker()
+                switchToSystemVoiceIme()
             }
             return
         }
         if (!LocalVoiceEngine.hasRecordPermission(context)) {
-            context.startActivity(
-                Intent(context, VoicePermissionActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            )
+            VoicePermissionActivity.launch(context)
             return
         }
-        showPanel(ActivePanel.VOICE, "离线语音输入")
+        // Commit any active composing preedit (not predictions) before recording
+        if (lastSnapshot.composing) {
+            renderSnapshot(NonaEngineManager.selectCandidate(0))
+        }
+        NonaEngineManager.reset()
+
+        val hold = fromSpaceHold && isPointerDown
+        voiceHoldActive = hold
+        voiceHoldPointerId = if (hold) activeTouchPointerId else MotionEvent.INVALID_POINTER_ID
+        voiceHoldStartY = lastTouchY
+        voiceHoldStartTimeMs = SystemClock.uptimeMillis()
+        voiceInCancelZone = false
+        showPanel(ActivePanel.VOICE, context.getString(R.string.voice_panel_title))
     }
 
-    private fun startVoiceInput(ui: VoiceInputUi) {
-        ui.setHoldMode(holding = false)
+    private fun startVoiceInput(ui: VoiceInputUi, triggeredByHold: Boolean) {
+        voiceLoadJob?.cancel()
+        voiceTimerJob?.cancel()
+        voiceSessionId = -1L
+        voiceHasSpeech = false
+        voicePendingFinishAfterLoad = false
+        voiceFinishing = false
+        voiceInCancelZone = false
+        voiceCurrentStage = VoiceEngineStage.Idle
+        voiceListenStartMs = 0L
+
+        ui.setHoldMode(holding = triggeredByHold, inCancelZone = false)
         ui.setNormalPreviewStyle()
         ui.setLivePreviewText("")
+        ui.statusText.text = context.getString(R.string.voice_status_loading)
+
         ui.cancelButton.setOnClickListener {
+            InputFeedbacks.hapticFeedback(it)
             cancelVoiceIfRunning()
             showPanel(ActivePanel.KEYBOARD)
         }
         ui.backKeyboardButton.setOnClickListener {
+            InputFeedbacks.hapticFeedback(it)
             cancelVoiceIfRunning()
             showPanel(ActivePanel.KEYBOARD)
         }
         ui.fallbackSystemButton.setOnClickListener {
+            InputFeedbacks.hapticFeedback(it)
             cancelVoiceIfRunning()
-            InputMethodUtil.showPicker()
+            showPanel(ActivePanel.KEYBOARD)
+            switchToSystemVoiceIme()
         }
         ui.doneButton.setOnClickListener {
-            val sid = voiceSessionId
-            if (sid > 0L) {
-                scope.launch {
-                    val res = LocalVoiceEngine.finishSession(sid)
-                    voiceSessionId = -1L
-                    if (res != null && res.finalText.isNotBlank()) {
-                        commitTextDirect(res.finalText)
-                    }
-                    showPanel(ActivePanel.KEYBOARD)
-                }
-            } else {
-                showPanel(ActivePanel.KEYBOARD)
-            }
+            InputFeedbacks.hapticFeedback(it)
+            finishVoiceAndCommit()
         }
 
-        scope.launch {
+        voiceLoadJob = scope.launch {
             val inv = withContext(Dispatchers.IO) { LocalVoiceEngine.inspectModels(context) }
+            if (activePanel != ActivePanel.VOICE || voiceUi !== ui) return@launch
             val refine = AppPrefs.getInstance().keyboard.voiceTwoPassRefine.getValue()
             val runMode = LocalVoiceEngine.resolveRunMode(inv, refine)
             if (runMode == org.fcitx.fcitx5.android.input.voice.VoiceRunMode.Unavailable) {
+                voiceHoldActive = false
+                voiceCurrentStage = VoiceEngineStage.Error
                 ui.setMissingModelState(inv.primaryRoot.absolutePath)
                 return@launch
             }
@@ -849,34 +982,224 @@ class InputView(
             } else {
                 emptyList()
             }
-            voiceSessionId = LocalVoiceEngine.startSession(
+            val id = LocalVoiceEngine.startSession(
                 context = context,
                 enableRefinePass = refine,
                 preInspectedInventory = inv,
                 hotwordPhrases = hotwords,
                 onStage = { stage ->
                     post {
-                        ui.waveform.setAnimating(stage == VoiceEngineStage.Listening)
-                        ui.statusText.text = when (stage) {
-                            VoiceEngineStage.LoadingModel -> "加载离线语音模型…"
-                            VoiceEngineStage.Listening -> "正在聆听…"
-                            VoiceEngineStage.Refining -> "正在精修识别结果…"
-                            VoiceEngineStage.Error -> "语音识别出错"
-                            VoiceEngineStage.Idle -> ""
+                        if (voiceUi === ui) applyVoiceStageUi(ui, stage)
+                    }
+                },
+                onPartial = { text ->
+                    post {
+                        if (voiceUi === ui && !voiceFinishing) {
+                            if (text.isNotEmpty()) voiceHasSpeech = true
+                            ui.setLivePreviewText(text)
                         }
                     }
                 },
-                onPartial = { text -> post { ui.setLivePreviewText(text) } },
-                onLevel = { lvl -> post { ui.waveform.updateLevel(lvl) } },
-                onError = { msg -> post { ui.statusText.text = msg } },
+                onLevel = { lvl ->
+                    post {
+                        if (voiceUi === ui) ui.waveform.updateLevel(lvl)
+                    }
+                },
+                onError = { msg ->
+                    post {
+                        if (voiceUi !== ui) return@post
+                        stopVoiceTimer()
+                        voiceHoldActive = false
+                        voiceCurrentStage = VoiceEngineStage.Error
+                        ui.waveform.setAnimating(false)
+                        ui.setHoldMode(holding = false)
+                        ui.doneButton.isEnabled = false
+                        ui.cancelButton.isEnabled = true
+                        ui.statusText.text = msg
+                    }
+                },
                 onMaxDuration = {
-                    post { ui.doneButton.performClick() }
+                    post {
+                        if (voiceUi === ui && !voiceFinishing) {
+                            finishVoiceAndCommit()
+                        }
+                    }
                 }
             )
+            voiceSessionId = id
+            if (id > 0L) {
+                ui.waveform.setAnimating(true)
+                if (voicePendingFinishAfterLoad) {
+                    voicePendingFinishAfterLoad = false
+                    finishVoiceAndCommit()
+                }
+            } else {
+                voicePendingFinishAfterLoad = false
+            }
+        }
+    }
+
+    private fun startVoiceTimer(ui: VoiceInputUi) {
+        if (voiceTimerJob?.isActive == true) return
+        if (voiceListenStartMs == 0L) {
+            voiceListenStartMs = SystemClock.uptimeMillis()
+        }
+        voiceTimerJob = scope.launch {
+            while (isActive && voiceUi === ui && !voiceFinishing && voiceCurrentStage == VoiceEngineStage.Listening) {
+                updateVoiceListeningStatus(ui)
+                delay(500L)
+            }
+        }
+    }
+
+    private fun stopVoiceTimer() {
+        voiceTimerJob?.cancel()
+        voiceTimerJob = null
+    }
+
+    private fun updateVoiceListeningStatus(ui: VoiceInputUi) {
+        if (voiceCurrentStage != VoiceEngineStage.Listening) return
+        val base = context.getString(
+            when {
+                voiceInCancelZone -> R.string.voice_release_to_cancel
+                voiceHoldActive -> R.string.voice_status_listening_hold
+                else -> R.string.voice_status_listening
+            }
+        )
+        val elapsedSec = if (voiceListenStartMs > 0L) {
+            ((SystemClock.uptimeMillis() - voiceListenStartMs) / 1000L).coerceAtLeast(0L)
+        } else 0L
+        ui.statusText.text = if (voiceInCancelZone || elapsedSec <= 0L) {
+            base
+        } else {
+            val mm = elapsedSec / 60L
+            val ss = elapsedSec % 60L
+            String.format(Locale.US, "%s · %02d:%02d", base, mm, ss)
+        }
+    }
+
+    private fun applyVoiceStageUi(ui: VoiceInputUi, stage: VoiceEngineStage) {
+        voiceCurrentStage = stage
+        when (stage) {
+            VoiceEngineStage.LoadingModel -> {
+                stopVoiceTimer()
+                ui.statusText.text = context.getString(R.string.voice_status_loading)
+                ui.waveform.setAnimating(true)
+            }
+            VoiceEngineStage.Listening -> {
+                ui.waveform.setAnimating(true)
+                ui.doneButton.isEnabled = true
+                ui.cancelButton.isEnabled = true
+                startVoiceTimer(ui)
+                updateVoiceListeningStatus(ui)
+            }
+            VoiceEngineStage.Refining -> {
+                stopVoiceTimer()
+                ui.statusText.text = context.getString(R.string.voice_status_refining)
+                ui.waveform.setAnimating(false)
+                ui.doneButton.isEnabled = false
+                ui.cancelButton.isEnabled = false
+            }
+            VoiceEngineStage.Idle, VoiceEngineStage.Error -> {
+                stopVoiceTimer()
+                ui.waveform.setAnimating(false)
+            }
+        }
+    }
+
+    private fun onVoiceHoldMove(dyPx: Float) {
+        val ui = voiceUi ?: return
+        if (!voiceHoldActive || voiceFinishing) return
+        val cancelThreshold = -dp(64f)
+        val nowCancel = dyPx < cancelThreshold
+        if (nowCancel != voiceInCancelZone) {
+            voiceInCancelZone = nowCancel
+            InputFeedbacks.hapticFeedback(ui.root)
+            ui.setHoldMode(holding = true, inCancelZone = voiceInCancelZone)
+            if (voiceCurrentStage == VoiceEngineStage.Listening) {
+                updateVoiceListeningStatus(ui)
+            }
+        }
+    }
+
+    private fun onVoiceHoldRelease(dyPx: Float, heldMs: Long, isSystemCancel: Boolean) {
+        val ui = voiceUi
+        if (!voiceHoldActive || voiceFinishing) return
+        voiceHoldActive = false
+        voiceHoldPointerId = MotionEvent.INVALID_POINTER_ID
+        val cancelThreshold = -dp(64f)
+        if (isSystemCancel || dyPx < cancelThreshold || voiceInCancelZone) {
+            cancelVoiceIfRunning()
+            showPanel(ActivePanel.KEYBOARD)
+            return
+        }
+        val speechDetected = voiceHasSpeech || (voiceSessionId > 0L && LocalVoiceEngine.hasSpeechEnergy(voiceSessionId))
+        if ((heldMs < VOICE_QUICK_RELEASE_LOCK_MS || voiceSessionId <= 0L) && !speechDetected) {
+            // Quick release before speaking (or while model is still initializing): switch to hands-free mode
+            voiceInCancelZone = false
+            if (ui != null) {
+                InputFeedbacks.hapticFeedback(ui.root)
+                ui.setHoldMode(holding = false)
+                if (voiceCurrentStage == VoiceEngineStage.Listening) {
+                    updateVoiceListeningStatus(ui)
+                }
+            }
+            return
+        }
+        // Released after speaking -> immediately stop & trigger Pass 2 SenseVoice refine + commit!
+        finishVoiceAndCommit()
+    }
+
+    private fun finishVoiceAndCommit() {
+        val ui = voiceUi ?: return
+        if (voiceFinishing) return
+        val sid = voiceSessionId
+        if (sid <= 0L) {
+            if (voiceLoadJob?.isActive == true) {
+                voicePendingFinishAfterLoad = true
+            } else {
+                cancelVoiceIfRunning()
+                showPanel(ActivePanel.KEYBOARD)
+            }
+            return
+        }
+        voiceFinishing = true
+        voiceHoldActive = false
+        stopVoiceTimer()
+        ui.doneButton.isEnabled = false
+        ui.cancelButton.isEnabled = false
+        scope.launch {
+            val res = withContext(Dispatchers.Default) {
+                LocalVoiceEngine.finishSession(sid)
+            }
+            voiceSessionId = -1L
+            if (voiceUi === ui) {
+                val text = res?.finalText.orEmpty()
+                if (text.isNotBlank()) {
+                    service.commitText(text)
+                    if (!sensitiveField) {
+                        val clause = SurroundingContextExtractor.extract(text)
+                        if (clause.isNotEmpty()) {
+                            NonaEngineManager.setSurroundingContext(clause)
+                        }
+                    }
+                }
+                voiceFinishing = false
+                voiceUi = null
+                showPanel(ActivePanel.KEYBOARD)
+            }
         }
     }
 
     private fun cancelVoiceIfRunning() {
+        voiceHoldActive = false
+        voiceHoldPointerId = MotionEvent.INVALID_POINTER_ID
+        voiceInCancelZone = false
+        voicePendingFinishAfterLoad = false
+        voiceFinishing = false
+        voiceLoadJob?.cancel()
+        voiceLoadJob = null
+        stopVoiceTimer()
         val sid = voiceSessionId
         if (sid > 0L) {
             voiceSessionId = -1L
@@ -886,6 +1209,7 @@ class InputView(
     }
 
     companion object {
+        private const val VOICE_QUICK_RELEASE_LOCK_MS = 550L
         private val PAIRED_BRACKETS = setOf(
             "（）", "“”", "【】", "《》", "「」", "()", "[]", "{}", "\"\"", "''"
         )

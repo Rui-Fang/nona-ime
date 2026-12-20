@@ -151,6 +151,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             isPassword = isPassword,
             preferEnglish = preferEnglish,
             preferNumber = preferNumber,
+            restarting = restarting,
             enterActionLabel = enterLabel,
             surroundingBefore = surrounding
         )

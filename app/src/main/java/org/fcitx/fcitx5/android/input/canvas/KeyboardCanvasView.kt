@@ -1116,6 +1116,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
     }
 
+    override fun onDetachedFromWindow() {
+        cancelAllPointers()
+        super.onDetachedFromWindow()
+    }
+
     private fun cancelAllPointers() {
         handler.removeCallbacks(backspaceRepeatRunnable)
         handler.removeCallbacks(longPressRunnable)

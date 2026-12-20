@@ -375,6 +375,33 @@ pub fn syllable_lookup_map() -> &'static FxHashMap<&'static str, SyllableId> {
     })
 }
 
+/// Strict prefix map for 26-key QWERTY partial-final matching (e.g. `"zhon"` -> `[zhong]`, `"don"` -> `[dong]`).
+pub fn qwerty_prefix_syllables(prefix: &str) -> &'static [SyllableId] {
+    static PREF: OnceLock<FxHashMap<String, Vec<SyllableId>>> = OnceLock::new();
+    let map = PREF.get_or_init(|| {
+        let mut m: FxHashMap<String, Vec<SyllableId>> = FxHashMap::default();
+        for &syl in VALID_SYLLABLES {
+            if matches!(syl, "m" | "n" | "ng" | "hm" | "hng") {
+                continue;
+            }
+            let Some(id) = parse_canonical(syl) else { continue };
+            for len in 2..syl.len() {
+                let p = &syl[..len];
+                let v = m.entry(p.to_string()).or_default();
+                if !v.contains(&id) {
+                    v.push(id);
+                }
+            }
+        }
+        for v in m.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        m
+    });
+    map.get(prefix).map(|v| v.as_slice()).unwrap_or(&[])
+}
+
 /// Parse an apostrophe- or space-separated full pinyin string (e.g. `ni'hao` or `ni hao`)
 /// into a sequence of canonical `SyllableId`s.
 pub fn encode_pinyin_sequence(pinyin: &str) -> Option<Vec<SyllableId>> {

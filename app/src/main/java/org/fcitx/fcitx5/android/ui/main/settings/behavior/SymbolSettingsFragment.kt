@@ -77,12 +77,14 @@ class SymbolSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance().
         numberSidePref = numPref
         puncCat.addPreference(numPref)
 
-        val emojiCat = PreferenceCategory(ctx).apply {
-            setTitle(R.string.symbol_group_emoji)
-            isIconSpaceReserved = false
+        if (byKey.isNotEmpty()) {
+            val emojiCat = PreferenceCategory(ctx).apply {
+                setTitle(R.string.symbol_group_emoji)
+                isIconSpaceReserved = false
+            }
+            screen.addPreference(emojiCat)
+            byKey.values.forEach { emojiCat.addPreference(it) }
         }
-        screen.addPreference(emojiCat)
-        byKey.values.forEach { emojiCat.addPreference(it) }
     }
 
     override fun onResume() {

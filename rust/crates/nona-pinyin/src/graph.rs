@@ -1,8 +1,8 @@
 use smallvec::SmallVec;
 use crate::fuzzy::{expand_fuzzy, FuzzyFlags};
 use crate::shuangpin::ShuangpinScheme;
-use crate::syllable::{Final, Initial, SyllableId};
-use crate::t9::{t9_exact_syllables, t9_initial_abbrevs};
+use crate::syllable::{qwerty_prefix_syllables, Final, Initial, SyllableId};
+use crate::t9::{t9_exact_syllables, t9_initial_abbrevs, t9_prefix_syllables};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum SegEdgeKind {
@@ -167,7 +167,7 @@ pub fn build_t9_graph(
             if allow_abbrev && n <= max_abbr_len && len <= 2 {
                 let mut abbrevs: SmallVec<[(SyllableId, i16); 8]> = SmallVec::new();
                 for &ab in t9_initial_abbrevs(span) {
-                    abbrevs.push((ab, -1200));
+                    abbrevs.push((ab, -750));
                 }
                 if !abbrevs.is_empty() {
                     g.push_edge(SegEdge {
@@ -178,6 +178,33 @@ pub fn build_t9_graph(
                     });
                     reachable[end] = true;
                     added_any = true;
+                }
+            }
+        }
+
+        // Tail incomplete-syllable prefix reaching end of input (e.g. `9466` -> `zhong`, `5466` -> `jiong`),
+        // matching v0.1 libime Stage 2. Only when `max_end == n` and span len >= 2 without exact match.
+        if max_end == n {
+            let tail_len = n - start;
+            if (2..=5).contains(&tail_len) {
+                let tail_span = &digits[start..n];
+                let has_sep = tail_span.bytes().any(|b| b == b'\'' || b == b'1');
+                if !has_sep && t9_exact_syllables(tail_span).is_empty() {
+                    let prefs = t9_prefix_syllables(tail_span);
+                    if !prefs.is_empty() {
+                        let mut syls: SmallVec<[(SyllableId, i16); 8]> = SmallVec::new();
+                        for &ps in prefs.iter().take(16) {
+                            syls.push((ps, -900));
+                        }
+                        g.push_edge(SegEdge {
+                            begin: start as u16,
+                            end: n as u16,
+                            kind: SegEdgeKind::Abbrev,
+                            syllables: syls,
+                        });
+                        reachable[n] = true;
+                        added_any = true;
+                    }
                 }
             }
         }
@@ -199,6 +226,12 @@ pub fn build_t9_graph(
                 reachable[start + 1] = true;
             }
         }
+    }
+
+    // Full-input abbrev rescue when `n > max_abbr_len` and exact full syllables failed to reach `n`
+    // (matches v0.1 libime `canReachEnd` fallback).
+    if allow_abbrev && n > max_abbr_len && !reachable[n] {
+        return build_t9_graph(digits, locks, fuzzy, true, n);
     }
 
     g
@@ -233,12 +266,14 @@ pub fn build_qwerty_graph(input: &str, fuzzy: FuzzyFlags) -> SegmentGraph {
         }
 
         let max_end = (start + 6).min(n);
+        let mut added_any = false;
         for end in (start + 1)..=max_end {
             if bytes[end - 1] == b'\'' {
                 break;
             }
             let span = &lower[start..end];
-            if let Some(id) = SyllableId::parse(span) {
+            let parsed_full = SyllableId::parse(span);
+            if let Some(id) = parsed_full {
                 let syls = expand_fuzzy(id, fuzzy);
                 g.push_edge(SegEdge {
                     begin: start as u16,
@@ -247,20 +282,71 @@ pub fn build_qwerty_graph(input: &str, fuzzy: FuzzyFlags) -> SegmentGraph {
                     syllables: syls,
                 });
                 reachable[end] = true;
-            } else if let Some(ini) = Initial::from_str(span).filter(|&i| i != Initial::Zero) {
-                let ab = SyllableId::new(ini, Final::Zero);
-                let mut syls = SmallVec::new();
-                for (fs, pen) in expand_fuzzy(ab, fuzzy) {
-                    syls.push((fs, pen - 1000));
-                }
-                g.push_edge(SegEdge {
-                    begin: start as u16,
-                    end: end as u16,
-                    kind: SegEdgeKind::Abbrev,
-                    syllables: syls,
-                });
-                reachable[end] = true;
+                added_any = true;
             }
+            // Emit initial abbreviation even for `m`, `n`, `r` (whose single-letter strings also parse
+            // as rare interjection/alias syllables) so `nh` -> 你好, `rm` -> 人民, `my` -> 没有 work!
+            if parsed_full.is_none() || (span.len() == 1 && matches!(span, "m" | "n" | "r")) {
+                if let Some(ini) = Initial::from_str(span).filter(|&i| i != Initial::Zero) {
+                    let ab = SyllableId::new(ini, Final::Zero);
+                    let mut syls = SmallVec::new();
+                    for (fs, pen) in expand_fuzzy(ab, fuzzy) {
+                        syls.push((fs, pen - 1000));
+                    }
+                    g.push_edge(SegEdge {
+                        begin: start as u16,
+                        end: end as u16,
+                        kind: SegEdgeKind::Abbrev,
+                        syllables: syls,
+                    });
+                    reachable[end] = true;
+                    added_any = true;
+                }
+            }
+        }
+
+        // Partial-final tail matching at end of input (e.g. `zhon` -> `zhong`, `don` -> `dong`, `jion` -> `jiong`)
+        if n - start >= 2 && n - start <= 5 {
+            let tail = &lower[start..n];
+            if !tail.contains('\'') && SyllableId::parse(tail).is_none() {
+                let prefs = qwerty_prefix_syllables(tail);
+                if !prefs.is_empty() {
+                    let mut syls = SmallVec::new();
+                    for &ps in prefs.iter().take(12) {
+                        for (fs, pen) in expand_fuzzy(ps, fuzzy) {
+                            let adj = pen - 900;
+                            if let Some(existing) = syls.iter_mut().find(|(id, _)| *id == fs) {
+                                if adj > existing.1 {
+                                    existing.1 = adj;
+                                }
+                            } else {
+                                syls.push((fs, adj));
+                            }
+                        }
+                    }
+                    if !syls.is_empty() {
+                        g.push_edge(SegEdge {
+                            begin: start as u16,
+                            end: n as u16,
+                            kind: SegEdgeKind::Abbrev,
+                            syllables: syls,
+                        });
+                        reachable[n] = true;
+                        added_any = true;
+                    }
+                }
+            }
+        }
+
+        // Prevent dead-end on stray `i`/`u`/`v` inside QWERTY input by treating as zero-cost separator hop
+        if !added_any {
+            g.push_edge(SegEdge {
+                begin: start as u16,
+                end: (start + 1) as u16,
+                kind: SegEdgeKind::Separator,
+                syllables: SmallVec::new(),
+            });
+            reachable[start + 1] = true;
         }
     }
 
@@ -315,18 +401,36 @@ pub fn build_shuangpin_graph(
                 continue;
             }
         }
-        // Single-key trailing or fallback initial abbreviation
+        // Single-key trailing or fallback initial abbreviation (with fuzzy expansion + `;` safe skip)
         let single = scheme.lookup_single(bytes[pos]);
-        let mut syls: SmallVec<[(SyllableId, i16); 8]> = SmallVec::new();
-        for &s in single {
-            syls.push((s, -1000));
+        if single.is_empty() {
+            g.push_edge(SegEdge {
+                begin: pos as u16,
+                end: (pos + 1) as u16,
+                kind: SegEdgeKind::Separator,
+                syllables: SmallVec::new(),
+            });
+        } else {
+            let mut syls: SmallVec<[(SyllableId, i16); 8]> = SmallVec::new();
+            for &s in single {
+                for (fs, pen) in expand_fuzzy(s, fuzzy) {
+                    let adj = pen - 1000;
+                    if let Some(existing) = syls.iter_mut().find(|(id, _)| *id == fs) {
+                        if adj > existing.1 {
+                            existing.1 = adj;
+                        }
+                    } else {
+                        syls.push((fs, adj));
+                    }
+                }
+            }
+            g.push_edge(SegEdge {
+                begin: pos as u16,
+                end: (pos + 1) as u16,
+                kind: SegEdgeKind::Abbrev,
+                syllables: syls,
+            });
         }
-        g.push_edge(SegEdge {
-            begin: pos as u16,
-            end: (pos + 1) as u16,
-            kind: SegEdgeKind::Abbrev,
-            syllables: syls,
-        });
         pos += 1;
     }
 
@@ -371,5 +475,38 @@ mod tests {
         let zhi = SyllableId::parse("zhi").unwrap();
         let ex = expand_fuzzy(zhi, FuzzyFlags::Z_ZH);
         assert!(ex.iter().any(|(s, p)| *s == SyllableId::parse("zi").unwrap() && *p < 0));
+    }
+
+    #[test]
+    fn test_t9_abbrev_zh_ch_sh_and_tail_prefix() {
+        // '9' -> zh, '4' -> g; '7' -> sh, '5' -> j; '2' -> ch
+        let g = build_t9_graph("94", &[], FuzzyFlags::empty(), true, 6);
+        assert!(g.edges_ending_at[1].iter().any(|e| e.kind == SegEdgeKind::Abbrev
+            && e.syllables.iter().any(|(s, _)| s.initial() == Initial::ZH && s.fin() == Final::Zero)));
+        let g75 = build_t9_graph("75", &[], FuzzyFlags::empty(), true, 6);
+        assert!(g75.edges_ending_at[1].iter().any(|e| e.kind == SegEdgeKind::Abbrev
+            && e.syllables.iter().any(|(s, _)| s.initial() == Initial::SH && s.fin() == Final::Zero)));
+        // Tail incomplete syllable prefix: 9466 -> zhong
+        let g_tail = build_t9_graph("9466", &[], FuzzyFlags::empty(), true, 6);
+        assert!(g_tail.edges_ending_at[4].iter().any(|e| e.begin == 0
+            && e.syllables.iter().any(|(s, _)| *s == SyllableId::parse("zhong").unwrap())));
+        // Rare nasal interjections m/n excluded from exact T9
+        assert!(t9_exact_syllables("6").iter().all(|s| {
+            let py = s.to_pinyin_string();
+            py != "m" && py != "n"
+        }));
+    }
+
+    #[test]
+    fn test_qwerty_mnr_abbrev_tail_prefix_and_stray_recovery() {
+        let g_nh = build_qwerty_graph("nh", FuzzyFlags::empty());
+        assert!(g_nh.edges_ending_at[1].iter().any(|e| e.kind == SegEdgeKind::Abbrev
+            && e.syllables.iter().any(|(s, _)| s.initial() == Initial::N && s.fin() == Final::Zero)));
+        let g_tail = build_qwerty_graph("zhon", FuzzyFlags::empty());
+        assert!(g_tail.edges_ending_at[4].iter().any(|e| e.begin == 0
+            && e.syllables.iter().any(|(s, _)| *s == SyllableId::parse("zhong").unwrap())));
+        // Stray 'u'/'v' does not dead-end the graph
+        let g_stray = build_qwerty_graph("niuvhao", FuzzyFlags::empty());
+        assert!(!g_stray.edges_ending_at[7].is_empty());
     }
 }

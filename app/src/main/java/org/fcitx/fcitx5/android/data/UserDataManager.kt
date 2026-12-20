@@ -135,6 +135,9 @@ object UserDataManager {
             if (nonaDictsDir.isDirectory) {
                 writeFileTree(nonaDictsDir, "files/nona_dicts", zipStream)
             }
+            if (recentlyUsedDir.isDirectory) {
+                writeFileTree(recentlyUsedDir, "recently_used", zipStream)
+            }
             // metadata
             zipStream.putNextEntry(ZipEntry("metadata.json"))
             val pkgInfo = appContext.packageManager.getPackageInfo(appContext.packageName, 0)

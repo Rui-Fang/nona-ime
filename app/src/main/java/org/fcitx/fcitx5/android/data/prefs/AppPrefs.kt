@@ -1,6 +1,6 @@
 /*
  * SPDX-License-Identifier: LGPL-2.1-or-later
- * SPDX-FileCopyrightText: Copyright 2021-2025 Fcitx5 for Android Contributors
+ * SPDX-FileCopyrightText: Copyright 2021-2026 Fcitx5 for Android Contributors
  */
 package org.fcitx.fcitx5.android.data.prefs
 
@@ -18,47 +18,26 @@ import org.fcitx.fcitx5.android.engine.SimplifiedVariantOption
 import org.fcitx.fcitx5.android.engine.TraditionalVariantOption
 import org.fcitx.fcitx5.android.input.bar.ToolbarItem
 import org.fcitx.fcitx5.android.input.candidates.CandidateEmojiMode
-import org.fcitx.fcitx5.android.input.candidates.expanded.ExpandedCandidateStyle
-import org.fcitx.fcitx5.android.input.candidates.floating.FloatingCandidatesMode
-import org.fcitx.fcitx5.android.input.candidates.floating.FloatingCandidatesOrientation
-import org.fcitx.fcitx5.android.input.candidates.horizontal.HorizontalCandidateMode
 import org.fcitx.fcitx5.android.input.keyboard.ChineseLayoutMode
-import org.fcitx.fcitx5.android.input.keyboard.KeyboardHeightPercentBase
-import org.fcitx.fcitx5.android.input.keyboard.LangSwitchBehavior
 import org.fcitx.fcitx5.android.input.keyboard.SidePanelSymbolConfig
 import org.fcitx.fcitx5.android.input.keyboard.SpaceLongPressBehavior
-import org.fcitx.fcitx5.android.input.keyboard.SwipeSymbolDirection
 import org.fcitx.fcitx5.android.input.keyboard.T9LongPressComposingBehavior
-import org.fcitx.fcitx5.android.input.picker.PickerWindow
-import org.fcitx.fcitx5.android.input.popup.EmojiModifier
 import org.fcitx.fcitx5.android.input.voice.VoiceInputEngine
-import org.fcitx.fcitx5.android.utils.DeviceUtil
 import org.fcitx.fcitx5.android.utils.appContext
 import org.fcitx.fcitx5.android.utils.vibrator
 
 class AppPrefs(private val sharedPreferences: SharedPreferences) {
 
     inner class Internal : ManagedPreferenceInternal(sharedPreferences) {
-        val firstRun = bool("first_run", true)
-        val lastSymbolLayout = string("last_symbol_layout", PickerWindow.Key.Symbol.name)
-        val lastPickerType = string("last_picker_type", PickerWindow.Key.Emoji.name)
         val verboseLog = bool("verbose_log", false)
         val pid = int("pid", 0)
-        val editorInfoInspector = bool("editor_info_inspector", false)
         val needNotifications = bool("need_notifications", true)
     }
 
     inner class Advanced : ManagedPreferenceCategory(R.string.advanced, sharedPreferences) {
         val ignoreSystemCursor = switch(R.string.ignore_sys_cursor, "ignore_system_cursor", false)
-        val hideKeyConfig = switch(R.string.hide_key_config, "hide_key_config", true)
-        val disableAnimation = switch(R.string.disable_animation, "disable_animation", false)
         val ignoreSystemWindowInsets = switch(
             R.string.ignore_system_window_insets, "ignore_system_window_insets", false
-        )
-        val keyboardHeightPercentBase = enumList(
-            R.string.keyboard_height_percent_base,
-            "keyboard_height_percent_base",
-            KeyboardHeightPercentBase.DisplayMetrics
         )
     }
 
@@ -114,9 +93,9 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
                 defaultLabel = R.string.system_default
             ) {
                 (hapticOnKeyPress.getValue() != InputFeedbackMode.Disabled)
-                        // hide this if using default duration
-                        && (buttonPressVibrationMilliseconds.getValue() != 0 || buttonLongPressVibrationMilliseconds.getValue() != 0)
-                        && (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && appContext.vibrator.hasAmplitudeControl())
+                    // hide this if using default duration
+                    && (buttonPressVibrationMilliseconds.getValue() != 0 || buttonLongPressVibrationMilliseconds.getValue() != 0)
+                    && (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && appContext.vibrator.hasAmplitudeControl())
             }
             buttonPressVibrationAmplitude = primary
             buttonLongPressVibrationAmplitude = secondary
@@ -150,26 +129,18 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             "t9_long_press_composing_behavior",
             T9LongPressComposingBehavior.CommitAndAppend
         )
-        val expandToolbarByDefault =
-            switch(R.string.expand_toolbar_by_default, "expand_toolbar_by_default", true)
         val toolbarItems = ManagedPreference.PStringLike(
             sharedPreferences,
             "toolbar_items",
             ToolbarItem.DEFAULT_ITEMS,
             ToolbarItem.ListCodec
         ).apply { register() }
-        val inlineSuggestions = switch(R.string.inline_suggestions, "inline_suggestions", true)
-        val toolbarNumRowOnPassword =
-            switch(R.string.toolbar_num_row_on_password, "toolbar_num_row_on_password", true)
-        val popupOnKeyPress = switch(R.string.popup_on_key_press, "popup_on_key_press", true)
         val keepLettersUppercase = switch(
             R.string.keep_keyboard_letters_uppercase,
             "keep_keyboard_letters_uppercase",
             false
         )
 
-        val showVoiceInputButton =
-            switch(R.string.show_voice_input_button, "show_voice_input_button", false)
         val voiceInputEngine = enumList(
             R.string.voice_input_engine,
             "voice_input_engine",
@@ -204,19 +175,11 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             R.string.preferred_voice_input, "preferred_voice_input", ""
         ) {
             voiceInputEngine.getValue() == VoiceInputEngine.SystemVoiceIme && (
-                showVoiceInputButton.getValue() ||
-                    ToolbarItem.BuiltinItem(ToolbarItem.Builtin.VoiceInput) in toolbarItems.getValue() ||
+                ToolbarItem.BuiltinItem(ToolbarItem.Builtin.VoiceInput) in toolbarItems.getValue() ||
                     spaceKeyLongPressBehavior.getValue() == SpaceLongPressBehavior.VoiceInput
                 )
         }
 
-        val expandKeypressArea =
-            switch(R.string.expand_keypress_area, "expand_keypress_area", false)
-        val swipeSymbolDirection = enumList(
-            R.string.swipe_symbol_behavior,
-            "swipe_symbol_behavior",
-            SwipeSymbolDirection.Down
-        )
         val longPressDelay = int(
             R.string.keyboard_long_press_delay,
             "keyboard_long_press_delay",
@@ -230,16 +193,14 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             R.string.space_long_press_behavior,
             "space_long_press_behavior",
             SpaceLongPressBehavior.VoiceInput
-        )
+        ).apply {
+            val raw = sharedPreferences.getString(key, null)
+            if (raw == "Enumerate" || raw == "ToggleActivate") {
+                setValue(SpaceLongPressBehavior.ShowPicker)
+            }
+        }
         val spaceSwipeMoveCursor =
             switch(R.string.space_swipe_move_cursor, "space_swipe_move_cursor", true)
-        val showLangSwitchKey =
-            switch(R.string.show_lang_switch_key, "show_lang_switch_key", true)
-        val langSwitchKeyBehavior = enumList(
-            R.string.lang_switch_key_behavior,
-            "lang_switch_key_behavior",
-            LangSwitchBehavior.Enumerate
-        ) { showLangSwitchKey.getValue() }
 
         val keyboardHeightPercent: ManagedPreference.PInt
         val keyboardHeightPercentLandscape: ManagedPreference.PInt
@@ -253,8 +214,8 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
                 R.string.landscape,
                 "keyboard_height_percent_landscape",
                 49,
-                10,
-                90,
+                15,
+                75,
                 "%"
             )
             keyboardHeightPercent = primary
@@ -309,107 +270,11 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             26,
             "sp"
         )
-        val disableCandidateAutoScale = switch(
-            R.string.disable_candidate_auto_scale,
-            "disable_candidate_auto_scale",
-            true
-        )
-        val horizontalCandidateStyle = enumList(
-            R.string.horizontal_candidate_style,
-            "horizontal_candidate_style",
-            HorizontalCandidateMode.AutoFillWidth
-        ) { !disableCandidateAutoScale.getValue() }
         val candidateEmojiMode = enumList(
             R.string.candidate_emoji_mode,
             "candidate_emoji_mode",
             CandidateEmojiMode.Demoted
         )
-        val expandedCandidateStyle = enumList(
-            R.string.expanded_candidate_style,
-            "expanded_candidate_style",
-            ExpandedCandidateStyle.Grid
-        )
-
-        val expandedCandidateGridSpanCount: ManagedPreference.PInt
-        val expandedCandidateGridSpanCountLandscape: ManagedPreference.PInt
-
-        init {
-            val (primary, secondary) = twinInt(
-                R.string.expanded_candidate_grid_span_count,
-                R.string.portrait,
-                "expanded_candidate_grid_span_count_portrait",
-                6,
-                R.string.landscape,
-                "expanded_candidate_grid_span_count_landscape",
-                8,
-                4,
-                12,
-            )
-            expandedCandidateGridSpanCount = primary
-            expandedCandidateGridSpanCountLandscape = secondary
-        }
-
-        val panelTransitionAnimation = switch(
-            R.string.panel_transition_animation,
-            "panel_transition_animation",
-            false,
-            R.string.panel_transition_animation_summary
-        )
-
-    }
-
-    inner class Candidates :
-        ManagedPreferenceCategory(R.string.candidates_window, sharedPreferences) {
-        val mode = enumList(
-            R.string.show_candidates_window,
-            "show_candidates_window",
-            FloatingCandidatesMode.InputDevice
-        )
-
-        val orientation = enumList(
-            R.string.candidates_orientation,
-            "candidates_window_orientation",
-            FloatingCandidatesOrientation.Automatic
-        )
-
-        val windowMinWidth = int(
-            R.string.candidates_window_min_width,
-            "candidates_window_min_width",
-            0,
-            0,
-            640,
-            "dp",
-            10
-        )
-
-        val windowPadding =
-            int(R.string.candidates_window_padding, "candidates_window_padding", 4, 0, 32, "dp")
-
-        val fontSize =
-            int(R.string.candidates_font_size, "candidates_window_font_size", 20, 4, 64, "sp")
-
-        val windowRadius =
-            int(R.string.candidates_window_radius, "candidates_window_radius", 0, 0, 48, "dp")
-
-        val itemPaddingVertical: ManagedPreference.PInt
-        val itemPaddingHorizontal: ManagedPreference.PInt
-
-        init {
-            val (primary, secondary) = twinInt(
-                R.string.candidates_padding,
-                R.string.vertical,
-                "candidates_item_padding_vertical",
-                2,
-                R.string.horizontal,
-                "candidates_item_padding_horizontal",
-                4,
-                0,
-                64,
-                "dp"
-            )
-            itemPaddingVertical = primary
-            itemPaddingHorizontal = secondary
-        }
     }
 
     inner class Clipboard : ManagedPreferenceCategory(R.string.clipboard, sharedPreferences) {
@@ -458,18 +323,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             SidePanelSymbolConfig.DEFAULT_NUMBER_SYMBOLS,
             SidePanelSymbolConfig.ListCodec
         ).apply { register() }
-
-        val hideUnsupportedEmojis = switch(
-            R.string.hide_unsupported_emojis,
-            "hide_unsupported_emojis",
-            true
-        )
-
-        val defaultEmojiSkinTone = enumList(
-            R.string.default_emoji_skin_tone,
-            "default_emoji_skin_tone",
-            EmojiModifier.SkinTone.Default,
-        )
     }
 
     private val providers = mutableListOf<ManagedPreferenceProvider>()
@@ -502,12 +355,12 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             R.string.opencc_traditional_variant,
             "engine_traditional_variant",
             TraditionalVariantOption.S2T
-        )
+        ) { traditionalEnabled.getValue() }
         val simplifiedVariant = enumList(
             R.string.opencc_simplified_variant,
             "engine_simplified_variant",
             SimplifiedVariantOption.Off
-        )
+        ) { !traditionalEnabled.getValue() }
         val enablePrediction = switch(R.string.enable_prediction, "engine_enable_prediction", true)
         val enableT9MixedEnglish = switch(R.string.enable_t9_mixed_english, "engine_enable_t9_mixed", true)
         val enableEnglishCompletion = switch(R.string.enable_english_completion, "engine_enable_en_comp", true)
@@ -524,6 +377,9 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val fuzzyInIng = switch(R.string.fuzzy_in_ing, "engine_fuzzy_in_ing", false)
         val fuzzyIanIang = switch(R.string.fuzzy_ian_iang, "engine_fuzzy_ian_iang", false)
         val fuzzyUanUang = switch(R.string.fuzzy_uan_uang, "engine_fuzzy_uan_uang", false)
+        val fuzzyUOu = switch(R.string.fuzzy_u_ou, "engine_fuzzy_u_ou", false)
+        val fuzzyVeUe = switch(R.string.fuzzy_ve_ue, "engine_fuzzy_ve_ue", false)
+        val fuzzyVU = switch(R.string.fuzzy_v_u, "engine_fuzzy_v_u", false)
 
         fun resolveOpenCcMode(): OpenCcModeOption =
             if (traditionalEnabled.getValue()) {
@@ -545,6 +401,9 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             if (fuzzyInIng.getValue()) bits = bits or (1 shl 8)
             if (fuzzyIanIang.getValue()) bits = bits or (1 shl 9)
             if (fuzzyUanUang.getValue()) bits = bits or (1 shl 10)
+            if (fuzzyUOu.getValue()) bits = bits or (1 shl 11)
+            if (fuzzyVeUe.getValue()) bits = bits or (1 shl 12)
+            if (fuzzyVU.getValue()) bits = bits or (1 shl 13)
             return bits
         }
     }
@@ -552,7 +411,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
     val internal = Internal().register()
     val engine = Engine().register()
     val keyboard = Keyboard().register()
-    val candidates = Candidates().register()
     val clipboard = Clipboard().register()
     val symbols = Symbols().register()
     val advanced = Advanced().register()
@@ -573,17 +431,16 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         sp.edit {
             listOf(
                 internal.verboseLog,
-                internal.editorInfoInspector,
                 advanced.ignoreSystemCursor,
-                advanced.disableAnimation
+                advanced.ignoreSystemWindowInsets
             ).forEach {
                 it.putValueTo(this@edit)
             }
             listOf(
                 engine,
                 keyboard,
-                candidates,
-                clipboard
+                clipboard,
+                symbols
             ).forEach { category ->
                 category.managedPreferences.forEach {
                     it.value.putValueTo(this@edit)

@@ -135,8 +135,10 @@ pub struct NonaSession {
     pub user: UserStore,
     pub config: EngineConfig,
     decoder: IncrementalDecoder,
-    /// Selected prefix segments within the current utterance (partial selection).
-    committed_prefix: Vec<(String, SmallVec<[SyllableId; 6]>, u16)>, // (word, syls, input_end)
+    /// Complete raw key string for the current utterance (including bytes consumed by `committed_prefix`).
+    full_input: String,
+    /// Selected prefix segments within the current utterance: `(simplified_word, syllables, end_byte_in_full_input)`.
+    committed_prefix: Vec<(String, SmallVec<[SyllableId; 6]>, usize)>,
     /// Current raw input for English or `u`-mode Chaizi.
     raw_buffer: String,
     /// Active stroke filter digits (`b'1'..=b'5'`).
@@ -164,6 +166,7 @@ impl NonaSession {
             user,
             config,
             decoder: IncrementalDecoder::new(dmode, bos),
+            full_input: String::new(),
             committed_prefix: Vec::new(),
             raw_buffer: String::new(),
             stroke_filter: Vec::new(),
@@ -177,7 +180,9 @@ impl NonaSession {
     }
 
     pub fn is_composing(&self) -> bool {
-        !self.decoder.input().is_empty() || !self.raw_buffer.is_empty()
+        !self.decoder.input().is_empty()
+            || !self.committed_prefix.is_empty()
+            || !self.raw_buffer.is_empty()
     }
 
     pub fn is_chaizi_mode(&self) -> bool {
@@ -211,25 +216,44 @@ impl NonaSession {
     pub fn set_config(&mut self, cfg: EngineConfig) {
         let mode_changed = cfg.input_mode != self.config.input_mode
             || cfg.shuangpin_scheme != self.config.shuangpin_scheme;
-        let learning_disabled = !cfg.enable_learning;
+        let fuzzy_changed = cfg.fuzzy != self.config.fuzzy;
+        let had_predictions = !self.is_composing() && !self.candidates.is_empty();
         self.config = cfg;
-        if learning_disabled {
-            self.surrounding_word = None;
-        }
         if mode_changed {
             self.reset();
-        } else {
-            self.refresh_outputs();
+        } else if self.is_composing() {
+            if fuzzy_changed && !self.decoder.input().is_empty() {
+                let dicts = self.resources.active_dicts();
+                let mut dcfg = self.config.decode;
+                dcfg.fuzzy = self.config.fuzzy;
+                self.decoder.rebuild_all(&dicts, &self.resources.lm, &self.user, &dcfg);
+            }
+            if !self.raw_buffer.is_empty() {
+                if self.config.input_mode == InputMode::EnglishQwerty {
+                    self.refresh_english_outputs();
+                } else {
+                    self.refresh_chaizi_outputs();
+                }
+            } else {
+                self.refresh_outputs();
+            }
+        } else if had_predictions {
+            if self.config.enable_prediction {
+                self.populate_predictions();
+            } else {
+                self.candidates.clear();
+            }
         }
     }
 
     pub fn set_surrounding_context(&mut self, text_before_cursor: &str) {
-        if !self.config.enable_learning || text_before_cursor.is_empty() {
+        if text_before_cursor.is_empty() {
             self.surrounding_word = None;
             return;
         }
-        // Extract trailing 1-3 CJK characters as transient LM prefix context
-        let tail: String = text_before_cursor
+        // Extract trailing 1-4 CJK characters as transient LM prefix context (works even when learning is off;
+        // convert Traditional surrounding context to Simplified via OpenCC T2S before looking up base.nlm).
+        let raw_tail: String = text_before_cursor
             .chars()
             .rev()
             .take_while(|c| is_cjk(*c))
@@ -238,15 +262,22 @@ impl NonaSession {
             .into_iter()
             .rev()
             .collect();
-        if tail.is_empty() {
+        if raw_tail.is_empty() {
             self.surrounding_word = None;
             return;
         }
-        // Longest suffix present in LM vocab
+        let tail = if let Some(ref occ) = self.resources.opencc {
+            occ.convert(&raw_tail, OpenCcMode::T2S)
+        } else {
+            raw_tail
+        };
+        // Longest suffix present in LM vocab (or user bigram history)
         let chars: Vec<char> = tail.chars().collect();
         for start in 0..chars.len() {
             let slice: String = chars[start..].iter().collect();
-            if self.resources.lm.word_id(&slice).is_some() {
+            if self.resources.lm.word_id(&slice).is_some()
+                || !self.user.predict_next_words(&slice, 1).is_empty()
+            {
                 self.surrounding_word = Some(slice);
                 return;
             }
@@ -258,6 +289,7 @@ impl NonaSession {
         let bos = self.initial_lm_state();
         let dmode = decoder_mode_for(&self.config);
         self.decoder.reset(dmode, bos, self.surrounding_word.clone());
+        self.full_input.clear();
         self.committed_prefix.clear();
         self.raw_buffer.clear();
         self.stroke_filter.clear();
@@ -268,15 +300,53 @@ impl NonaSession {
     }
 
     fn initial_lm_state(&self) -> LmState {
+        let mut st = self.resources.lm.bos_state();
         if let Some(ref w) = self.surrounding_word {
             if let Some(id) = self.resources.lm.word_id(w) {
-                return LmState {
+                st = LmState {
                     prev2: self.resources.lm.bos_id(),
                     prev1: id,
                 };
             }
         }
-        self.resources.lm.bos_state()
+        st
+    }
+
+    fn prefix_lm_state_and_prev(&self) -> (LmState, Option<String>) {
+        let mut st = self.initial_lm_state();
+        let mut prev_w = self.surrounding_word.clone();
+        for (w, _, _) in &self.committed_prefix {
+            let wid = self.resources.lm.word_id_or_unk(w);
+            let (_, next_st) = self.resources.lm.score(st, wid);
+            st = next_st;
+            prev_w = Some(w.clone());
+        }
+        (st, prev_w)
+    }
+
+    fn frontier_offset(&self) -> usize {
+        self.committed_prefix.last().map(|(_, _, end)| *end).unwrap_or(0)
+    }
+
+    fn rebuild_decoder_from_frontier(&mut self, locks: Vec<SyllableLock>) {
+        let frontier = self.frontier_offset();
+        let rem = self.full_input.get(frontier..).unwrap_or("").to_string();
+        let (bos, prev_w) = self.prefix_lm_state_and_prev();
+        let dmode = decoder_mode_for(&self.config);
+        let dicts = self.resources.active_dicts();
+        let mut dcfg = self.config.decode;
+        dcfg.fuzzy = self.config.fuzzy;
+        self.decoder.reset_with_input(
+            dmode,
+            bos,
+            prev_w,
+            &rem,
+            locks,
+            &dicts,
+            &self.resources.lm,
+            &self.user,
+            &dcfg,
+        );
     }
 
     /// Handle a character input (T9 `'1'..='9'`, QWERTY/Shuangpin/English ASCII letter or `'`).
@@ -342,11 +412,15 @@ impl NonaSession {
             InputMode::EnglishQwerty => unreachable!(),
         };
 
-        if self.decoder.input().is_empty() {
-            let bos = self.initial_lm_state();
+        if self.full_input.is_empty() {
+            let (bos, prev_w) = self.prefix_lm_state_and_prev();
             self.decoder
-                .reset(decoder_mode_for(&self.config), bos, self.surrounding_word.clone());
+                .reset(decoder_mode_for(&self.config), bos, prev_w);
         }
+        if self.full_input.len() >= 96 {
+            return;
+        }
+        self.full_input.push(norm_ch);
         let dicts = self.resources.active_dicts();
         let mut dcfg = self.config.decode;
         dcfg.fuzzy = self.config.fuzzy;
@@ -355,7 +429,7 @@ impl NonaSession {
         self.refresh_outputs();
     }
 
-    /// Backspace one key (or one stroke digit if stroke filter active).
+    /// Backspace one key (or stroke digit, or trailing T9 lock, matching v0.1 `t9Backspace`).
     pub fn backspace(&mut self) -> bool {
         if !self.stroke_filter.is_empty() {
             self.stroke_filter.pop();
@@ -375,28 +449,53 @@ impl NonaSession {
             }
             return true;
         }
+
+        // Match v0.1 `t9Backspace()`: if a lock ends right at the tail of current input, unlock it first (keeping digits).
+        let dec_len = self.decoder.input().len();
+        if self.config.input_mode == InputMode::ChineseT9 && dec_len > 0 {
+            if let Some(last_lk) = self.decoder.locks().last() {
+                if last_lk.end as usize == dec_len {
+                    return self.unlock_last_t9_syllable();
+                }
+            }
+        }
+
+        if dec_len > 0 {
+            self.full_input.pop();
+            let dicts = self.resources.active_dicts();
+            let mut dcfg = self.config.decode;
+            dcfg.fuzzy = self.config.fuzzy;
+            let ok = self
+                .decoder
+                .pop_char(&dicts, &self.resources.lm, &self.user, &dcfg);
+            self.revision = self.revision.wrapping_add(1);
+            if self.decoder.input().is_empty() {
+                if !self.committed_prefix.is_empty() {
+                    // Revert last partial selection so user returns to editing its digits instead of getting stuck
+                    self.committed_prefix.pop();
+                    self.rebuild_decoder_from_frontier(Vec::new());
+                    self.refresh_outputs();
+                } else {
+                    self.reset();
+                }
+            } else {
+                self.refresh_outputs();
+            }
+            return ok;
+        }
+
         if !self.committed_prefix.is_empty() {
             self.committed_prefix.pop();
             self.revision = self.revision.wrapping_add(1);
-            self.refresh_outputs();
+            self.rebuild_decoder_from_frontier(Vec::new());
+            if self.decoder.input().is_empty() {
+                self.reset();
+            } else {
+                self.refresh_outputs();
+            }
             return true;
         }
-        if self.decoder.input().is_empty() {
-            return false;
-        }
-        let dicts = self.resources.active_dicts();
-        let mut dcfg = self.config.decode;
-        dcfg.fuzzy = self.config.fuzzy;
-        let ok = self
-            .decoder
-            .pop_char(&dicts, &self.resources.lm, &self.user, &dcfg);
-        self.revision = self.revision.wrapping_add(1);
-        if self.decoder.input().is_empty() {
-            self.reset();
-        } else {
-            self.refresh_outputs();
-        }
-        ok
+        false
     }
 
     pub fn push_stroke_filter(&mut self, stroke_digit: u8) {
@@ -456,7 +555,7 @@ impl NonaSession {
     pub fn select_candidate(&mut self, idx: usize, now_ms: i64) -> Option<String> {
         let item = self.candidates.get(idx)?.clone();
 
-        // Predictions or English or Chaizi or CustomPhrase/MixedEnglish commit immediately
+        // Predictions, English, Chaizi, CustomPhrase, MixedEnglish commit immediately
         match item.source {
             CandidateSource::Prediction
             | CandidateSource::EnglishWord
@@ -464,13 +563,15 @@ impl NonaSession {
             | CandidateSource::CustomPhrase
             | CandidateSource::MixedEnglish => {
                 let committed = item.display.clone();
-                if self.config.enable_learning
-                    && (item.source == CandidateSource::Chaizi || item.source == CandidateSource::Prediction)
-                {
-                    self.surrounding_word = Some(item.raw_simplified.clone());
+                let triggers_predict = matches!(
+                    item.source,
+                    CandidateSource::Prediction | CandidateSource::Chaizi | CandidateSource::CustomPhrase
+                );
+                if triggers_predict {
+                    self.set_surrounding_context(&item.raw_simplified);
                 }
                 self.reset();
-                if self.config.enable_prediction && matches!(item.source, CandidateSource::Prediction | CandidateSource::Chaizi) {
+                if self.config.enable_prediction && triggers_predict {
                     self.populate_predictions();
                 }
                 self.pending_commit = Some(committed.clone());
@@ -479,8 +580,18 @@ impl NonaSession {
             CandidateSource::Sentence | CandidateSource::PrefixWord => {}
         }
 
-        let input_len = self.decoder.input().len() as u16;
-        if item.consume_end >= input_len || item.source == CandidateSource::Sentence {
+        let dec_input = self.decoder.input();
+        let dec_bytes = dec_input.as_bytes();
+        let is_t9 = self.config.input_mode == InputMode::ChineseT9;
+        // Skip any separators (`'` or T9 `1`) immediately following the consumed span so `641` / `xi'` commits cleanly
+        let mut consumed_end = (item.consume_end as usize).min(dec_bytes.len());
+        while consumed_end < dec_bytes.len()
+            && (dec_bytes[consumed_end] == b'\'' || (is_t9 && dec_bytes[consumed_end] == b'1'))
+        {
+            consumed_end += 1;
+        }
+
+        if consumed_end >= dec_bytes.len() {
             // Full commit!
             let mut full_raw = String::new();
             let mut full_syls: SmallVec<[SyllableId; 8]> = SmallVec::new();
@@ -535,10 +646,9 @@ impl NonaSession {
                         .join("'");
                     let _ = self.user.add_user_word(&full_py, &full_raw, now_ms);
                 }
-                self.surrounding_word = if last_word.is_empty() { None } else { Some(last_word) };
-            } else {
-                self.surrounding_word = None;
             }
+            // Keep transient surrounding word for static LM next-word prediction even if learning is disabled
+            self.surrounding_word = if last_word.is_empty() { None } else { Some(last_word) };
             self.reset();
             if self.config.enable_prediction {
                 self.populate_predictions();
@@ -546,35 +656,71 @@ impl NonaSession {
             self.pending_commit = Some(display.clone());
             Some(display)
         } else {
-            // Partial selection: append to `committed_prefix` and refresh candidates from new frontier
+            // Partial selection: advance frontier, prune locks before consumed_end, shift surviving locks,
+            // and re-decode the remaining slice from the updated LM state (matching v0.1 libime).
+            let new_abs_end = self.frontier_offset() + consumed_end;
+            let surviving_locks: Vec<SyllableLock> = self
+                .decoder
+                .locks()
+                .iter()
+                .filter(|lk| (lk.begin as usize) >= consumed_end)
+                .map(|lk| SyllableLock {
+                    begin: lk.begin - consumed_end as u16,
+                    end: lk.end - consumed_end as u16,
+                    syllable: lk.syllable,
+                })
+                .collect();
             self.committed_prefix
-                .push((item.raw_simplified, item.syllables, item.consume_end));
+                .push((item.raw_simplified, item.syllables, new_abs_end));
             self.stroke_filter.clear();
             self.revision = self.revision.wrapping_add(1);
+            self.rebuild_decoder_from_frontier(surviving_locks);
             self.refresh_outputs();
             None
         }
     }
 
-    /// Forget a candidate (by index) using its underlying Simplified text, removing personal words if applicable.
+    /// Forget a candidate (by index) using its underlying Simplified segments,
+    /// removing personal words if applicable and rebuilding the decoder Arena immediately.
     pub fn forget_candidate(&mut self, idx: usize) -> bool {
         let Some(item) = self.candidates.get(idx).cloned() else {
             return false;
         };
-        let py = item
-            .syllables
-            .iter()
-            .map(|s| s.to_pinyin_string())
-            .collect::<Vec<_>>()
-            .join("'");
-        let changed = if item.is_user_word {
-            self.user.remove_user_word(&py, &item.raw_simplified)
+        let mut changed = false;
+        if !item.segments.is_empty() {
+            for seg in &item.segments {
+                let seg_py = seg
+                    .syllables
+                    .iter()
+                    .map(|s| s.to_pinyin_string())
+                    .collect::<Vec<_>>()
+                    .join("'");
+                if seg.is_user_word {
+                    changed |= self.user.remove_user_word(&seg_py, &seg.word);
+                }
+                changed |= self.user.forget_history_word(&seg.word);
+            }
         } else {
-            self.user.forget_history_word(&item.raw_simplified)
-        };
+            let py = item
+                .syllables
+                .iter()
+                .map(|s| s.to_pinyin_string())
+                .collect::<Vec<_>>()
+                .join("'");
+            if item.is_user_word {
+                changed |= self.user.remove_user_word(&py, &item.raw_simplified);
+            }
+            changed |= self.user.forget_history_word(&item.raw_simplified);
+        }
         if changed {
             self.revision = self.revision.wrapping_add(1);
-            if self.is_composing() {
+            if !self.decoder.input().is_empty() {
+                let dicts = self.resources.active_dicts();
+                let mut dcfg = self.config.decode;
+                dcfg.fuzzy = self.config.fuzzy;
+                self.decoder.rebuild_all(&dicts, &self.resources.lm, &self.user, &dcfg);
+                self.refresh_outputs();
+            } else if self.is_composing() {
                 self.refresh_outputs();
             } else if self.config.enable_prediction {
                 self.populate_predictions();
@@ -586,8 +732,13 @@ impl NonaSession {
     pub fn commit_raw_input(&mut self) -> Option<String> {
         let raw = if !self.raw_buffer.is_empty() {
             self.raw_buffer.clone()
-        } else if !self.decoder.input().is_empty() {
-            self.decoder.input().to_string()
+        } else if !self.committed_prefix.is_empty() || !self.decoder.input().is_empty() {
+            let mut out = String::new();
+            for (w, _, _) in &self.committed_prefix {
+                out.push_str(&self.apply_opencc(w));
+            }
+            out.push_str(self.decoder.input());
+            out
         } else {
             return None;
         };
@@ -681,18 +832,40 @@ impl NonaSession {
         let Some(ref prev) = self.surrounding_word else {
             return;
         };
+        let mut seen: FxHashSet<String> = FxHashSet::default();
+        // 1. User learned bigram predictions first (when learning is enabled)
+        if self.config.enable_learning {
+            for w in self.user.predict_next_words(prev, 6) {
+                if seen.insert(w.clone()) {
+                    let display = self.apply_opencc(&w);
+                    self.candidates.push(CandidateItem {
+                        display,
+                        raw_simplified: w,
+                        comment: String::new(),
+                        source: CandidateSource::Prediction,
+                        consume_end: 0,
+                        syllables: SmallVec::new(),
+                        is_user_word: false,
+                        segments: Vec::new(),
+                    });
+                }
+            }
+        }
+        // 2. Static LM predictions
         for w in self.resources.lm.predict_next(prev, 12) {
-            let display = self.apply_opencc(w);
-            self.candidates.push(CandidateItem {
-                display,
-                raw_simplified: w.to_string(),
-                comment: String::new(),
-                source: CandidateSource::Prediction,
-                consume_end: 0,
-                syllables: SmallVec::new(),
-                is_user_word: false,
-                segments: Vec::new(),
-            });
+            if seen.insert(w.to_string()) {
+                let display = self.apply_opencc(w);
+                self.candidates.push(CandidateItem {
+                    display,
+                    raw_simplified: w.to_string(),
+                    comment: String::new(),
+                    source: CandidateSource::Prediction,
+                    consume_end: 0,
+                    syllables: SmallVec::new(),
+                    is_user_word: false,
+                    segments: Vec::new(),
+                });
+            }
         }
     }
 
@@ -705,12 +878,7 @@ impl NonaSession {
         if input.is_empty() {
             return;
         }
-
-        let frontier = self
-            .committed_prefix
-            .last()
-            .map(|(_, _, end)| *end as usize)
-            .unwrap_or(0);
+        let has_committed_prefix = !self.committed_prefix.is_empty();
 
         let nbest = self.decoder.nbest_sentences(&self.resources.lm, self.config.decode.nbest);
         let mut seen: FxHashSet<String> = FxHashSet::default();
@@ -726,12 +894,10 @@ impl NonaSession {
             let locks = self.decoder.locks();
             let bytes = input.as_bytes();
             let is_shuangpin = self.config.input_mode == InputMode::ChineseShuangpin;
+            let is_qwerty = self.config.input_mode == InputMode::ChineseQwerty;
             let is_t9 = self.config.input_mode == InputMode::ChineseT9;
-            let mut covered_end = frontier;
+            let mut covered_end = 0usize;
             for seg in &best.segments {
-                if (seg.start as usize) < frontier {
-                    continue;
-                }
                 let mut cur_byte = seg.start as usize;
                 for (si, &syl) in seg.syllables.iter().enumerate() {
                     while cur_byte < seg.end as usize
@@ -746,13 +912,17 @@ impl NonaSession {
                         .copied()
                         .map(|v| v as usize)
                         .unwrap_or(raw_py.len());
+                    let next_byte = (cur_byte + consumed).min(seg.end as usize);
+                    // In QWERTY mode, show the user's exact typed slice so fuzzy matches (`zong`->`zhong`)
+                    // stay as `zong` rather than truncating `"zhong"` to `"zhon"`.
                     let display = if is_shuangpin {
                         raw_py
+                    } else if is_qwerty && next_byte > cur_byte {
+                        input[cur_byte..next_byte].to_string()
                     } else {
                         let clamp = raw_py.len().min(consumed);
                         raw_py[..clamp].to_string()
                     };
-                    let next_byte = (cur_byte + consumed).min(seg.end as usize);
                     let is_locked = locks
                         .iter()
                         .any(|lk| lk.begin as usize == cur_byte && lk.end as usize == next_byte);
@@ -772,15 +942,15 @@ impl NonaSession {
                     locked: false,
                 });
             }
-        } else if frontier < input.len() {
+        } else {
             self.preedit_spans.push(PreeditSpan {
-                text: input[frontier..].to_string(),
+                text: input.clone(),
                 locked: false,
             });
         }
 
         // 2. Custom phrases matching full input (only when no partial prefix has been committed)
-        if frontier == 0 {
+        if !has_committed_prefix {
             let custom_hits = if self.config.input_mode == InputMode::ChineseT9 {
                 self.user.lookup_custom_phrase_t9(&input)
             } else {
@@ -792,8 +962,9 @@ impl NonaSession {
             };
             for cp in custom_hits {
                 if seen.insert(cp.value.clone()) {
+                    let display = self.apply_opencc(&cp.value);
                     self.candidates.push(CandidateItem {
-                        display: cp.value.clone(),
+                        display,
                         raw_simplified: cp.value,
                         comment: String::new(),
                         source: CandidateSource::CustomPhrase,
@@ -806,45 +977,32 @@ impl NonaSession {
             }
         }
 
-        // 3. Full N-best sentence candidates (only segments aligned at or after `frontier`)
+        // 3. Full N-best sentence candidates over the remaining unselected input
         for path in &nbest {
-            let mut rem_raw = String::new();
-            let mut rem_syls = SmallVec::new();
-            let mut rem_segs: Vec<DecodedSegment> = Vec::new();
-            let mut expected_pos = frontier;
-            let mut aligned = true;
-            for seg in &path.segments {
-                if (seg.end as usize) <= frontier {
-                    continue;
+            if !path.sentence.is_empty() && seen.insert(path.sentence.clone()) {
+                let mut rem_syls = SmallVec::new();
+                for seg in &path.segments {
+                    rem_syls.extend_from_slice(&seg.syllables);
                 }
-                if (seg.start as usize) < expected_pos {
-                    aligned = false;
-                    break;
-                }
-                rem_raw.push_str(&seg.word);
-                rem_syls.extend_from_slice(&seg.syllables);
-                rem_segs.push(seg.clone());
-                expected_pos = seg.end as usize;
-            }
-            if aligned && !rem_raw.is_empty() && seen.insert(rem_raw.clone()) {
-                let display = self.apply_opencc(&rem_raw);
+                let is_user = path.segments.len() == 1 && path.segments[0].is_user_word;
+                let display = self.apply_opencc(&path.sentence);
                 self.candidates.push(CandidateItem {
                     display,
-                    raw_simplified: rem_raw,
+                    raw_simplified: path.sentence.clone(),
                     comment: String::new(),
                     source: CandidateSource::Sentence,
-                    consume_end: input.len() as u16,
+                    consume_end: path.end_col,
                     syllables: rem_syls,
-                    is_user_word: false,
-                    segments: rem_segs,
+                    is_user_word: is_user,
+                    segments: path.segments.clone(),
                 });
             }
         }
 
-        // 4. Prefix words & single characters from `frontier` (frontier-aligned for expanded view & stroke filter)
+        // 4. Prefix words & single characters from decoder start (0)
         let prefix_cands = self
             .decoder
-            .prefix_candidates_from(frontier, &self.resources.lm, 120);
+            .prefix_candidates_from(0, &self.resources.lm, 120);
         for (word, end_pos, _, syls, is_user) in prefix_cands {
             if seen.insert(word.clone()) {
                 let display = self.apply_opencc(&word);
@@ -864,7 +1022,7 @@ impl NonaSession {
         // 5. Non-preemptive T9 Chinese-English mixed candidates (inserted after top-4 Chinese candidates)
         if self.config.input_mode == InputMode::ChineseT9
             && self.config.enable_t9_mixed_english
-            && frontier == 0
+            && !has_committed_prefix
         {
             if let Some(ref en) = self.resources.english {
                 let mixed = en.lookup_t9_mixed(&input, 3);
@@ -916,8 +1074,7 @@ impl NonaSession {
                 .locks()
                 .last()
                 .map(|lk| lk.end as usize)
-                .unwrap_or(0)
-                .max(frontier);
+                .unwrap_or(0);
             while lock_frontier < bytes.len()
                 && (bytes[lock_frontier] == b'\'' || bytes[lock_frontier] == b'1')
             {

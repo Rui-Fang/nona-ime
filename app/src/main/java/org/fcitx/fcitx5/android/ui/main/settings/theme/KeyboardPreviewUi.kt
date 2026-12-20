@@ -16,6 +16,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updateLayoutParams
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
+import org.fcitx.fcitx5.android.data.theme.FontManager
 import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.data.theme.ThemePrefs.NavbarBackground
@@ -173,7 +174,7 @@ class KeyboardPreviewUi(
         val hPercent = when (resources.configuration.orientation) {
             Configuration.ORIENTATION_LANDSCAPE -> keyboardHeightPercentLandscape
             else -> keyboardHeightPercent
-        }
+        }.coerceIn(15, 75)
         return w to (h * hPercent / 100)
     }
 
@@ -233,6 +234,6 @@ class KeyboardPreviewUi(
             ChineseLayoutMode.Shuangpin -> KeyboardCanvasView.LayoutKind.SHUANGPIN_ZH
         }
         previewCanvas.setLayout(kind)
-        previewCanvas.applyTheme(theme)
+        previewCanvas.applyTheme(theme, FontManager.getCustomTypeface())
     }
 }

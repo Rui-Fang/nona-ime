@@ -1,5 +1,6 @@
 package org.fcitx.fcitx5.android.input.canvas
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -8,8 +9,10 @@ import android.content.res.ColorStateList
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -35,7 +38,9 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
     interface Listener {
         fun onToolbarItemClick(item: ToolbarItem)
         fun onClipboardSuggestionClick(text: String)
+        fun onClipboardSuggestionDismissed() {}
         fun onToggleExpandCandidates()
+        fun onSwipeDownHideKeyboard() {}
         fun onBackToKeyboard()
         fun onCandidateClick(engineIndex: Int, candidate: EngineCandidate)
         fun onCandidateLongPress(engineIndex: Int, candidate: EngineCandidate)
@@ -57,6 +62,7 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
     private val clipDismissRunnable = Runnable {
         clipSuggestionRaw = null
         clipSuggestionDisplay = null
+        listener?.onClipboardSuggestionDismissed()
         rebuildIdleButtons()
     }
 
@@ -150,9 +156,36 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
 
     val candidateStrip = CandidateStripView(context)
 
+    private var expandDownY = 0f
+    private var expandSwipedDown = false
+
+    @SuppressLint("ClickableViewAccessibility")
     private val expandButton = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER_INSIDE
         setImageResource(R.drawable.ic_baseline_expand_more_24)
+        setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    expandDownY = ev.y
+                    expandSwipedDown = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!expandSwipedDown && ev.y - expandDownY > dp(24)) {
+                        expandSwipedDown = true
+                        InputFeedbacks.hapticFeedback(v)
+                        listener?.onSwipeDownHideKeyboard()
+                        return@setOnTouchListener true
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (expandSwipedDown) {
+                        expandSwipedDown = false
+                        return@setOnTouchListener true
+                    }
+                }
+            }
+            false
+        }
         setOnClickListener {
             InputFeedbacks.hapticFeedback(this)
             listener?.onToggleExpandCandidates()
@@ -204,6 +237,17 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
             }
         }
 
+        candidateStrip.onOverflowChanged = { hasOverflow, displayedCount ->
+            if (!inlineVoiceVisible && panelTitle == null) {
+                if (displayedCount == 0 && !isExpanded) {
+                    candidateRow.visibility = GONE
+                    idleRow.visibility = VISIBLE
+                } else {
+                    expandButton.visibility = if (isExpanded || hasOverflow) VISIBLE else INVISIBLE
+                }
+            }
+        }
+
         candidateRow.addView(
             candidateStrip,
             LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
@@ -224,7 +268,6 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
             }
         )
 
-        val h = dp(44)
         voiceRow.addView(voiceWaveform, LinearLayout.LayoutParams(dp(34), dp(24)).apply {
             marginEnd = dp(8)
         })
@@ -241,10 +284,10 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         })
         voiceRow.addView(voiceDoneBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)))
 
-        addView(idleRow, LayoutParams(LayoutParams.MATCH_PARENT, h))
-        addView(candidateRow, LayoutParams(LayoutParams.MATCH_PARENT, h))
-        addView(titleRow, LayoutParams(LayoutParams.MATCH_PARENT, h))
-        addView(voiceRow, LayoutParams(LayoutParams.MATCH_PARENT, h))
+        addView(idleRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(candidateRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(titleRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(voiceRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
     private fun roundedTouchBg(t: Theme): RippleDrawable {
@@ -258,7 +301,11 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
 
     fun applyTheme(t: Theme, typeface: Typeface? = null) {
         theme = t
-        setBackgroundColor(t.barColor)
+        if (t is Theme.Custom) {
+            background = null
+        } else {
+            setBackgroundColor(t.barColor)
+        }
         candidateStrip.applyTheme(t, typeface)
         expandButton.setColorFilter(t.altKeyTextColor)
         expandButton.background = roundedTouchBg(t)
@@ -380,24 +427,52 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         idleRow.removeAllViews()
         val t = theme ?: return
         val items = AppPrefs.getInstance().keyboard.toolbarItems.getValue()
-            .ifEmpty { ToolbarItem.DEFAULT_ITEMS }
+            .filter { item ->
+                item !is ToolbarItem.PinnedAction ||
+                    item.actionName == ToolbarItem.ACTION_CHTTRANS ||
+                    item.actionName == ToolbarItem.ACTION_PINYIN_PREDICTION
+            }
 
         if (!clipSuggestionRaw.isNullOrEmpty()) {
+            val icon = ImageView(context).apply {
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                setImageResource(R.drawable.ic_clipboard)
+                setColorFilter(t.altKeyTextColor)
+            }
+            idleRow.addView(icon, LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                marginStart = dp(8)
+            })
             clipChip.text = clipSuggestionDisplay ?: clipSuggestionRaw
             clipChip.visibility = VISIBLE
             idleRow.addView(
                 clipChip,
                 LinearLayout.LayoutParams(0, dp(32), 1f).apply {
-                    marginStart = dp(8)
+                    marginStart = dp(4)
                     marginEnd = dp(4)
                 }
             )
-            // Keep hide/more button on right when clipboard chip is shown
+            val dismissBtn = makeIconButton(R.drawable.ic_baseline_close_24, t) {
+                clearClipboardSuggestion()
+                listener?.onClipboardSuggestionDismissed()
+            }
+            idleRow.addView(dismissBtn, LinearLayout.LayoutParams(dp(38), dp(36)))
             val more = makeIconButton(R.drawable.ic_baseline_more_horiz_24, t) {
                 listener?.onToolbarItemClick(ToolbarItem.BuiltinItem(ToolbarItem.Builtin.StatusArea))
             }
-            idleRow.addView(more, LinearLayout.LayoutParams(dp(44), dp(36)))
+            idleRow.addView(more, LinearLayout.LayoutParams(dp(42), dp(36)))
             return
+        }
+
+        if (items.isEmpty()) return
+
+        val needsScroll = items.size > 7
+        val targetRow = if (needsScroll) {
+            LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+        } else {
+            idleRow
         }
 
         for (item in items) {
@@ -406,7 +481,7 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
                     val label = when (item.actionName) {
                         ToolbarItem.ACTION_CHTTRANS -> if (openCcMode.isTraditional) "繁" else "简"
                         ToolbarItem.ACTION_PINYIN_PREDICTION -> "联"
-                        else -> item.actionName.take(1)
+                        else -> continue
                     }
                     val active = when (item.actionName) {
                         ToolbarItem.ACTION_CHTTRANS -> openCcMode.isTraditional
@@ -416,8 +491,7 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
                     }
                     TextView(context).apply {
                         text = label
-                        // Matched cap-height with surrounding 24dp icons, no underline
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17f)
                         typeface = Typeface.DEFAULT_BOLD
                         gravity = Gravity.CENTER
                         setTextColor(if (active) t.accentKeyBackgroundColor else t.altKeyTextColor)
@@ -434,13 +508,25 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
                     }
                 }
             }
-            idleRow.addView(
-                view,
+            val lp = if (needsScroll) {
+                LinearLayout.LayoutParams(dp(46), dp(36)).apply {
+                    marginStart = dp(2)
+                    marginEnd = dp(2)
+                }
+            } else {
                 LinearLayout.LayoutParams(0, dp(36), 1f).apply {
                     marginStart = dp(2)
                     marginEnd = dp(2)
                 }
-            )
+            }
+            targetRow.addView(view, lp)
+        }
+        if (needsScroll) {
+            val hsv = HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(targetRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            }
+            idleRow.addView(hsv, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         }
     }
 
@@ -482,10 +568,17 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         titleRow.visibility = GONE
         if (candidates.isNotEmpty()) {
             candidateStrip.updateCandidates(candidates)
+            val displayed = candidateStrip.displayedItemCount()
+            if (displayed == 0 && !expanded) {
+                candidateRow.visibility = GONE
+                idleRow.visibility = VISIBLE
+                return
+            }
             expandButton.setImageResource(
                 if (expanded) R.drawable.ic_baseline_expand_less_24
                 else R.drawable.ic_baseline_expand_more_24
             )
+            expandButton.visibility = if (expanded || candidateStrip.hasOverflow()) VISIBLE else INVISIBLE
             idleRow.visibility = GONE
             candidateRow.visibility = VISIBLE
         } else {

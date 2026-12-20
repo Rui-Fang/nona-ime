@@ -1,7 +1,9 @@
 package org.fcitx.fcitx5.android.ui.main.settings
 
+import android.content.DialogInterface
 import android.os.Bundle
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -12,6 +14,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -23,6 +26,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
 import com.google.android.material.materialswitch.MaterialSwitch
@@ -39,6 +44,7 @@ import org.fcitx.fcitx5.android.engine.NonaEngineManager
 import org.fcitx.fcitx5.android.engine.UserDictEntry
 import org.fcitx.fcitx5.android.engine.UserDictStats
 import org.fcitx.fcitx5.android.utils.item
+import org.fcitx.fcitx5.android.utils.lazyRoute
 import org.fcitx.fcitx5.android.utils.m3Color
 import splitties.dimensions.dp
 
@@ -48,16 +54,28 @@ import splitties.dimensions.dp
  */
 class UserDictionaryManagerFragment : Fragment() {
 
+    private val args by lazyRoute<SettingsRoute.UserDictionary>()
+
+    private enum class WordFilter { ALL, PERSONAL, BOOSTED }
+    private enum class WordSort { BOOST, FREQ, RECENT }
+
+    private data class IndexedPhrase(val index: Int, val item: CustomPhraseItem)
+
     private var activeTab = 0
+    private var wordFilter = WordFilter.ALL
+    private var wordSort = WordSort.BOOST
     private var query = ""
     private var stats = UserDictStats()
     private var allWords: List<UserDictEntry> = emptyList()
     private var filteredWords: List<UserDictEntry> = emptyList()
     private var allPhrases: List<CustomPhraseItem> = emptyList()
-    private var filteredPhrases: List<CustomPhraseItem> = emptyList()
+    private var filteredPhrases: List<IndexedPhrase> = emptyList()
 
     private lateinit var rootFrame: FrameLayout
+    private lateinit var tabLayout: TabLayout
     private lateinit var summaryText: TextView
+    private lateinit var filterBar: HorizontalScrollView
+    private lateinit var sortChip: Chip
     private lateinit var searchEdit: EditText
     private lateinit var recyclerView: RecyclerView
     private lateinit var emptyText: TextView
@@ -78,6 +96,24 @@ class UserDictionaryManagerFragment : Fragment() {
         val deleteBtn: ImageButton
     ) : RecyclerView.ViewHolder(row)
 
+    private fun formatBoost(boostQ1000: Int): String {
+        val sign = if (boostQ1000 >= 0) "+" else ""
+        return String.format("%s%.2f", sign, boostQ1000 / 1000.0)
+    }
+
+    private fun formatRelativeTime(ms: Long): String {
+        val ctx = context ?: return ""
+        if (ms <= 0L) return ctx.getString(R.string.user_dict_time_earlier)
+        val diff = (System.currentTimeMillis() - ms).coerceAtLeast(0L)
+        return when {
+            diff < 60_000L -> ctx.getString(R.string.user_dict_time_just_now)
+            diff < 3_600_000L -> ctx.getString(R.string.user_dict_time_mins_ago, (diff / 60_000L).toInt())
+            diff < 86_400_000L -> ctx.getString(R.string.user_dict_time_hours_ago, (diff / 3_600_000L).toInt())
+            diff < 30L * 86_400_000L -> ctx.getString(R.string.user_dict_time_days_ago, (diff / 86_400_000L).toInt())
+            else -> ctx.getString(R.string.user_dict_time_earlier)
+        }
+    }
+
     private val wordAdapter = object : RecyclerView.Adapter<WordHolder>() {
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): WordHolder {
             val ctx = parent.context
@@ -85,6 +121,8 @@ class UserDictionaryManagerFragment : Fragment() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(16), dp(10), dp(8), dp(10))
+                isClickable = true
+                isFocusable = true
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -117,10 +155,21 @@ class UserDictionaryManagerFragment : Fragment() {
             val e = filteredWords[position]
             val ctx = holder.row.context
             holder.wordTv.text = e.word
-            val boostSign = if (e.scoreBoostQ1000 >= 0) "+" else ""
-            val boostStr = String.format("%s%.2f", boostSign, e.scoreBoostQ1000 / 1000.0)
-            val py = e.pinyin.ifBlank { "历史调频" }
-            holder.metaTv.text = "$py · ${ctx.getString(R.string.user_dict_freq_fmt, e.frequency)} · $boostStr"
+            val boostStr = formatBoost(e.scoreBoostQ1000)
+            val sourceTag = if (e.isUserWord) {
+                ctx.getString(R.string.user_dict_source_personal)
+            } else {
+                ctx.getString(R.string.user_dict_source_boosted)
+            }
+            val py = e.pinyin.ifBlank { ctx.getString(R.string.user_dict_default_reading) }
+            holder.metaTv.text = "$sourceTag · $py · ${ctx.getString(R.string.user_dict_freq_fmt, e.frequency)} · $boostStr"
+            holder.row.setOnClickListener {
+                if (e.isUserWord) {
+                    showEditWordDialog(e)
+                } else {
+                    showBoostedWordDetailDialog(e)
+                }
+            }
             holder.deleteBtn.setOnClickListener {
                 MaterialAlertDialogBuilder(ctx)
                     .setMessage(ctx.getString(R.string.user_dict_delete_confirm, e.word, py))
@@ -149,6 +198,8 @@ class UserDictionaryManagerFragment : Fragment() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(16), dp(10), dp(8), dp(10))
+                isClickable = true
+                isFocusable = true
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -180,28 +231,42 @@ class UserDictionaryManagerFragment : Fragment() {
         override fun getItemCount(): Int = filteredPhrases.size
 
         override fun onBindViewHolder(holder: PhraseHolder, position: Int) {
-            val item = filteredPhrases[position]
+            val entry = filteredPhrases[position]
+            val item = entry.item
+            val origIdx = entry.index
             val ctx = holder.row.context
             holder.keyTv.text = "${item.key}  (#${item.order})"
             holder.valTv.text = item.value
-            holder.row.setOnClickListener { showAddOrEditPhraseDialog(item) }
+            holder.row.setOnClickListener { showAddOrEditPhraseDialog(origIdx, item) }
             holder.toggle.setOnCheckedChangeListener(null)
             holder.toggle.isChecked = item.enabled
             holder.toggle.setOnCheckedChangeListener { _, checked ->
-                val updated = allPhrases.map {
-                    if (it == item) it.copy(enabled = checked) else it
+                if (origIdx in allPhrases.indices) {
+                    val updated = allPhrases.toMutableList()
+                    updated[origIdx] = item.copy(enabled = checked)
+                    savePhrases(updated)
                 }
-                savePhrases(updated)
             }
             holder.deleteBtn.setOnClickListener {
                 MaterialAlertDialogBuilder(ctx)
                     .setMessage(ctx.getString(R.string.user_dict_phrase_delete_confirm, item.key, item.value))
                     .setNegativeButton(android.R.string.cancel, null)
                     .setPositiveButton(android.R.string.ok) { _, _ ->
-                        savePhrases(allPhrases.filterNot { it == item })
+                        if (origIdx in allPhrases.indices) {
+                            val updated = allPhrases.toMutableList()
+                            updated.removeAt(origIdx)
+                            savePhrases(updated)
+                        }
                     }
                     .show()
             }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            activeTab = args.initialTab.coerceIn(0, 1)
         }
     }
 
@@ -214,9 +279,10 @@ class UserDictionaryManagerFragment : Fragment() {
         rootFrame = FrameLayout(ctx)
         val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
 
-        val tabs = TabLayout(ctx).apply {
-            addTab(newTab().setText("个人词条"))
-            addTab(newTab().setText("自定义短语"))
+        tabLayout = TabLayout(ctx).apply {
+            addTab(newTab().setText(R.string.user_dict_tab_learned))
+            addTab(newTab().setText(R.string.user_dict_tab_custom_phrases))
+            getTabAt(activeTab)?.select()
             addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
                 override fun onTabSelected(tab: TabLayout.Tab) {
                     activeTab = tab.position
@@ -229,8 +295,77 @@ class UserDictionaryManagerFragment : Fragment() {
         summaryText = TextView(ctx).apply {
             textSize = 13f
             setTextColor(ctx.m3Color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-            setPadding(dp(16), dp(10), dp(16), dp(6))
+            setPadding(dp(16), dp(10), dp(16), dp(4))
         }
+
+        // Filter chips + Sort chip row (Tab 0 only)
+        val chipRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(2), dp(12), dp(2))
+        }
+        val filterGroup = ChipGroup(ctx).apply {
+            isSingleSelection = true
+            isSelectionRequired = true
+        }
+        val chipAll = Chip(ctx).apply {
+            id = View.generateViewId()
+            setText(R.string.user_dict_filter_all)
+            isCheckable = true
+            isChecked = wordFilter == WordFilter.ALL
+        }
+        val chipPersonal = Chip(ctx).apply {
+            id = View.generateViewId()
+            setText(R.string.user_dict_filter_personal)
+            isCheckable = true
+            isChecked = wordFilter == WordFilter.PERSONAL
+        }
+        val chipBoosted = Chip(ctx).apply {
+            id = View.generateViewId()
+            setText(R.string.user_dict_filter_boosted)
+            isCheckable = true
+            isChecked = wordFilter == WordFilter.BOOSTED
+        }
+        filterGroup.addView(chipAll)
+        filterGroup.addView(chipPersonal)
+        filterGroup.addView(chipBoosted)
+        filterGroup.setOnCheckedStateChangeListener { _, checkedIds ->
+            wordFilter = when (checkedIds.firstOrNull()) {
+                chipPersonal.id -> WordFilter.PERSONAL
+                chipBoosted.id -> WordFilter.BOOSTED
+                else -> WordFilter.ALL
+            }
+            applyFilter()
+        }
+        sortChip = Chip(ctx).apply {
+            isCheckable = false
+            updateSortChipLabel(this)
+            setOnClickListener {
+                val labels = arrayOf(
+                    ctx.getString(R.string.user_dict_sort_boost),
+                    ctx.getString(R.string.user_dict_sort_freq),
+                    ctx.getString(R.string.user_dict_sort_recent)
+                )
+                MaterialAlertDialogBuilder(ctx)
+                    .setTitle(R.string.user_dict_sort_title)
+                    .setSingleChoiceItems(labels, wordSort.ordinal) { dlg, which ->
+                        wordSort = WordSort.entries.getOrElse(which) { WordSort.BOOST }
+                        updateSortChipLabel(this)
+                        applyFilter()
+                        dlg.dismiss()
+                    }
+                    .show()
+            }
+        }
+        chipRow.addView(filterGroup, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        chipRow.addView(sortChip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = ctx.dp(8)
+        })
+        filterBar = HorizontalScrollView(ctx).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chipRow)
+        }
+
         searchEdit = EditText(ctx).apply {
             setPadding(dp(16), dp(8), dp(16), dp(8))
             setSingleLine(true)
@@ -260,8 +395,9 @@ class UserDictionaryManagerFragment : Fragment() {
             addView(emptyText, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
 
-        col.addView(tabs, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        col.addView(tabLayout, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         col.addView(summaryText, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        col.addView(filterBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         col.addView(searchEdit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             marginStart = ctx.dp(12)
             marginEnd = ctx.dp(12)
@@ -271,7 +407,7 @@ class UserDictionaryManagerFragment : Fragment() {
         fab = ExtendedFloatingActionButton(ctx).apply {
             setIconResource(R.drawable.ic_baseline_plus_24)
             setOnClickListener {
-                if (activeTab == 0) showAddWordDialog() else showAddOrEditPhraseDialog(null)
+                if (activeTab == 0) showAddWordDialog() else showAddOrEditPhraseDialog(null, null)
             }
         }
         rootFrame.addView(col, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -288,6 +424,16 @@ class UserDictionaryManagerFragment : Fragment() {
             insets
         }
         return rootFrame
+    }
+
+    private fun updateSortChipLabel(chip: Chip) {
+        val ctx = chip.context
+        val shortRes = when (wordSort) {
+            WordSort.BOOST -> R.string.user_dict_sort_boost_short
+            WordSort.FREQ -> R.string.user_dict_sort_freq_short
+            WordSort.RECENT -> R.string.user_dict_sort_recent_short
+        }
+        chip.text = "⇅ ${ctx.getString(shortRes)}"
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -308,7 +454,7 @@ class UserDictionaryManagerFragment : Fragment() {
                         .setMessage(R.string.user_dict_clear_all_history_confirm)
                         .setNegativeButton(android.R.string.cancel, null)
                         .setPositiveButton(android.R.string.ok) { _, _ ->
-                            lifecycleScope.launch(Dispatchers.IO) {
+                            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                                 NonaEngineManager.clearUserHistory()
                                 withContext(Dispatchers.Main) {
                                     loadAll()
@@ -323,7 +469,7 @@ class UserDictionaryManagerFragment : Fragment() {
                         .setMessage(R.string.user_dict_clear_all_words_confirm)
                         .setNegativeButton(android.R.string.cancel, null)
                         .setPositiveButton(android.R.string.ok) { _, _ ->
-                            lifecycleScope.launch(Dispatchers.IO) {
+                            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                                 NonaEngineManager.clearUserDict()
                                 withContext(Dispatchers.Main) {
                                     loadAll()
@@ -368,12 +514,13 @@ class UserDictionaryManagerFragment : Fragment() {
     }
 
     private fun applyTabState() {
-        val ctx = context ?: return
         if (activeTab == 0) {
+            filterBar.visibility = View.VISIBLE
             searchEdit.setHint(R.string.user_dict_search_hint)
             fab.setText(R.string.user_dict_add_word)
             recyclerView.adapter = wordAdapter
         } else {
+            filterBar.visibility = View.GONE
             searchEdit.setHint(R.string.user_dict_phrases_search_hint)
             fab.setText(R.string.user_dict_add_phrase)
             recyclerView.adapter = phraseAdapter
@@ -385,22 +532,162 @@ class UserDictionaryManagerFragment : Fragment() {
         val ctx = context ?: return
         val q = query.lowercase()
         if (activeTab == 0) {
-            summaryText.text = "自造词 ${stats.totalUserWords} · 历史调频 ${stats.totalBoostedWords} · 近 1h ${stats.count1h} / 24h ${stats.count24h}"
-            filteredWords = if (q.isEmpty()) allWords else allWords.filter {
-                it.word.lowercase().contains(q) || it.pinyin.lowercase().contains(q)
+            summaryText.text = ctx.getString(
+                R.string.user_dict_stats_fmt,
+                stats.totalUserWords,
+                stats.totalBoostedWords,
+                stats.count1h
+            )
+            val base = allWords.asSequence()
+                .filter { e ->
+                    when (wordFilter) {
+                        WordFilter.ALL -> true
+                        WordFilter.PERSONAL -> e.isUserWord
+                        WordFilter.BOOSTED -> !e.isUserWord
+                    }
+                }
+                .filter { e ->
+                    q.isEmpty() || e.word.lowercase().contains(q) || e.pinyin.lowercase().contains(q)
+                }
+            val comparator = when (wordSort) {
+                WordSort.BOOST -> compareByDescending<UserDictEntry> { it.scoreBoostQ1000 }
+                    .thenByDescending { it.frequency }
+                    .thenByDescending { it.lastUsedMs }
+                WordSort.FREQ -> compareByDescending<UserDictEntry> { it.frequency }
+                    .thenByDescending { it.scoreBoostQ1000 }
+                    .thenByDescending { it.lastUsedMs }
+                WordSort.RECENT -> compareByDescending<UserDictEntry> { it.lastUsedMs }
+                    .thenByDescending { it.scoreBoostQ1000 }
             }
+            filteredWords = base.sortedWith(comparator).toList()
             wordAdapter.notifyDataSetChanged()
             emptyText.visibility = if (filteredWords.isEmpty()) View.VISIBLE else View.GONE
-            emptyText.setText(if (q.isEmpty()) R.string.user_dict_empty else R.string.user_dict_search_empty)
+            emptyText.setText(
+                when {
+                    q.isNotEmpty() -> R.string.user_dict_search_empty
+                    wordFilter == WordFilter.BOOSTED -> R.string.user_dict_boosted_empty
+                    else -> R.string.user_dict_empty
+                }
+            )
         } else {
             val enabledCount = allPhrases.count { it.enabled }
             summaryText.text = ctx.getString(R.string.user_dict_phrases_summary_fmt, enabledCount, allPhrases.size)
-            filteredPhrases = if (q.isEmpty()) allPhrases else allPhrases.filter {
-                it.key.lowercase().contains(q) || it.value.lowercase().contains(q)
+            filteredPhrases = allPhrases.mapIndexedNotNull { idx, item ->
+                if (q.isEmpty() || item.key.lowercase().contains(q) || item.value.lowercase().contains(q)) {
+                    IndexedPhrase(idx, item)
+                } else {
+                    null
+                }
             }
             phraseAdapter.notifyDataSetChanged()
             emptyText.visibility = if (filteredPhrases.isEmpty()) View.VISIBLE else View.GONE
             emptyText.setText(if (q.isEmpty()) R.string.user_dict_phrases_empty else R.string.user_dict_search_empty)
+        }
+    }
+
+    private fun showBoostedWordDetailDialog(e: UserDictEntry) {
+        val ctx = requireContext()
+        val py = e.pinyin.ifBlank { ctx.getString(R.string.user_dict_default_reading) }
+        val msg = ctx.getString(
+            R.string.user_dict_detail_stats_fmt,
+            py,
+            ctx.getString(R.string.user_dict_source_system_detail),
+            e.frequency,
+            formatBoost(e.scoreBoostQ1000),
+            formatRelativeTime(e.lastUsedMs)
+        )
+        MaterialAlertDialogBuilder(ctx)
+            .setTitle(e.word)
+            .setMessage(msg)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.user_dict_reset_weight) { _, _ ->
+                MaterialAlertDialogBuilder(ctx)
+                    .setMessage(ctx.getString(R.string.user_dict_reset_weight_confirm, e.word))
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                            NonaEngineManager.forgetHistoryWord(e.word)
+                            withContext(Dispatchers.Main) {
+                                loadAll()
+                                Snackbar.make(rootFrame, ctx.getString(R.string.user_dict_reset_weight_done, e.word), Snackbar.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                    .show()
+            }
+            .show()
+    }
+
+    private fun showEditWordDialog(existing: UserDictEntry) {
+        val ctx = requireContext()
+        val box = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val statsTv = TextView(ctx).apply {
+            textSize = 13f
+            setTextColor(ctx.m3Color(com.google.android.material.R.attr.colorOnSurfaceVariant))
+            text = ctx.getString(R.string.user_dict_edit_stats_fmt, existing.frequency, formatBoost(existing.scoreBoostQ1000))
+            setPadding(0, 0, 0, dp(8))
+        }
+        val wordIn = TextInputEditText(ctx).apply { setText(existing.word) }
+        val wordLayout = TextInputLayout(ctx).apply {
+            hint = ctx.getString(R.string.user_dict_word_label)
+            addView(wordIn)
+        }
+        val pyIn = TextInputEditText(ctx).apply { setText(existing.pinyin) }
+        val pyLayout = TextInputLayout(ctx).apply {
+            hint = ctx.getString(R.string.user_dict_pinyin_label)
+            helperText = ctx.getString(R.string.user_dict_pinyin_helper)
+            addView(pyIn)
+        }
+        box.addView(statsTv)
+        box.addView(wordLayout)
+        box.addView(pyLayout)
+
+        val dlg = MaterialAlertDialogBuilder(ctx)
+            .setTitle(R.string.user_dict_edit_word)
+            .setView(box)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setNeutralButton(R.string.user_dict_reset_weight) { _, _ ->
+                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                    NonaEngineManager.forgetHistoryWord(existing.word)
+                    withContext(Dispatchers.Main) {
+                        loadAll()
+                        Snackbar.make(rootFrame, ctx.getString(R.string.user_dict_reset_weight_done, existing.word), Snackbar.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+
+        dlg.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val newWord = wordIn.text?.toString()?.trim().orEmpty()
+            val newPy = pyIn.text?.toString()?.trim().orEmpty()
+            wordLayout.error = null
+            pyLayout.error = null
+            if (newWord.isEmpty() || newWord.any { it.isISOControl() }) {
+                wordLayout.error = ctx.getString(R.string.user_dict_invalid_word)
+                return@setOnClickListener
+            }
+            if (newPy.isEmpty()) {
+                pyLayout.error = ctx.getString(R.string.user_dict_invalid_pinyin)
+                return@setOnClickListener
+            }
+            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                val ok = NonaEngineManager.addUserWord(newPy, newWord)
+                if (ok && (newWord != existing.word || newPy != existing.pinyin) && existing.pinyin.isNotBlank()) {
+                    NonaEngineManager.removeUserWord(existing.pinyin, existing.word)
+                }
+                withContext(Dispatchers.Main) {
+                    if (ok) {
+                        dlg.dismiss()
+                        loadAll()
+                    } else {
+                        pyLayout.error = ctx.getString(R.string.user_dict_invalid_pinyin)
+                    }
+                }
+            }
         }
     }
 
@@ -410,69 +697,113 @@ class UserDictionaryManagerFragment : Fragment() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(4))
         }
-        val wordIn = TextInputEditText(ctx).apply { hint = ctx.getString(R.string.user_dict_word_label) }
-        val pyIn = TextInputEditText(ctx).apply { hint = ctx.getString(R.string.user_dict_pinyin_helper) }
-        box.addView(TextInputLayout(ctx).apply { addView(wordIn) })
-        box.addView(TextInputLayout(ctx).apply { addView(pyIn) })
+        val wordIn = TextInputEditText(ctx)
+        val wordLayout = TextInputLayout(ctx).apply {
+            hint = ctx.getString(R.string.user_dict_word_label)
+            addView(wordIn)
+        }
+        val pyIn = TextInputEditText(ctx)
+        val pyLayout = TextInputLayout(ctx).apply {
+            hint = ctx.getString(R.string.user_dict_pinyin_label)
+            helperText = ctx.getString(R.string.user_dict_pinyin_helper)
+            addView(pyIn)
+        }
+        box.addView(wordLayout)
+        box.addView(pyLayout)
 
-        MaterialAlertDialogBuilder(ctx)
+        val dlg = MaterialAlertDialogBuilder(ctx)
             .setTitle(R.string.user_dict_add_word)
             .setView(box)
             .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val word = wordIn.text?.toString()?.trim().orEmpty()
-                val py = pyIn.text?.toString()?.trim().orEmpty()
-                if (word.isEmpty() || py.isEmpty()) return@setPositiveButton
-                lifecycleScope.launch(Dispatchers.IO) {
-                    val ok = NonaEngineManager.addUserWord(py, word)
-                    withContext(Dispatchers.Main) {
-                        if (ok) loadAll() else Snackbar.make(rootFrame, R.string.user_dict_invalid_pinyin, Snackbar.LENGTH_SHORT).show()
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+
+        dlg.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val word = wordIn.text?.toString()?.trim().orEmpty()
+            val py = pyIn.text?.toString()?.trim().orEmpty()
+            wordLayout.error = null
+            pyLayout.error = null
+            if (word.isEmpty() || word.any { it.isISOControl() }) {
+                wordLayout.error = ctx.getString(R.string.user_dict_invalid_word)
+                return@setOnClickListener
+            }
+            if (py.isEmpty()) {
+                pyLayout.error = ctx.getString(R.string.user_dict_invalid_pinyin)
+                return@setOnClickListener
+            }
+            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                val ok = NonaEngineManager.addUserWord(py, word)
+                withContext(Dispatchers.Main) {
+                    if (ok) {
+                        dlg.dismiss()
+                        loadAll()
+                    } else {
+                        pyLayout.error = ctx.getString(R.string.user_dict_invalid_pinyin)
                     }
                 }
             }
-            .show()
+        }
     }
 
-    private fun showAddOrEditPhraseDialog(existing: CustomPhraseItem?) {
+    private fun showAddOrEditPhraseDialog(existingIdx: Int?, existing: CustomPhraseItem?) {
         val ctx = requireContext()
         val box = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(4))
         }
-        val keyIn = TextInputEditText(ctx).apply {
+        val keyIn = TextInputEditText(ctx).apply { setText(existing?.key.orEmpty()) }
+        val keyLayout = TextInputLayout(ctx).apply {
             hint = ctx.getString(R.string.user_dict_phrase_key_label)
-            setText(existing?.key.orEmpty())
+            helperText = ctx.getString(R.string.user_dict_phrase_key_helper)
+            addView(keyIn)
         }
         val ordIn = TextInputEditText(ctx).apply {
-            hint = ctx.getString(R.string.user_dict_phrase_order_label)
+            inputType = InputType.TYPE_CLASS_NUMBER
             setText((existing?.order ?: 1).toString())
         }
-        val valIn = TextInputEditText(ctx).apply {
-            hint = ctx.getString(R.string.user_dict_phrase_value_label)
-            setText(existing?.value.orEmpty())
+        val ordLayout = TextInputLayout(ctx).apply {
+            hint = ctx.getString(R.string.user_dict_phrase_order_label)
+            addView(ordIn)
         }
-        box.addView(TextInputLayout(ctx).apply { addView(keyIn) })
-        box.addView(TextInputLayout(ctx).apply { addView(ordIn) })
-        box.addView(TextInputLayout(ctx).apply { addView(valIn) })
+        val valIn = TextInputEditText(ctx).apply { setText(existing?.value.orEmpty()) }
+        val valLayout = TextInputLayout(ctx).apply {
+            hint = ctx.getString(R.string.user_dict_phrase_value_label)
+            addView(valIn)
+        }
+        box.addView(keyLayout)
+        box.addView(ordLayout)
+        box.addView(valLayout)
 
-        MaterialAlertDialogBuilder(ctx)
+        val dlg = MaterialAlertDialogBuilder(ctx)
             .setTitle(if (existing == null) R.string.user_dict_add_phrase else R.string.user_dict_edit_phrase)
             .setView(box)
             .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val key = keyIn.text?.toString()?.filterNot { it.isWhitespace() }?.lowercase().orEmpty()
-                val ord = ordIn.text?.toString()?.trim()?.toIntOrNull()?.coerceIn(1, 20) ?: 1
-                val value = valIn.text?.toString().orEmpty()
-                if (key.isEmpty() || value.isEmpty()) return@setPositiveButton
-                val item = CustomPhraseItem(key, ord, existing?.enabled ?: true, value)
-                val updated = if (existing == null) {
-                    allPhrases + item
-                } else {
-                    allPhrases.map { if (it == existing) item else it }
-                }
-                savePhrases(updated)
-            }
+            .setPositiveButton(android.R.string.ok, null)
             .show()
+
+        dlg.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val key = keyIn.text?.toString()?.filterNot { it.isWhitespace() }?.lowercase().orEmpty()
+            val ord = ordIn.text?.toString()?.trim()?.toIntOrNull()?.coerceIn(1, 20) ?: 1
+            val value = valIn.text?.toString().orEmpty()
+            keyLayout.error = null
+            valLayout.error = null
+            if (key.isEmpty()) {
+                keyLayout.error = ctx.getString(R.string.user_dict_phrase_key_helper)
+                return@setOnClickListener
+            }
+            if (value.isEmpty()) {
+                valLayout.error = ctx.getString(R.string.user_dict_invalid_word)
+                return@setOnClickListener
+            }
+            val item = CustomPhraseItem(key, ord, existing?.enabled ?: true, value)
+            val updated = if (existingIdx == null || existingIdx !in allPhrases.indices) {
+                allPhrases + item
+            } else {
+                allPhrases.toMutableList().apply { set(existingIdx, item) }
+            }
+            dlg.dismiss()
+            savePhrases(updated)
+        }
     }
 
     private fun savePhrases(updated: List<CustomPhraseItem>) {

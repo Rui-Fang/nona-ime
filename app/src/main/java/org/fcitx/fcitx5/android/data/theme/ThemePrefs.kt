@@ -1,6 +1,6 @@
 /*
  * SPDX-License-Identifier: LGPL-2.1-or-later
- * SPDX-FileCopyrightText: Copyright 2023 Fcitx5 for Android Contributors
+ * SPDX-FileCopyrightText: Copyright 2023-2026 Fcitx5 for Android Contributors
  */
 
 package org.fcitx.fcitx5.android.data.theme
@@ -9,7 +9,6 @@ import android.content.SharedPreferences
 import android.os.Build
 import androidx.annotation.StringRes
 import androidx.core.content.edit
-import org.fcitx.fcitx5.android.BuildConfig
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceCategory
@@ -40,8 +39,6 @@ class ThemePrefs(sharedPreferences: SharedPreferences) :
         R.string.key_border_stroke, "key_border_stroke", false,
         enableUiOn = { keyBorder.getValue() }
     )
-
-    val keyRippleEffect = switch(R.string.key_ripple_effect, "key_ripple_effect", false)
 
     val keyHorizontalMargin: ManagedPreference.PInt
     val keyHorizontalMarginLandscape: ManagedPreference.PInt
@@ -90,18 +87,6 @@ class ThemePrefs(sharedPreferences: SharedPreferences) :
 
     val clipboardEntryRadius =
         int(R.string.clipboard_entry_radius, "clipboard_entry_radius", 5, 0, 48, "dp")
-
-    enum class PunctuationPosition(override val stringRes: Int) : ManagedPreferenceEnum {
-        None(R.string.punctuation_pos_none),
-        Bottom(R.string.punctuation_pos_bottom),
-        TopRight(R.string.punctuation_pos_top_right);
-    }
-
-    val punctuationPosition = enumList(
-        R.string.punctuation_position,
-        "punctuation_position",
-        PunctuationPosition.Bottom
-    )
 
     enum class NavbarBackground(override val stringRes: Int) : ManagedPreferenceEnum {
         None(R.string.navbar_bkg_none),

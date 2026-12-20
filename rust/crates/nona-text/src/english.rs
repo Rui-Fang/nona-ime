@@ -170,7 +170,8 @@ impl EnglishTable {
         // Sort: exact match first, then prefix matches (by freq), then DL-1 typo corrections (by tier, freq)
         matches.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
 
-        let all_upper = prefix.len() > 1 && prefix.bytes().all(|b| !b.is_ascii_lowercase());
+        let alpha_count = prefix.bytes().filter(|b| b.is_ascii_alphabetic()).count();
+        let all_upper = alpha_count > 1 && prefix.bytes().all(|b| !b.is_ascii_lowercase());
         let first_upper = prefix.as_bytes()[0].is_ascii_uppercase();
 
         matches
@@ -489,7 +490,7 @@ mod tests {
         for i in 0..300 {
             lines.push_str(&format!("10 ta{:03}\n", i));
         }
-        lines.push_str("60000 the\n50000 to\n45000 that\n40000 hello\n30000 world\n25000 thanks\n");
+        lines.push_str("60000 the\n50000 to\n45000 that\n40000 hello\n30000 world\n25000 thanks\n20000 i'm\n");
         std::fs::write(&en_txt, &lines).unwrap();
         std::fs::write(&t9_txt, "PPT\n").unwrap();
         EnglishTable::compile(&en_txt, &t9_txt, &out, 1000).unwrap();
@@ -497,6 +498,9 @@ mod tests {
 
         let t_hits = tbl.complete_prefix("t", 5);
         assert_eq!(t_hits.first().map(|s| s.as_str()), Some("the"));
+
+        let im_hits = tbl.complete_prefix("I'", 5);
+        assert_eq!(im_hits.first().map(|s| s.as_str()), Some("I'm"));
 
         let teh_hits = tbl.complete_prefix("teh", 5);
         assert!(teh_hits.iter().any(|w| w == "the"), "expected 'the' for 'teh', got {:?}", teh_hits);

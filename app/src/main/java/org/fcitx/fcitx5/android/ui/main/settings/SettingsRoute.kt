@@ -13,7 +13,6 @@ import org.fcitx.fcitx5.android.ui.main.DeveloperFragment
 import org.fcitx.fcitx5.android.ui.main.LicensesFragment
 import org.fcitx.fcitx5.android.ui.main.MainFragment
 import org.fcitx.fcitx5.android.ui.main.settings.behavior.AdvancedSettingsFragment
-import org.fcitx.fcitx5.android.ui.main.settings.behavior.CandidatesSettingsFragment
 import org.fcitx.fcitx5.android.ui.main.settings.behavior.ClipboardSettingsFragment
 import org.fcitx.fcitx5.android.ui.main.settings.behavior.EngineSettingsFragment
 import org.fcitx.fcitx5.android.ui.main.settings.behavior.KeyboardSettingsFragment
@@ -39,9 +38,6 @@ sealed class SettingsRoute : Parcelable {
 
     @Serializable
     data object Toolbar : SettingsRoute()
-
-    @Serializable
-    data object CandidatesWindow : SettingsRoute()
 
     @Serializable
     data object Clipboard : SettingsRoute()
@@ -90,9 +86,6 @@ sealed class SettingsRoute : Parcelable {
             }
             fragment<ToolbarSettingsFragment, Toolbar> {
                 label = ctx.getString(R.string.toolbar_customization)
-            }
-            fragment<CandidatesSettingsFragment, CandidatesWindow> {
-                label = ctx.getString(R.string.candidates_window)
             }
             fragment<ClipboardSettingsFragment, Clipboard> {
                 label = ctx.getString(R.string.clipboard)

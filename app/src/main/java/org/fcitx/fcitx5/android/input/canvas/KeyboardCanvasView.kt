@@ -14,8 +14,10 @@ import android.os.Handler
 import android.os.Looper
 import android.util.SparseArray
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.widget.OverScroller
 import org.fcitx.fcitx5.android.data.InputFeedbacks
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.theme.Theme
@@ -95,8 +97,10 @@ class KeyboardCanvasView(context: Context) : View(context) {
         fun onT9SyllableClick(option: T9SyllableOption)
         fun onToggleNumberLayout()
         fun onToggleLang()
+        fun onLangLongPress() {}
         fun onOpenSymbolPicker()
         fun onShiftToggle()
+        fun onShiftLongPress() {}
     }
 
     var listener: Listener? = null
@@ -135,6 +139,10 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private val railRect = RectF()
     private var railScrollY = 0f
     private var railRowHeight = 0f
+    private val railScroller = OverScroller(context)
+    private var railVelocityTracker: VelocityTracker? = null
+    private val minFlingVelocity = ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat()
+    private val maxFlingVelocity = ViewConfiguration.get(context).scaledMaximumFlingVelocity.toFloat()
 
     // Multi-touch state
     private data class PointerState(
@@ -194,6 +202,13 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private val backspaceRepeatRunnable = object : Runnable {
         override fun run() {
             if (activeRepeatKey?.role == KeyRole.BACKSPACE) {
+                // Mark active backspace pointer consumed so ACTION_UP never fires an extra delete
+                for (i in 0 until activePointers.size()) {
+                    val ps = activePointers.valueAt(i)
+                    if (ps.key?.role == KeyRole.BACKSPACE) {
+                        ps.consumed = true
+                    }
+                }
                 if (AppPrefs.getInstance().keyboard.hapticOnRepeat.getValue()) {
                     InputFeedbacks.hapticFeedback(this@KeyboardCanvasView)
                 }
@@ -224,9 +239,36 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 if (key.secondary.isNotEmpty()) {
                     ps.consumed = true
                     InputFeedbacks.hapticFeedback(this, longPress = true)
-                    listener?.onDirectCommit(key.secondary, fromLongPressPopup = true)
+                    // In English mode, long-pressing `z` (`'`) feeds apostrophe into composing word (`don't`, `I'm`)
+                    if (layoutKind == LayoutKind.ENGLISH && key.secondary == "'") {
+                        listener?.onAlphaChar('\'')
+                    } else {
+                        listener?.onDirectCommit(key.secondary, fromLongPressPopup = true)
+                    }
                     invalidate()
                 }
+            }
+            KeyRole.UNLOCK_OR_COMMA -> {
+                if (!hasLocks) {
+                    ps.consumed = true
+                    InputFeedbacks.hapticFeedback(this, longPress = true)
+                    listener?.onDirectCommit("。")
+                    invalidate()
+                }
+            }
+            KeyRole.SHIFT -> {
+                if (layoutKind == LayoutKind.ENGLISH) {
+                    ps.consumed = true
+                    InputFeedbacks.hapticFeedback(this, longPress = true)
+                    listener?.onShiftLongPress()
+                    invalidate()
+                }
+            }
+            KeyRole.SWITCH_LANG -> {
+                ps.consumed = true
+                InputFeedbacks.hapticFeedback(this, longPress = true)
+                listener?.onLangLongPress()
+                invalidate()
             }
             KeyRole.SPACE -> {
                 ps.consumed = true
@@ -261,12 +303,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
         popupBgPaint.color = t.popupBackgroundColor
         popupSelPaint.color = t.accentKeyBackgroundColor
         railFadeBottomCached = -1f
-        if (typeface != null) {
-            primaryTextPaint.typeface = typeface
-            secondaryTextPaint.typeface = typeface
-            railTextPaint.typeface = typeface
-            popupTextPaint.typeface = typeface
-        }
+        val effectiveTypeface = typeface ?: Typeface.DEFAULT
+        primaryTextPaint.typeface = effectiveTypeface
+        secondaryTextPaint.typeface = effectiveTypeface
+        railTextPaint.typeface = effectiveTypeface
+        popupTextPaint.typeface = effectiveTypeface
         rebuildGeometry()
         invalidate()
     }
@@ -343,7 +384,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     private fun buildT9Geometry(x0: Float, y0: Float, w: Float, h: Float) {
         val leftW = w * 0.165f
-        val rightW = w * 0.18f
+        val rightW = w * 0.175f
         val midW = w - leftW - rightW
         val cellW = midW / 3f
         val rowH = h / 4f
@@ -396,6 +437,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 id = id++,
                 role = KeyRole.UNLOCK_OR_COMMA,
                 primary = if (hasLocks) "解锁" else "，",
+                secondary = if (hasLocks) "" else "。",
                 isAltStyle = true,
                 isAccentStyle = false, // Never highlighted even when unlocking (per user preference)
                 rect = RectF(rx, y0 + rowH, rx + rightW, y0 + rowH * 2f)
@@ -412,11 +454,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
             )
         )
 
-        // Bottom row (Row 3, spanning x0 .. rx)
+        // Bottom row (Row 3, spanning x0 .. rx): match v0.1 proportions (~16.5% | 14.5% | 37% | 14.5% | 17.5%)
         val by = y0 + rowH * 3f
         val symW = leftW
-        val numW = cellW * 0.85f
-        val langW = cellW * 0.85f
+        val numW = w * 0.145f
+        val langW = w * 0.145f
         val spaceW = (leftW + midW) - symW - numW - langW
 
         keys.add(
@@ -458,7 +500,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     private fun buildNumberGeometry(x0: Float, y0: Float, w: Float, h: Float) {
         val leftW = w * 0.165f
-        val rightW = w * 0.18f
+        val rightW = w * 0.175f
         val midW = w - leftW - rightW
         val cellW = midW / 3f
         val rowH = h / 4f
@@ -493,11 +535,12 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 rect = RectF(rx, y0, rx + rightW, y0 + rowH)
             )
         )
+        // Match v0.1 NumberKeyboard: Space key in right-column Row 1 (`@` lives on the left symbol rail)
         keys.add(
             KeyCell(
                 id = id++,
-                role = KeyRole.SYMBOL_DIRECT,
-                primary = "@",
+                role = KeyRole.SPACE,
+                primary = "空格",
                 isAltStyle = true,
                 rect = RectF(rx, y0 + rowH, rx + rightW, y0 + rowH * 2f)
             )
@@ -512,11 +555,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
             )
         )
 
-        // Bottom row: keep `返回` at the EXACT same position as `123` on T9!
+        // Bottom row: match T9 proportions (`返回` aligns with `123`, wide `0` key)
         val by = y0 + rowH * 3f
         val symW = leftW
-        val retW = cellW * 0.85f
-        val dotW = cellW * 0.85f
+        val retW = w * 0.145f
+        val dotW = w * 0.145f
         val zeroW = (leftW + midW) - symW - retW - dotW
 
         keys.add(
@@ -588,15 +631,18 @@ class KeyboardCanvasView(context: Context) : View(context) {
         } else {
             "asdfghjkl"
         }
+        val row1Hints = "@*+-=/#()"
         val pad1 = if (row1.length == 10) 0f else cw0 * 0.5f
         for (i in row1.indices) {
             val ch = row1[i]
             val disp = if (ch.isLetter() && uppercase) ch.uppercaseChar().toString() else ch.toString()
+            val sec = row1Hints.getOrNull(i)?.toString() ?: ""
             keys.add(
                 KeyCell(
                     id = id++,
                     role = KeyRole.ALPHA,
                     primary = disp,
+                    secondary = sec,
                     codeChar = if (isEn && ch.isLetter() && shiftState != ShiftState.LOWER) ch.uppercaseChar() else ch,
                     rect = RectF(x0 + pad1 + i * cw0, y0 + rowH, x0 + pad1 + (i + 1) * cw0, y0 + rowH * 2f)
                 )
@@ -604,6 +650,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
 
         val row2 = "zxcvbnm"
+        val row2Hints = "':\"?!~\\"
         val sideW = cw0 * 1.5f
         keys.add(
             KeyCell(
@@ -622,11 +669,13 @@ class KeyboardCanvasView(context: Context) : View(context) {
         for (i in row2.indices) {
             val ch = row2[i]
             val disp = if (uppercase) ch.uppercaseChar().toString() else ch.toString()
+            val sec = row2Hints.getOrNull(i)?.toString() ?: ""
             keys.add(
                 KeyCell(
                     id = id++,
                     role = KeyRole.ALPHA,
                     primary = disp,
+                    secondary = sec,
                     codeChar = if (isEn && shiftState != ShiftState.LOWER) ch.uppercaseChar() else ch,
                     rect = RectF(x0 + sideW + i * cw0, y0 + rowH * 2f, x0 + sideW + (i + 1) * cw0, y0 + rowH * 3f)
                 )
@@ -941,6 +990,16 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 }
                 val fm = primaryTextPaint.fontMetrics
                 canvas.drawText(key.primary, cx, cy - (fm.ascent + fm.descent) * 0.5f, primaryTextPaint)
+                if (key.secondary.isNotEmpty()) {
+                    secondaryTextPaint.textSize = 9.5f * scaledDensity
+                    secondaryTextPaint.color = theme.altKeyTextColor
+                    canvas.drawText(
+                        key.secondary,
+                        drawRect.right - 7f * density,
+                        drawRect.top + 11f * density,
+                        secondaryTextPaint
+                    )
+                }
             }
         }
     }
@@ -1011,11 +1070,12 @@ class KeyboardCanvasView(context: Context) : View(context) {
         val totalW = cellW * count
         val boxH = 44f * density
         val left = (anchor.centerX() - totalW * 0.5f).coerceIn(6f * density, width - totalW - 6f * density)
-        // Parent containers have clipChildren=false, so Row-0 popup rises cleanly above Row 0 over the top bar
-        val top = anchor.top - boxH - 6f * density
+        // Keep Row-0 popup neatly inside the 44dp top bar without protruding above the IME window
+        val top = (anchor.top - boxH - 6f * density).coerceAtLeast(-42f * density)
         popupRect.set(left, top, left + totalW, top + boxH)
 
         canvas.drawRoundRect(popupRect, 8f * density, 8f * density, popupBgPaint)
+        canvas.drawRoundRect(popupRect, 8f * density, 8f * density, keyStrokePaint)
         popupTextPaint.textSize = 16.5f * scaledDensity
         val fm = popupTextPaint.fontMetrics
         val baseline = popupRect.centerY() - (fm.ascent + fm.descent) * 0.5f
@@ -1126,9 +1186,19 @@ class KeyboardCanvasView(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
+    override fun computeScroll() {
+        if (railScroller.computeScrollOffset()) {
+            railScrollY = railScroller.currY.toFloat().coerceIn(0f, maxRailScroll())
+            postInvalidateOnAnimation()
+        }
+    }
+
     private fun cancelAllPointers() {
         handler.removeCallbacks(backspaceRepeatRunnable)
         handler.removeCallbacks(longPressRunnable)
+        railScroller.forceFinished(true)
+        railVelocityTracker?.recycle()
+        railVelocityTracker = null
         activeRepeatKey = null
         activeLongPressPointerId = -1
         activePopupSpec = null
@@ -1176,6 +1246,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
                 val inRail = !railRect.isEmpty && railRect.contains(x, y)
                 if (inRail) {
+                    railScroller.forceFinished(true)
+                    railVelocityTracker?.recycle()
+                    railVelocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
                     val items = currentRailItems()
                     val rRect = railContentRect()
                     val topBase = rRect.top + railContentTopOffset(items.size, rRect.height())
@@ -1214,7 +1287,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
                         activeRepeatKey = hit
                         handler.removeCallbacks(backspaceRepeatRunnable)
                         handler.postDelayed(backspaceRepeatRunnable, 360L)
-                    } else if (hit.role == KeyRole.T9_DIGIT || hit.role == KeyRole.SPACE ||
+                    } else if (hit.role == KeyRole.T9_DIGIT ||
+                        hit.role == KeyRole.SPACE ||
+                        hit.role == KeyRole.SWITCH_LANG ||
+                        (hit.role == KeyRole.UNLOCK_OR_COMMA && !hasLocks) ||
+                        (hit.role == KeyRole.SHIFT && layoutKind == LayoutKind.ENGLISH) ||
                         (hit.role == KeyRole.ALPHA && hit.secondary.isNotEmpty())
                     ) {
                         activeLongPressPointerId = pid
@@ -1235,6 +1312,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
                     val y = event.getY(i)
 
                     if (ps.inRail) {
+                        railVelocityTracker?.addMovement(event)
                         val dy = ps.lastY - y
                         if (!ps.railDragging && abs(y - ps.downY) > touchSlop * 0.6f) {
                             ps.railDragging = true
@@ -1267,13 +1345,21 @@ class KeyboardCanvasView(context: Context) : View(context) {
                     if (key?.role == KeyRole.SPACE && !ps.consumed &&
                         AppPrefs.getInstance().keyboard.spaceSwipeMoveCursor.getValue()
                     ) {
-                        val stepPx = 18f * density
-                        val totalSteps = ((x - ps.downX) / stepPx).toInt()
-                        if (totalSteps != ps.spaceMovedSteps) {
-                            val delta = totalSteps - ps.spaceMovedSteps
-                            ps.spaceMovedSteps = totalSteps
-                            handler.removeCallbacks(longPressRunnable)
-                            listener?.onSpaceSwipeCursor(delta)
+                        val dx = x - ps.downX
+                        val deadzonePx = 28f * density
+                        if (ps.spaceMovedSteps != 0 || abs(dx) >= deadzonePx) {
+                            val stepPx = 18f * density
+                            val adjustedDx = if (dx >= 0f) (dx - deadzonePx).coerceAtLeast(0f) else (dx + deadzonePx).coerceAtMost(0f)
+                            val totalSteps = (adjustedDx / stepPx).toInt() + if (dx >= deadzonePx) 1 else if (dx <= -deadzonePx) -1 else 0
+                            if (totalSteps != ps.spaceMovedSteps) {
+                                val delta = totalSteps - ps.spaceMovedSteps
+                                ps.spaceMovedSteps = totalSteps
+                                handler.removeCallbacks(longPressRunnable)
+                                if (AppPrefs.getInstance().keyboard.hapticOnRepeat.getValue()) {
+                                    InputFeedbacks.hapticFeedback(this)
+                                }
+                                listener?.onSpaceSwipeCursor(delta)
+                            }
                         }
                     } else if (key?.role == KeyRole.BACKSPACE && !ps.consumed) {
                         if (ps.downX - x > 44f * density) {
@@ -1284,20 +1370,33 @@ class KeyboardCanvasView(context: Context) : View(context) {
                             listener?.onBackspaceSwipeLeft()
                         }
                     } else if (!ps.consumed && key != null) {
-                        // Sticky 6dp drift tolerance around current key; only retarget via unexpanded hitTest once outside
                         if (abs(x - ps.downX) > touchSlop * 1.5f || abs(y - ps.downY) > touchSlop * 1.5f) {
                             if (pId == activeLongPressPointerId) {
                                 handler.removeCallbacks(longPressRunnable)
                             }
-                            val pad = 6f * density
+                            val isCharKey = key.role == KeyRole.T9_DIGIT || key.role == KeyRole.ALPHA
+                            val pad = if (isCharKey) 6f * density else 10f * density
                             val stillSticky = x >= key.rect.left - pad && x <= key.rect.right + pad &&
                                 y >= key.rect.top - pad && y <= key.rect.bottom + pad
                             if (!stillSticky) {
-                                val drifted = hitTestKey(x, y, expandPx = 0f)
-                                if (drifted != null && drifted.id != key.id &&
-                                    (drifted.role == KeyRole.T9_DIGIT || drifted.role == KeyRole.ALPHA)
-                                ) {
-                                    ps.key = drifted
+                                if (isCharKey) {
+                                    val drifted = hitTestKey(x, y, expandPx = 0f)
+                                    if (drifted != null && drifted.id != key.id &&
+                                        (drifted.role == KeyRole.T9_DIGIT || drifted.role == KeyRole.ALPHA)
+                                    ) {
+                                        ps.key = drifted
+                                        invalidate()
+                                    } else if (drifted == null) {
+                                        // Dragged outside keyboard: cancel press cleanly
+                                        ps.key = null
+                                        ps.consumed = true
+                                        invalidate()
+                                    }
+                                } else {
+                                    // Action keys (Enter/Switch/Symbol/Unlock/Shift) never retarget onto letters;
+                                    // dragging off cancels the action cleanly.
+                                    ps.key = null
+                                    ps.consumed = true
                                     invalidate()
                                 }
                             }
@@ -1332,7 +1431,26 @@ class KeyboardCanvasView(context: Context) : View(context) {
                         handler.removeCallbacks(backspaceRepeatRunnable)
                     }
                     if (ps.inRail) {
-                        if (!ps.railDragging && ps.pressedRailIndex >= 0) {
+                        val vt = railVelocityTracker
+                        railVelocityTracker = null
+                        if (ps.railDragging && vt != null) {
+                            vt.addMovement(event)
+                            vt.computeCurrentVelocity(1000, maxFlingVelocity)
+                            val vy = vt.yVelocity
+                            if (abs(vy) >= minFlingVelocity) {
+                                railScroller.fling(
+                                    0,
+                                    railScrollY.toInt(),
+                                    0,
+                                    (-vy).toInt(),
+                                    0,
+                                    0,
+                                    0,
+                                    maxRailScroll().toInt()
+                                )
+                                postInvalidateOnAnimation()
+                            }
+                        } else if (!ps.railDragging && ps.pressedRailIndex >= 0) {
                             InputFeedbacks.hapticFeedback(this)
                             if (layoutKind == LayoutKind.T9_ZH && t9Options.isNotEmpty()) {
                                 t9Options.getOrNull(ps.pressedRailIndex)?.let {
@@ -1344,6 +1462,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
                                 }
                             }
                         }
+                        vt?.recycle()
                     } else if (!ps.consumed && ps.spaceMovedSteps == 0) {
                         ps.key?.let {
                             InputFeedbacks.hapticFeedback(this, keyUp = true)

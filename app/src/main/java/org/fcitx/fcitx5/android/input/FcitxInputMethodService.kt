@@ -1,11 +1,13 @@
 package org.fcitx.fcitx5.android.input
 
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.Keep
+import androidx.core.view.ViewCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -17,20 +19,24 @@ import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.engine.NonaEngineManager
 import org.fcitx.fcitx5.android.input.canvas.TextEditingPanelView
+import org.fcitx.fcitx5.android.input.cursor.CursorTracker
 import org.fcitx.fcitx5.android.input.voice.LocalVoiceEngine
 
 class FcitxInputMethodService : LifecycleInputMethodService() {
 
     private var inputView: InputView? = null
     private var navBarManager = NavigationBarManager()
+    private val cursorTracker = CursorTracker()
     private var isSelecting = false
-    private var lastSelfCommitMs = 0L
+    private var backHandledOnDown = false
+    private var lastConfig: Configuration? = null
 
     @Keep
     private val onThemeChangeListener = ThemeManager.OnThemeChangeListener { theme ->
         inputView?.post {
             inputView?.applyTheme(theme)
             updateNavigationBar(theme)
+            inputView?.let { ViewCompat.requestApplyInsets(it) }
         }
     }
 
@@ -43,7 +49,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             inputView?.post {
                 inputView?.showClipboardSuggestion(
                     rawText = entry.text,
-                    displayText = if (masked) "••••••" else entry.text,
+                    displayText = if (masked) "••••••••" else entry.text,
                     timeoutSeconds = timeoutSec
                 )
             }
@@ -56,11 +62,13 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             inputView?.syncLayoutFromPrefs()
             inputView?.applyTheme(ThemeManager.activeTheme)
             updateNavigationBar(ThemeManager.activeTheme)
+            inputView?.let { ViewCompat.requestApplyInsets(it) }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        lastConfig = Configuration(resources.configuration)
         InputFeedbacks.syncSystemPrefs()
         NonaEngineManager.ensureInitialized(applicationContext)
         ThemeManager.addOnChangedListener(onThemeChangeListener)
@@ -70,7 +78,6 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         prefs.keyboard.registerOnChangeListener(categoryPrefListener)
         prefs.symbols.registerOnChangeListener(categoryPrefListener)
         prefs.advanced.registerOnChangeListener(categoryPrefListener)
-        ThemeManager.prefs.registerOnChangeListener(categoryPrefListener)
     }
 
     override fun onDestroy() {
@@ -81,11 +88,13 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         prefs.keyboard.unregisterOnChangeListener(categoryPrefListener)
         prefs.symbols.unregisterOnChangeListener(categoryPrefListener)
         prefs.advanced.unregisterOnChangeListener(categoryPrefListener)
-        ThemeManager.prefs.unregisterOnChangeListener(categoryPrefListener)
         NonaEngineManager.flushUserStore()
         LocalVoiceEngine.unloadIfIdle("service_destroy")
         super.onDestroy()
     }
+
+    // Match v0.1: never enter Android's fullscreen ExtractEditText mode in landscape
+    override fun onEvaluateFullscreenMode(): Boolean = false
 
     override fun onCreateInputView(): View {
         NonaEngineManager.ensureInitialized(applicationContext)
@@ -112,7 +121,11 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         super.onStartInputView(info, restarting)
         InputFeedbacks.syncSystemPrefs()
         NonaEngineManager.ensureInitialized(applicationContext)
-        isSelecting = false
+        setTextSelecting(false)
+        backHandledOnDown = false
+        val initStart = info?.initialSelStart?.coerceAtLeast(0) ?: 0
+        val initEnd = info?.initialSelEnd?.coerceAtLeast(0) ?: initStart
+        cursorTracker.resetTo(initStart, initEnd)
         val view = inputView ?: return
 
         val inputType = info?.inputType ?: 0
@@ -168,23 +181,40 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        // Sync text-editing selection state with host editor
+        val hasSelection = newSelStart != newSelEnd
+        if (!hasSelection && isSelecting && oldSelStart != oldSelEnd) {
+            setTextSelecting(false)
+        } else if (hasSelection && !isSelecting) {
+            setTextSelecting(true)
+        }
         if (!AppPrefs.getInstance().advanced.ignoreSystemCursor.getValue()) {
+            val matchedOwn = cursorTracker.consume(newSelStart, newSelEnd)
             if (oldSelStart != newSelStart || oldSelEnd != newSelEnd) {
-                val fromOwnCommit = (android.os.SystemClock.uptimeMillis() - lastSelfCommitMs) < 350L
-                inputView?.onExternalCursorJump(fromOwnCommit)
+                inputView?.onExternalCursorJump(fromOwnCommit = matchedOwn)
             }
         }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK && inputView?.handleBackKey() == true) {
+            backHandledOnDown = true
             return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && backHandledOnDown) {
+            backHandledOnDown = false
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
     override fun onFinishInputView(finishingInput: Boolean) {
-        isSelecting = false
+        setTextSelecting(false)
+        backHandledOnDown = false
         inputView?.onFinishInput()
         lifecycleScope.launch(Dispatchers.IO) {
             NonaEngineManager.flushUserStore()
@@ -192,11 +222,30 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         super.onFinishInputView(finishingInput)
     }
 
+    override fun onFinishInput() {
+        setTextSelecting(false)
+        backHandledOnDown = false
+        inputView?.onFinishInput()
+        super.onFinishInput()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        ThemeManager.onSystemPlatteChange(newConfig)
-        inputView?.applyTheme(ThemeManager.activeTheme)
-        updateNavigationBar(ThemeManager.activeTheme)
+        val diff = lastConfig?.diff(newConfig) ?: 0
+        lastConfig = Configuration(newConfig)
+        // Match v0.1: avoid calling super.onConfigurationChanged on UI_MODE/KEYBOARD changes so
+        // Android does not recreate InputView mid-session when dark mode or hardware keyboard changes.
+        val skipSuperMask = ActivityInfo.CONFIG_UI_MODE or
+            ActivityInfo.CONFIG_KEYBOARD or
+            ActivityInfo.CONFIG_KEYBOARD_HIDDEN
+        if (diff == 0 || (diff and skipSuperMask.inv()) != 0) {
+            super.onConfigurationChanged(newConfig)
+        }
+        // Orientation / screen size change refreshes theme & geometry cleanly
+        inputView?.post {
+            inputView?.applyTheme(ThemeManager.activeTheme)
+            updateNavigationBar(ThemeManager.activeTheme)
+            inputView?.let { ViewCompat.requestApplyInsets(it) }
+        }
     }
 
     private fun updateNavigationBar(theme: Theme) {
@@ -209,6 +258,10 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     private fun resolveEnterActionLabel(info: EditorInfo?): String {
         val opts = info?.imeOptions ?: 0
         if ((opts and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0) return "换行"
+        val customLabel = info?.actionLabel?.toString()?.trim()
+        if (!customLabel.isNullOrEmpty() && customLabel.length <= 4) {
+            return customLabel
+        }
         return when (opts and EditorInfo.IME_MASK_ACTION) {
             EditorInfo.IME_ACTION_GO -> "前往"
             EditorInfo.IME_ACTION_SEARCH -> "搜索"
@@ -219,27 +272,45 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         }
     }
 
+    fun isTextSelecting(): Boolean = isSelecting
+
+    private fun setTextSelecting(active: Boolean) {
+        if (isSelecting != active) {
+            isSelecting = active
+            inputView?.onSelectionStateChanged(active)
+        }
+    }
+
     fun commitText(text: String) {
-        lastSelfCommitMs = android.os.SystemClock.uptimeMillis()
+        val start = minOf(cursorTracker.latest.start, cursorTracker.latest.end)
+        val endPos = start + text.length
+        cursorTracker.predict(endPos, endPos)
         currentInputConnection?.commitText(text, 1)
     }
 
     fun setComposingText(text: String) {
-        lastSelfCommitMs = android.os.SystemClock.uptimeMillis()
+        val start = minOf(cursorTracker.latest.start, cursorTracker.latest.end)
+        val endPos = start + text.length
+        cursorTracker.predict(endPos, endPos)
         currentInputConnection?.setComposingText(text, 1)
     }
 
     fun finishComposingText() {
-        lastSelfCommitMs = android.os.SystemClock.uptimeMillis()
+        cursorTracker.predict(cursorTracker.latest.end, cursorTracker.latest.end)
         currentInputConnection?.finishComposingText()
     }
 
     fun sendBackspaceKey() {
         val ic = currentInputConnection ?: return
+        setTextSelecting(false)
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
+            val pos = minOf(cursorTracker.latest.start, cursorTracker.latest.end)
+            cursorTracker.predict(pos, pos)
             ic.commitText("", 1)
         } else {
+            val next = (cursorTracker.latest.start - 1).coerceAtLeast(0)
+            cursorTracker.predict(next, next)
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
         }
@@ -248,14 +319,19 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     fun sendEnterKey() {
         val ic = currentInputConnection ?: return
         val info = currentInputEditorInfo
+        val inputType = info?.inputType ?: InputType.TYPE_NULL
         val opts = info?.imeOptions ?: 0
-        val action = opts and EditorInfo.IME_MASK_ACTION
-        if ((opts and EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0 &&
-            action != EditorInfo.IME_ACTION_NONE &&
-            action != EditorInfo.IME_ACTION_UNSPECIFIED
-        ) {
-            if (ic.performEditorAction(action)) return
+        if (inputType != InputType.TYPE_NULL && (opts and EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0) {
+            val actionId = info?.actionId ?: 0
+            if (actionId != 0) {
+                if (ic.performEditorAction(actionId)) return
+            }
+            val action = opts and EditorInfo.IME_MASK_ACTION
+            if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                if (ic.performEditorAction(action)) return
+            }
         }
+        cursorTracker.predictOffset(1)
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
     }
@@ -267,10 +343,20 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, KeyEvent.META_CTRL_ON))
     }
 
+    fun sendRedoKey() {
+        val ic = currentInputConnection ?: return
+        val now = android.os.SystemClock.uptimeMillis()
+        val meta = KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON
+        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_Z, 0, meta))
+        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_Z, 0, meta))
+    }
+
     fun moveCursorBy(delta: Int) {
         val ic = currentInputConnection ?: return
         val keyCode = if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         val count = kotlin.math.abs(delta).coerceAtMost(20)
+        val target = (cursorTracker.latest.end + if (delta > 0) count else -count).coerceAtLeast(0)
+        cursorTracker.predict(target, target)
         repeat(count) {
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
@@ -292,11 +378,32 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             TextEditingPanelView.EditAction.RIGHT -> sendNav(KeyEvent.KEYCODE_DPAD_RIGHT)
             TextEditingPanelView.EditAction.HOME -> sendNav(KeyEvent.KEYCODE_MOVE_HOME)
             TextEditingPanelView.EditAction.END -> sendNav(KeyEvent.KEYCODE_MOVE_END)
-            TextEditingPanelView.EditAction.SELECT_TOGGLE -> isSelecting = !isSelecting
-            TextEditingPanelView.EditAction.SELECT_ALL -> ic.performContextMenuAction(android.R.id.selectAll)
-            TextEditingPanelView.EditAction.COPY -> ic.performContextMenuAction(android.R.id.copy)
-            TextEditingPanelView.EditAction.CUT -> ic.performContextMenuAction(android.R.id.cut)
-            TextEditingPanelView.EditAction.PASTE -> ic.performContextMenuAction(android.R.id.paste)
+            TextEditingPanelView.EditAction.SELECT_TOGGLE -> {
+                if (isSelecting) {
+                    // Collapse active selection back to cursor end (matching v0.1 cancelSelection)
+                    val end = cursorTracker.current.end.coerceAtLeast(0)
+                    ic.setSelection(end, end)
+                    setTextSelecting(false)
+                } else {
+                    setTextSelecting(true)
+                }
+            }
+            TextEditingPanelView.EditAction.SELECT_ALL -> {
+                ic.performContextMenuAction(android.R.id.selectAll)
+                setTextSelecting(true)
+            }
+            TextEditingPanelView.EditAction.COPY -> {
+                ic.performContextMenuAction(android.R.id.copy)
+                setTextSelecting(false)
+            }
+            TextEditingPanelView.EditAction.CUT -> {
+                ic.performContextMenuAction(android.R.id.cut)
+                setTextSelecting(false)
+            }
+            TextEditingPanelView.EditAction.PASTE -> {
+                ic.performContextMenuAction(android.R.id.paste)
+                setTextSelecting(false)
+            }
             TextEditingPanelView.EditAction.BACKSPACE -> sendBackspaceKey()
         }
     }

@@ -49,7 +49,7 @@ class PreeditBarView(context: Context) : View(context) {
         bgPaint.color = (0xC7 shl 24) or (baseColor and 0x00FFFFFF)
         textPaint.color = t.keyTextColor
         underlinePaint.color = t.keyTextColor
-        if (typeface != null) textPaint.typeface = typeface
+        textPaint.typeface = typeface ?: Typeface.DEFAULT
         invalidate()
     }
 

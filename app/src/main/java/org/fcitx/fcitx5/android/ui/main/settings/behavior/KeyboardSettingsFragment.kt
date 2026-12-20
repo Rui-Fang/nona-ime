@@ -112,11 +112,6 @@ class KeyboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
 
     private fun showQuickDeployVoiceDialog() {
         val ctx = context ?: return
-        val items = arrayOf(
-            ctx.getString(R.string.voice_download_pass1),
-            ctx.getString(R.string.voice_download_pass2),
-            ctx.getString(R.string.voice_import_downloaded)
-        )
         MaterialAlertDialogBuilder(ctx)
             .setTitle(R.string.voice_quick_deploy_title)
             .setMessage(R.string.voice_quick_deploy_body)
@@ -306,19 +301,8 @@ class KeyboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
                 kb.spaceKeyLongPressBehavior.key,
                 kb.spaceSwipeMoveCursor.key,
                 kb.longPressDelay.key,
-                kb.showLangSwitchKey.key,
-                kb.langSwitchKeyBehavior.key,
+                kb.keepLettersUppercase.key,
                 kb.focusChangeResetKeyboard.key
-            )
-        )
-
-        addGroup(
-            R.string.settings_cat_26key_only,
-            listOf(
-                kb.swipeSymbolDirection.key,
-                kb.expandKeypressArea.key,
-                kb.popupOnKeyPress.key,
-                kb.keepLettersUppercase.key
             )
         )
 
@@ -326,12 +310,7 @@ class KeyboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
             R.string.settings_cat_candidates,
             listOf(
                 kb.candidateFontSize.key,
-                kb.candidateEmojiMode.key,
-                kb.disableCandidateAutoScale.key,
-                kb.horizontalCandidateStyle.key,
-                kb.expandedCandidateStyle.key,
-                kb.expandedCandidateGridSpanCount.key,
-                kb.panelTransitionAnimation.key
+                kb.candidateEmojiMode.key
             )
         )
 
@@ -369,10 +348,6 @@ class KeyboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
             R.string.settings_cat_toolbar_size,
             listOf(
                 TOOLBAR_PREF_KEY,
-                kb.expandToolbarByDefault.key,
-                kb.toolbarNumRowOnPassword.key,
-                kb.showVoiceInputButton.key,
-                kb.inlineSuggestions.key,
                 kb.keyboardHeightPercent.key,
                 kb.keyboardSidePadding.key,
                 kb.keyboardBottomPadding.key

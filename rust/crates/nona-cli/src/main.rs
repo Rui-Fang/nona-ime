@@ -254,7 +254,10 @@ fn cmd_smoke(assets_dir: &Path) {
     );
     session.reset();
 
-    // 4. u-mode Chaizi (uhuohuo -> 炎)
+    // 4. u-mode Chaizi (switch back to 26-key ChineseQwerty; uhuohuo -> 炏/焱)
+    let mut cz_cfg = session.config.clone();
+    cz_cfg.input_mode = InputMode::ChineseQwerty;
+    session.set_config(cz_cfg);
     for ch in "uhuohuo".chars() {
         session.push_char(ch);
     }

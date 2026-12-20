@@ -78,6 +78,12 @@
                 <data android:pathSuffix=".scel" />
                 <data android:pathSuffix=".txt" />
                 <data android:pathSuffix=".zip" />
+                <data android:pathPattern=".*\\.ndict" />
+                <data android:pathPattern=".*\\.yaml" />
+                <data android:pathPattern=".*\\.dict" />
+                <data android:pathPattern=".*\\.scel" />
+                <data android:pathPattern=".*\\.txt" />
+                <data android:pathPattern=".*\\.zip" />
             </intent-filter>
         </activity>
 

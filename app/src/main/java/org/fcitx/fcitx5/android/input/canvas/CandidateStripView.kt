@@ -46,6 +46,7 @@ class CandidateStripView(context: Context) : View(context) {
     private var velocityTracker: VelocityTracker? = null
 
     private val items = ArrayList<DisplayItem>(48)
+    private var rawCandidates: List<EngineCandidate> = emptyList()
     private var contentWidth = 0f
     private var scrollXPos = 0f
     private var pressedIdx = -1
@@ -53,6 +54,8 @@ class CandidateStripView(context: Context) : View(context) {
     private var lastX = 0f
     private var dragging = false
     private var longPressFired = false
+
+    var onOverflowChanged: ((hasOverflow: Boolean, displayedCount: Int) -> Unit)? = null
 
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val commentPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -83,15 +86,19 @@ class CandidateStripView(context: Context) : View(context) {
         commentPaint.textSize = (fontSp * 0.62f) * scaledDensity
         pressPaint.color = t.keyPressHighlightColor
         dividerPaint.color = t.dividerColor
-        if (typeface != null) {
-            textPaint.typeface = typeface
-            commentPaint.typeface = typeface
+        val effectiveTypeface = typeface ?: Typeface.DEFAULT
+        textPaint.typeface = effectiveTypeface
+        commentPaint.typeface = effectiveTypeface
+        if (rawCandidates.isNotEmpty()) {
+            updateCandidates(rawCandidates)
+        } else {
+            recomputeLayout()
+            invalidate()
         }
-        recomputeLayout()
-        invalidate()
     }
 
     fun updateCandidates(raw: List<EngineCandidate>) {
+        rawCandidates = raw
         val emojiMode = AppPrefs.getInstance().keyboard.candidateEmojiMode.getValue()
         val fontSp = AppPrefs.getInstance().keyboard.candidateFontSize.getValue().toFloat()
         textPaint.textSize = fontSp * scaledDensity
@@ -114,7 +121,39 @@ class CandidateStripView(context: Context) : View(context) {
         scrollXPos = 0f
         pressedIdx = -1
         recomputeLayout()
+        notifyOverflow()
         invalidate()
+    }
+
+    fun displayedItemCount(): Int = items.size
+
+    /** Number of fully visible candidates from index 0 in the current bar width (used as expanded dedup offset). */
+    fun visibleFullyFitCount(): Int {
+        if (width <= 0 || items.isEmpty()) return 0
+        var count = 0
+        for (item in items) {
+            if (item.right <= width + 2f * density) {
+                count++
+            } else {
+                break
+            }
+        }
+        return count
+    }
+
+    fun hasOverflow(): Boolean {
+        if (items.isEmpty()) return false
+        if (width <= 0) return items.size > 4
+        return contentWidth > width + 2f * density
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        notifyOverflow()
+    }
+
+    private fun notifyOverflow() {
+        onOverflowChanged?.invoke(hasOverflow(), items.size)
     }
 
     private fun isEmojiCandidate(s: String): Boolean {

@@ -641,6 +641,7 @@
     <string name="enable_t9_mixed_english">T9 Chinese-English mixed candidates</string>
     <string name="enable_english_completion">26-key English word completion</string>
     <string name="enable_user_learning">Personal frequency &amp; bigram learning</string>
+    <string name="engine_group_general">Input &amp; Conversion</string>
     <string name="fuzzy_pinyin_category">Fuzzy Pinyin</string>
     <string name="fuzzy_z_zh">z ↔ zh</string>
     <string name="fuzzy_c_ch">c ↔ ch</string>
@@ -653,6 +654,9 @@
     <string name="fuzzy_in_ing">in ↔ ing</string>
     <string name="fuzzy_ian_iang">ian ↔ iang</string>
     <string name="fuzzy_uan_uang">uan ↔ uang</string>
+    <string name="fuzzy_u_ou">u ↔ ou</string>
+    <string name="fuzzy_ve_ue">ve ↔ ue</string>
+    <string name="fuzzy_v_u">v ↔ u (l/n)</string>
     <string name="voice_lite_unavailable">Offline voice is not bundled in the Lite build</string>
     <string name="external_dicts_title">External Dictionaries (.ndict)</string>
     <string name="external_dicts_summary">Import Rime .dict.yaml / .zip, Sogou .scel, .dict, or TSV</string>

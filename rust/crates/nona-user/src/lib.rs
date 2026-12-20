@@ -241,7 +241,13 @@ impl UserStore {
         }
         self.add_history_sentence_mem(words.clone());
         let joined = words.join(" ");
-        let _ = self.append_wal_line(&format!("L\t{now_ms}\t{joined}"));
+        let py_joined: String = segments
+            .iter()
+            .filter(|(w, _, _)| !w.is_empty() && !w.chars().any(|c| c == '\t' || c == '\n' || c == '\r'))
+            .map(|(_, py, _)| py.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = self.append_wal_line(&format!("L\t{now_ms}\t{joined}\t{py_joined}"));
         self.bump_rev();
     }
 
@@ -275,6 +281,26 @@ impl UserStore {
         }
         self.increment_sentence_counts(&sentence);
         self.history_ring.push_back(sentence);
+    }
+
+    /// Predict next words following `prev` from user bigram history (highest count first).
+    pub fn predict_next_words(&self, prev: &str, limit: usize) -> Vec<String> {
+        if prev.is_empty() || limit == 0 || self.bigram_freq.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: Vec<(&str, u32)> = self
+            .bigram_freq
+            .iter()
+            .filter_map(|((p, next), &cnt)| {
+                if p == prev && next != "</s>" && next != "<s>" && cnt > 0 {
+                    Some((next.as_str(), cnt))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        hits.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        hits.into_iter().take(limit).map(|(w, _)| w.to_string()).collect()
     }
 
     fn increment_sentence_counts(&mut self, sentence: &[String]) {
@@ -885,9 +911,22 @@ impl UserStore {
                     }
                 }
                 Some("L") => {
-                    if let (Some(_ts), Some(s)) = (cols.next(), cols.next()) {
+                    if let (Some(ts), Some(s)) = (cols.next(), cols.next()) {
+                        let py_col = cols.next().unwrap_or("");
                         let words: Vec<String> = s.split(' ').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
+                        let pinyins: Vec<&str> = py_col.split(' ').collect();
+                        let now_ms = ts.parse::<i64>().unwrap_or(0);
                         if !words.is_empty() {
+                            if now_ms > 0 {
+                                for (i, w) in words.iter().enumerate() {
+                                    let py = pinyins.get(i).copied().unwrap_or("");
+                                    let existed = self.unigram_freq.get(w).copied().unwrap_or(0) > 0;
+                                    if !py.is_empty() {
+                                        self.word_pinyin_hint.entry(w.clone()).or_insert_with(|| py.to_string());
+                                    }
+                                    self.record_learning_timestamp(py, w, now_ms, existed);
+                                }
+                            }
                             self.add_history_sentence_mem(words);
                         }
                     }

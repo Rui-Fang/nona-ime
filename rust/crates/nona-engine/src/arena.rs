@@ -107,6 +107,7 @@ struct Column {
 pub struct DecodedPath {
     pub sentence: String,
     pub score: i32,
+    pub end_col: u16,
     pub segments: Vec<DecodedSegment>,
 }
 
@@ -137,6 +138,8 @@ pub struct IncrementalDecoder {
     graph: SegmentGraph,
     /// Cached syllable scratch buffer to avoid per-posting allocations.
     syl_scratch: Vec<SyllableId>,
+    /// Whether the last column in the previous graph contained a tail-prefix or fallback-abbrev edge.
+    last_col_had_tail_edge: bool,
 }
 
 impl IncrementalDecoder {
@@ -158,6 +161,7 @@ impl IncrementalDecoder {
             columns: vec![col0],
             graph: SegmentGraph::default(),
             syl_scratch: Vec::with_capacity(8),
+            last_col_had_tail_edge: false,
         }
     }
 
@@ -194,6 +198,42 @@ impl IncrementalDecoder {
         });
         self.columns.push(col0);
         self.graph = SegmentGraph::default();
+        self.last_col_had_tail_edge = false;
+    }
+
+    /// Rebuild all columns from scratch (used after `forget_candidate`, `fuzzy` change, or partial selection).
+    pub fn rebuild_all(
+        &mut self,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+    ) {
+        self.rebuild_graph(cfg);
+        if self.input.is_empty() {
+            self.columns.truncate(1);
+        } else {
+            self.rebuild_from(1, dicts, lm, user, cfg);
+        }
+    }
+
+    /// Replace input, locks, and initial LM state cleanly (used when advancing/reverting `committed_prefix`).
+    pub fn reset_with_input(
+        &mut self,
+        mode: DecoderMode,
+        bos_state: LmState,
+        prev_word: Option<String>,
+        input: &str,
+        locks: Vec<SyllableLock>,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+    ) {
+        self.reset(mode, bos_state, prev_word);
+        self.input.push_str(input);
+        self.locks = locks;
+        self.rebuild_all(dicts, lm, user, cfg);
     }
 
     /// Push one key character and incrementally extend column `input.len()`.
@@ -208,29 +248,41 @@ impl IncrementalDecoder {
         if self.input.len() >= 96 {
             return;
         }
+        let prev_had_tail = self.last_col_had_tail_edge;
         self.input.push(ch);
         let new_len = self.input.len();
 
-        // In T9 mode when `new_len == cfg.t9_max_abbr_len + 1`, abbreviation eligibility changes
-        // for earlier columns, so rebuild cleanly once at that boundary; otherwise O(1) incremental!
-        let need_full_rebuild = match self.mode {
-            DecoderMode::T9 => {
-                (cfg.t9_allow_abbrev && new_len == cfg.t9_max_abbr_len + 1)
-                    || new_len <= 1
-            }
-            DecoderMode::Qwerty | DecoderMode::Shuangpin(_) => false,
-        };
-
         self.rebuild_graph(cfg);
-        if need_full_rebuild {
-            self.rebuild_from(1, dicts, lm, user, cfg);
-        } else {
-            self.columns.resize_with(new_len + 1, Column::default);
-            self.compute_column(new_len, dicts, lm, user, cfg);
+        match self.mode {
+            DecoderMode::T9 => {
+                // Only rebuild from col 1 on the exact transition where `t9_allow_abbrev` flips ON -> OFF.
+                if cfg.t9_allow_abbrev && new_len == cfg.t9_max_abbr_len + 1 {
+                    self.rebuild_from(1, dicts, lm, user, cfg);
+                } else {
+                    let from = if prev_had_tail && new_len > 1 {
+                        new_len - 1
+                    } else {
+                        new_len
+                    };
+                    self.rebuild_from(from, dicts, lm, user, cfg);
+                }
+            }
+            DecoderMode::Qwerty => {
+                let from = if prev_had_tail && new_len > 1 {
+                    new_len - 1
+                } else {
+                    new_len
+                };
+                self.rebuild_from(from, dicts, lm, user, cfg);
+            }
+            DecoderMode::Shuangpin(_) => {
+                let from = new_len.saturating_sub(1).max(1);
+                self.rebuild_from(from, dicts, lm, user, cfg);
+            }
         }
     }
 
-    /// Pop last character in O(1) by truncating Arena columns (exact forward/backward consistency).
+    /// Pop last character with exact forward/backward consistency (including lock pruning & tail edges).
     pub fn pop_char(
         &mut self,
         dicts: &[&NdictView],
@@ -243,17 +295,51 @@ impl IncrementalDecoder {
         }
         self.input.pop();
         let new_len = self.input.len();
-        self.locks.retain(|lk| (lk.end as usize) <= new_len);
+        let mut min_removed_lock_begin: Option<usize> = None;
+        self.locks.retain(|lk| {
+            if (lk.end as usize) <= new_len {
+                true
+            } else {
+                let b = lk.begin as usize;
+                min_removed_lock_begin = Some(min_removed_lock_begin.map_or(b, |m| m.min(b)));
+                false
+            }
+        });
         self.rebuild_graph(cfg);
 
-        // Handle exact crossing back into `<= t9_max_abbr_len` so backspace matches forward typing 100%!
-        let crossed_abbr_threshold =
-            self.mode == DecoderMode::T9 && cfg.t9_allow_abbrev && new_len == cfg.t9_max_abbr_len;
-        if crossed_abbr_threshold {
+        if new_len == 0 {
             self.columns.truncate(1);
-            self.rebuild_from(1, dicts, lm, user, cfg);
-        } else {
-            self.columns.truncate(new_len + 1);
+            return true;
+        }
+
+        if let Some(lock_b) = min_removed_lock_begin {
+            let from = (lock_b + 1).min(new_len);
+            self.rebuild_from(from, dicts, lm, user, cfg);
+            return true;
+        }
+
+        match self.mode {
+            DecoderMode::T9 => {
+                // Only rebuild from col 1 on the exact transition where `t9_allow_abbrev` flips OFF -> ON.
+                if cfg.t9_allow_abbrev && new_len == cfg.t9_max_abbr_len {
+                    self.rebuild_from(1, dicts, lm, user, cfg);
+                } else {
+                    self.columns.truncate(new_len + 1);
+                    if self.last_col_had_tail_edge {
+                        self.rebuild_from(new_len, dicts, lm, user, cfg);
+                    }
+                }
+            }
+            DecoderMode::Qwerty => {
+                self.columns.truncate(new_len + 1);
+                if self.last_col_had_tail_edge {
+                    self.rebuild_from(new_len, dicts, lm, user, cfg);
+                }
+            }
+            DecoderMode::Shuangpin(_) => {
+                let from = new_len.saturating_sub(1).max(1);
+                self.rebuild_from(from, dicts, lm, user, cfg);
+            }
         }
         true
     }
@@ -308,6 +394,18 @@ impl IncrementalDecoder {
             ),
             DecoderMode::Qwerty => build_qwerty_graph(&self.input, cfg.fuzzy),
             DecoderMode::Shuangpin(scheme) => build_shuangpin_graph(&self.input, scheme, cfg.fuzzy),
+        };
+        let n = self.input.len();
+        self.last_col_had_tail_edge = if n == 0 {
+            false
+        } else {
+            self.graph.edges_ending_at[n].iter().any(|e| {
+                // Tail incomplete-syllable prefix (`end - begin >= 2` with Abbrev kind)
+                // or T9 fallback rescue abbrev when `n > t9_max_abbr_len`
+                e.kind == SegEdgeKind::Abbrev
+                    && ((e.end - e.begin) >= 2
+                        || (self.mode == DecoderMode::T9 && n > cfg.t9_max_abbr_len))
+            })
         };
     }
 
@@ -422,7 +520,12 @@ impl IncrementalDecoder {
                         cursor_pos += 1;
                     }
                     let slen = s.to_pinyin_string().len();
-                    if cursor_pos == lb && cursor_pos + slen == le && s == lk.syllable {
+                    let matches_lock = if lk.syllable.is_abbrev() {
+                        cursor_pos == lb && s.initial() == lk.syllable.initial()
+                    } else {
+                        cursor_pos == lb && cursor_pos + slen == le && s == lk.syllable
+                    };
+                    if matches_lock {
                         matched = true;
                         break;
                     }
@@ -568,8 +671,12 @@ impl IncrementalDecoder {
 
         // 2. Syllable CSR Trie stepping:
         //    - Always used for QWERTY & Shuangpin & fuzzy T9
-        //    - Also used in T9 for abbreviation edges when `input.len() <= t9_max_abbr_len`
-        let use_syl_trie_full = self.mode != DecoderMode::T9 || !cfg.fuzzy.is_empty();
+        //    - Also used in T9 when short abbrev/mixed full+abbrev matching is active or an abbrev lock exists
+        let has_abbrev_lock = self.locks.iter().any(|lk| lk.syllable.is_abbrev());
+        let use_syl_trie_full = self.mode != DecoderMode::T9
+            || !cfg.fuzzy.is_empty()
+            || has_abbrev_lock
+            || (cfg.t9_allow_abbrev && self.input.len() <= cfg.t9_max_abbr_len);
         let edges_here = &self.graph.edges_ending_at[col];
 
         for seg_edge in edges_here {
@@ -593,25 +700,28 @@ impl IncrementalDecoder {
             };
             let edge_span_len = (col - begin) as u8;
             for &(syl, edge_pen) in &seg_edge.syllables {
-                // a) Extend multi-syllable cursors
+                // a) Extend multi-syllable cursors (iterate all matching finals; no 16-child truncation!)
                 for sc in &prev_syls {
                     let dict = dicts[sc.dict_idx as usize];
                     let total_pen = sc.penalty_q1000.saturating_add(edge_pen);
                     if syl.is_abbrev() {
-                        let mut ab_count = 0usize;
+                        // In T9, bound deep multi-abbrev fan-out on non-prefix interior spans
+                        if is_t9_mode && sc.start > 0 && (sc.syl_lens.len() >= 2 || sc.penalty_q1000 <= -750) {
+                            continue;
+                        }
+                        if is_t9_mode && sc.syl_lens.len() >= 4 {
+                            continue;
+                        }
                         dict.step_initial(sc.node_idx, syl.initial() as u8, |nid, _| {
-                            if ab_count < 16 {
-                                let mut lens = sc.syl_lens.clone();
-                                lens.push(edge_span_len);
-                                next_syl_cursors.push(SylCursor {
-                                    start: sc.start,
-                                    dict_idx: sc.dict_idx,
-                                    node_idx: nid,
-                                    penalty_q1000: total_pen,
-                                    syl_lens: lens,
-                                });
-                                ab_count += 1;
-                            }
+                            let mut lens = sc.syl_lens.clone();
+                            lens.push(edge_span_len);
+                            next_syl_cursors.push(SylCursor {
+                                start: sc.start,
+                                dict_idx: sc.dict_idx,
+                                node_idx: nid,
+                                penalty_q1000: total_pen,
+                                syl_lens: lens,
+                            });
                         });
                     } else if let Some(nid) = dict.step_syllable(sc.node_idx, syl) {
                         let mut lens = sc.syl_lens.clone();
@@ -626,23 +736,19 @@ impl IncrementalDecoder {
                     }
                 }
 
-                // b) Start new root cursors at `begin`
+                // b) Start new root cursors at `begin` (iterate all matching finals; no 16-child truncation!)
                 for (di, dict) in dicts.iter().enumerate() {
                     if syl.is_abbrev() {
-                        let mut ab_count = 0usize;
                         dict.step_initial(0, syl.initial() as u8, |nid, _| {
-                            if ab_count < 16 {
-                                let mut lens = SmallVec::new();
-                                lens.push(edge_span_len);
-                                next_syl_cursors.push(SylCursor {
-                                    start: seg_edge.begin,
-                                    dict_idx: di as u16,
-                                    node_idx: nid,
-                                    penalty_q1000: edge_pen,
-                                    syl_lens: lens,
-                                });
-                                ab_count += 1;
-                            }
+                            let mut lens = SmallVec::new();
+                            lens.push(edge_span_len);
+                            next_syl_cursors.push(SylCursor {
+                                start: seg_edge.begin,
+                                dict_idx: di as u16,
+                                node_idx: nid,
+                                penalty_q1000: edge_pen,
+                                syl_lens: lens,
+                            });
                         });
                     } else if let Some(nid) = dict.step_syllable(0, syl) {
                         let mut lens = SmallVec::new();
@@ -706,21 +812,47 @@ impl IncrementalDecoder {
             }
         }
 
-        // Deduplicate & cap `next_syl_cursors` for bounded worst-case latency on stress strings
-        if next_syl_cursors.len() > 192 {
+        // Deduplicate `(start, dict_idx, node_idx)` keeping best penalty so identical trie nodes
+        // are never emitted or stepped multiple times.
+        if next_syl_cursors.len() > 1 {
+            next_syl_cursors.sort_unstable_by(|a, b| {
+                a.start
+                    .cmp(&b.start)
+                    .then_with(|| a.dict_idx.cmp(&b.dict_idx))
+                    .then_with(|| a.node_idx.cmp(&b.node_idx))
+                    .then_with(|| b.penalty_q1000.cmp(&a.penalty_q1000))
+            });
+            next_syl_cursors.dedup_by(|a, b| {
+                a.start == b.start && a.dict_idx == b.dict_idx && a.node_idx == b.node_idx
+            });
+        }
+
+        // For deeper T9 columns (col >= 4), cap cursors before posting emission to guarantee low P99.
+        // For col <= 3 (e.g. `75`, `94`, `644`, `444`), emit postings BEFORE capping so equal-penalty
+        // abbrev cursors (`sh+j` 时间 vs `q+l` 起来) compete fairly by LM unigram score!
+        if is_t9_mode && col >= 4 && next_syl_cursors.len() > 512 {
             next_syl_cursors.sort_unstable_by(|a, b| {
                 b.penalty_q1000
                     .cmp(&a.penalty_q1000)
                     .then_with(|| a.start.cmp(&b.start))
             });
-            next_syl_cursors.truncate(192);
+            next_syl_cursors.truncate(512);
         }
 
+        let t9_exact_already_emitted = is_t9_mode && cfg.fuzzy.is_empty() && !has_abbrev_lock;
         for sc in &next_syl_cursors {
+            // Exact T9 full-syllable words (penalty == 0) were already emitted by Step 1's O(1) T9 digit trie.
+            if t9_exact_already_emitted && sc.penalty_q1000 == 0 {
+                continue;
+            }
             let dict = dicts[sc.dict_idx as usize];
             let mut emitted = 0usize;
             let limit = if sc.penalty_q1000 < -500 {
-                12
+                if dict.is_lm_presorted() {
+                    if is_t9_mode { 2 } else { 4 }
+                } else {
+                    12
+                }
             } else if dict.is_lm_presorted() {
                 cfg.frame_size
             } else {
@@ -740,6 +872,16 @@ impl IncrementalDecoder {
                 emitted += 1;
                 emitted < limit
             });
+        }
+
+        // Cap `next_syl_cursors` carried forward to subsequent columns for bounded worst-case latency
+        if next_syl_cursors.len() > 384 {
+            next_syl_cursors.sort_unstable_by(|a, b| {
+                b.penalty_q1000
+                    .cmp(&a.penalty_q1000)
+                    .then_with(|| a.start.cmp(&b.start))
+            });
+            next_syl_cursors.truncate(384);
         }
 
         // 3. Truncate each `(start -> col)` frame to top `cfg.frame_size` by `unigram + dict_cost`
@@ -765,15 +907,24 @@ impl IncrementalDecoder {
             }
             for (bi, pnode) in prev_beam.iter().enumerate() {
                 let (lm_p, next_state) = lm.score(pnode.lm_state, edge.word_id);
-                let prev_word_str = if prev_col == 0 {
-                    self.prefix_prev_word.as_deref()
-                } else {
-                    let prev_e = pnode.edge_idx;
-                    if prev_e != u16::MAX {
-                        Some(self.columns[prev_col].edges[prev_e as usize].word.as_str())
-                    } else {
-                        None
+                // Walk past separator hops (`edge_idx == u16::MAX`) to preserve bigram boost across `'` / T9 `1`
+                let prev_word_str = {
+                    let mut c = prev_col;
+                    let mut b_idx = bi;
+                    let mut found = None;
+                    while c > 0 {
+                        let node = &self.columns[c].beam[b_idx];
+                        if node.edge_idx != u16::MAX {
+                            found = Some(self.columns[c].edges[node.edge_idx as usize].word.as_str());
+                            break;
+                        }
+                        if node.prev_col as usize >= c {
+                            break;
+                        }
+                        c = node.prev_col as usize;
+                        b_idx = node.prev_beam_idx as usize;
                     }
+                    found.or_else(|| self.prefix_prev_word.as_deref())
                 };
                 let user_boost = user.score_boost_q1000(lm, prev_word_str, &edge.word);
                 let total = pnode.score + lm_p + edge.dict_cost_q1000 + user_boost;
@@ -896,6 +1047,7 @@ impl IncrementalDecoder {
                     results.push(DecodedPath {
                         sentence,
                         score: node.f_score,
+                        end_col: end_col as u16,
                         segments: segs,
                     });
                     if results.len() >= max_k {
@@ -1055,7 +1207,33 @@ impl IncrementalDecoder {
                 }
             }
 
-            // 3. Fallback to initial abbreviations if no full syllable starts at `frontier` (e.g. `4426` -> `h`/`g`)
+            // 3. If no full syllable starts at `frontier`, offer tail incomplete-syllable prefixes (len >= 2)
+            // before falling back to single-digit initial abbreviations (matching v0.1 libime).
+            if opts.is_empty() {
+                let mut barrier = self.input.len();
+                for lk in &self.locks {
+                    if (lk.begin as usize) > frontier && (lk.begin as usize) < barrier {
+                        barrier = lk.begin as usize;
+                    }
+                }
+                let bytes = self.input.as_bytes();
+                for i in frontier..barrier {
+                    if bytes[i] == b'\'' || bytes[i] == b'1' {
+                        barrier = i;
+                        break;
+                    }
+                }
+                let rem_len = barrier.saturating_sub(frontier);
+                if (2..=5).contains(&rem_len) {
+                    let tail_slice = &self.input[frontier..barrier];
+                    for &ps in nona_pinyin::t9::t9_prefix_syllables(tail_slice).iter().take(12) {
+                        if seen.insert((frontier as u16, barrier as u16, ps)) {
+                            opts.push((frontier as u16, barrier as u16, ps, ps.to_pinyin_string()));
+                        }
+                    }
+                }
+            }
+
             if opts.is_empty() {
                 let mut abbrevs: Vec<&nona_pinyin::SegEdge> = edges
                     .iter()
@@ -1070,7 +1248,7 @@ impl IncrementalDecoder {
                     let target_ini = psyl.initial();
                     for e in &abbrevs {
                         for &(syl, _) in &e.syllables {
-                            if syl.initial() == target_ini {
+                            if syl.is_abbrev() && syl.initial() == target_ini {
                                 let label = syl.to_pinyin_string();
                                 if !label.is_empty() && seen.insert((e.begin, e.end, syl)) {
                                     opts.push((e.begin, e.end, syl, label));
@@ -1081,9 +1259,11 @@ impl IncrementalDecoder {
                 }
                 for e in abbrevs {
                     for &(syl, _) in &e.syllables {
-                        let label = syl.to_pinyin_string();
-                        if !label.is_empty() && seen.insert((e.begin, e.end, syl)) {
-                            opts.push((e.begin, e.end, syl, label));
+                        if syl.is_abbrev() {
+                            let label = syl.to_pinyin_string();
+                            if !label.is_empty() && seen.insert((e.begin, e.end, syl)) {
+                                opts.push((e.begin, e.end, syl, label));
+                            }
                         }
                     }
                 }

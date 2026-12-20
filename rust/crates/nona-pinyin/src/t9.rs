@@ -52,6 +52,12 @@ fn tables() -> &'static T9Tables {
         let mut initial_abbrev: FxHashMap<String, Vec<SyllableId>> = FxHashMap::default();
 
         for &syl_str in VALID_SYLLABLES {
+            // Match v0.1 libime: exclude rare nasal interjections (`m`, `n`, `ng`, `hm`, `hng`) from T9 exact syllables
+            // so `6` offers `o` rather than locking `Final::M`/`Final::N`, `64` doesn't pollute with `ng`,
+            // and `46` doesn't suppress `g`/`h` initial fallback.
+            if matches!(syl_str, "m" | "n" | "ng" | "hm" | "hng") {
+                continue;
+            }
             let Some(id) = SyllableId::parse(syl_str) else { continue };
             let digits = pinyin_to_t9_digits(syl_str);
             if digits.is_empty() {
@@ -74,9 +80,18 @@ fn tables() -> &'static T9Tables {
             let d = pinyin_to_t9_digits(ini.as_str());
             if !d.is_empty() {
                 let id = SyllableId::new(ini, Final::Zero);
-                let vec = initial_abbrev.entry(d).or_default();
+                let vec = initial_abbrev.entry(d.clone()).or_default();
                 if !vec.contains(&id) {
                     vec.push(id);
+                }
+                // Match v0.1 libime: also map `zh`/`ch`/`sh` under single digits `"9"`/`"2"`/`"7"`
+                // so 1-key-per-char T9 abbreviations (e.g. `94`->中国, `75`->时间, `23`->吃饭) work!
+                if d.len() == 2 {
+                    let first = d[..1].to_string();
+                    let v1 = initial_abbrev.entry(first).or_default();
+                    if !v1.contains(&id) {
+                        v1.push(id);
+                    }
                 }
             }
         }

@@ -641,6 +641,7 @@
     <string name="enable_t9_mixed_english">九键中英混输候选</string>
     <string name="enable_english_completion">26 键英文单词补全</string>
     <string name="enable_user_learning">本地词频与上下文自学习</string>
+    <string name="engine_group_general">输入与简繁转换</string>
     <string name="fuzzy_pinyin_category">模糊音</string>
     <string name="fuzzy_z_zh">z ↔ zh</string>
     <string name="fuzzy_c_ch">c ↔ ch</string>
@@ -653,6 +654,9 @@
     <string name="fuzzy_in_ing">in ↔ ing</string>
     <string name="fuzzy_ian_iang">ian ↔ iang</string>
     <string name="fuzzy_uan_uang">uan ↔ uang</string>
+    <string name="fuzzy_u_ou">u ↔ ou</string>
+    <string name="fuzzy_ve_ue">ve ↔ ue</string>
+    <string name="fuzzy_v_u">v ↔ u（l/n）</string>
     <string name="voice_lite_unavailable">当前精简版未内置离线语音引擎</string>
     <string name="external_dicts_title">外挂词库管理（.ndict）</string>
     <string name="external_dicts_summary">端侧导入 Rime .dict.yaml / .zip、搜狗 .scel、.dict 或 TSV</string>

@@ -127,7 +127,6 @@ class ThemeSettingsFragment : ManagedPreferenceFragment(ThemeManager.prefs) {
             listOf(
                 tp.keyBorder.key,
                 tp.keyBorderStroke.key,
-                tp.keyRippleEffect.key,
                 tp.keyRadius.key,
                 tp.keyHorizontalMargin.key,
                 tp.keyVerticalMargin.key
@@ -137,7 +136,6 @@ class ThemeSettingsFragment : ManagedPreferenceFragment(ThemeManager.prefs) {
         addGroup(
             R.string.theme_group_other,
             listOf(
-                tp.punctuationPosition.key,
                 tp.textEditingButtonRadius.key,
                 tp.clipboardEntryRadius.key,
                 tp.navbarBackground.key

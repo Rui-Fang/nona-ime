@@ -1,7 +1,9 @@
 package org.fcitx.fcitx5.android.input.canvas
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.text.TextUtils
 import android.view.Gravity
 import android.widget.ImageView
@@ -36,7 +38,7 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
         TOGGLE_T9_MIXED,
         TOOLBAR_SETTINGS,
         EMOJI,
-        NUMBER_PAD,
+        SWITCH_IME,
         MORE_SETTINGS
     }
 
@@ -62,7 +64,11 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
 
     fun applyThemeAndRefresh(t: Theme) {
         theme = t
-        setBackgroundColor(t.keyboardColor)
+        if (t is Theme.Custom) {
+            background = null
+        } else {
+            setBackgroundColor(t.keyboardColor)
+        }
         rebuildGrid()
     }
 
@@ -89,7 +95,7 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
         val mixedOn = prefs.engine.enableT9MixedEnglish.getValue()
 
         val tiles = listOf(
-            TileSpec(ActionId.CYCLE_LAYOUT, R.drawable.ic_baseline_keyboard_24, layoutLabel, true),
+            TileSpec(ActionId.CYCLE_LAYOUT, R.drawable.ic_baseline_keyboard_24, layoutLabel, false),
             TileSpec(
                 ActionId.CYCLE_OPENCC,
                 if (occMode.isTraditional) R.drawable.ic_fcitx_status_chttrans_trad else R.drawable.ic_fcitx_status_chttrans_simp,
@@ -107,7 +113,7 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
             TileSpec(ActionId.TOGGLE_T9_MIXED, R.drawable.ic_baseline_language_24, "中英混输", mixedOn),
             TileSpec(ActionId.TOOLBAR_SETTINGS, R.drawable.ic_baseline_tune_24, "工具栏"),
             TileSpec(ActionId.EMOJI, R.drawable.ic_baseline_tag_faces_24, "符号表情"),
-            TileSpec(ActionId.NUMBER_PAD, R.drawable.ic_number_pad, "数字键盘"),
+            TileSpec(ActionId.SWITCH_IME, R.drawable.ic_baseline_language_24, "切换输入法"),
             TileSpec(ActionId.MORE_SETTINGS, R.drawable.ic_baseline_settings_24, "更多设置")
         )
 
@@ -122,11 +128,12 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
                     orientation = VERTICAL
                     gravity = Gravity.CENTER
                     setPadding(dp(2), dp(6), dp(2), dp(6))
-                    background = GradientDrawable().apply {
+                    val card = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
                         cornerRadius = dp(8).toFloat()
                         setColor(if (spec.active) theme.altKeyBackgroundColor else theme.keyBackgroundColor)
                     }
+                    background = RippleDrawable(ColorStateList.valueOf(theme.keyPressHighlightColor), card, card)
                     setOnClickListener {
                         InputFeedbacks.hapticFeedback(this)
                         listener?.onQuickAction(spec.id)

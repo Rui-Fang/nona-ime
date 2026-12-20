@@ -724,23 +724,44 @@ impl NonaSession {
         }
         if let Some(best) = nbest.first() {
             let locks = self.decoder.locks();
+            let bytes = input.as_bytes();
+            let is_shuangpin = self.config.input_mode == InputMode::ChineseShuangpin;
+            let is_t9 = self.config.input_mode == InputMode::ChineseT9;
             let mut covered_end = frontier;
             for seg in &best.segments {
                 if (seg.start as usize) < frontier {
                     continue;
                 }
-                let seg_start = seg.start as usize;
-                let mut cur_byte = seg_start;
-                for &syl in &seg.syllables {
-                    let s_str = syl.to_pinyin_string();
-                    let next_byte = cur_byte + s_str.len();
+                let mut cur_byte = seg.start as usize;
+                for (si, &syl) in seg.syllables.iter().enumerate() {
+                    while cur_byte < seg.end as usize
+                        && (bytes[cur_byte] == b'\'' || (is_t9 && bytes[cur_byte] == b'1'))
+                    {
+                        cur_byte += 1;
+                    }
+                    let raw_py = syl.to_pinyin_string();
+                    let consumed = seg
+                        .syl_lens
+                        .get(si)
+                        .copied()
+                        .map(|v| v as usize)
+                        .unwrap_or(raw_py.len());
+                    let display = if is_shuangpin {
+                        raw_py
+                    } else {
+                        let clamp = raw_py.len().min(consumed);
+                        raw_py[..clamp].to_string()
+                    };
+                    let next_byte = (cur_byte + consumed).min(seg.end as usize);
                     let is_locked = locks
                         .iter()
                         .any(|lk| lk.begin as usize == cur_byte && lk.end as usize == next_byte);
-                    self.preedit_spans.push(PreeditSpan {
-                        text: s_str,
-                        locked: is_locked,
-                    });
+                    if !display.is_empty() {
+                        self.preedit_spans.push(PreeditSpan {
+                            text: display,
+                            locked: is_locked,
+                        });
+                    }
                     cur_byte = next_byte;
                 }
                 covered_end = covered_end.max(seg.end as usize);
@@ -887,16 +908,57 @@ impl NonaSession {
             }
         }
 
-        // 7. Left-panel T9 syllable options starting at first unlocked frontier
+        // 7. Left-panel T9 syllable options starting at first unlocked frontier (skipping separators)
         if self.config.input_mode == InputMode::ChineseT9 {
-            let lock_frontier = self
+            let bytes = input.as_bytes();
+            let mut lock_frontier = self
                 .decoder
                 .locks()
                 .last()
                 .map(|lk| lk.end as usize)
                 .unwrap_or(0)
                 .max(frontier);
-            for (begin, end, syl, label) in self.decoder.t9_options_at(lock_frontier) {
+            while lock_frontier < bytes.len()
+                && (bytes[lock_frontier] == b'\'' || bytes[lock_frontier] == b'1')
+            {
+                lock_frontier += 1;
+            }
+            // Prioritize syllables used at `lock_frontier` by top decoded candidates (matching v0.1 libime)
+            let mut priority_syls: Vec<(u16, u16, SyllableId)> = Vec::new();
+            for path in &nbest {
+                for seg in &path.segments {
+                    if (seg.end as usize) <= lock_frontier {
+                        continue;
+                    }
+                    let mut cur = seg.start as usize;
+                    for (si, &syl) in seg.syllables.iter().enumerate() {
+                        while cur < seg.end as usize
+                            && (bytes[cur] == b'\'' || bytes[cur] == b'1')
+                        {
+                            cur += 1;
+                        }
+                        let consumed = seg
+                            .syl_lens
+                            .get(si)
+                            .copied()
+                            .map(|v| v as usize)
+                            .unwrap_or_else(|| syl.to_pinyin_string().len());
+                        let next = (cur + consumed).min(seg.end as usize);
+                        if cur == lock_frontier && next > cur {
+                            priority_syls.push((cur as u16, next as u16, syl));
+                            break;
+                        }
+                        cur = next;
+                        if cur > lock_frontier {
+                            break;
+                        }
+                    }
+                    if (seg.start as usize) >= lock_frontier {
+                        break;
+                    }
+                }
+            }
+            for (begin, end, syl, label) in self.decoder.t9_options_at(lock_frontier, &priority_syls) {
                 self.t9_options.push(T9SideOption {
                     begin,
                     end,

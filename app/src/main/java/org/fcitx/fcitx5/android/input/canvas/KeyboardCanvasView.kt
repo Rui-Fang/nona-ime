@@ -698,8 +698,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
     }
 
     private fun railContentTopOffset(itemCount: Int, contentH: Float): Float {
-        val totalH = itemCount * railRowHeight
-        return if (totalH < contentH) (contentH - totalH) * 0.5f else 0f
+        // Always stack rail items strictly from top to bottom (matching expanded rail and v0.1 T9SidePanelView)
+        return 0f
     }
 
     private fun maxRailScroll(): Float {
@@ -765,7 +765,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
         canvas.clipRect(rRect)
         val isSyllableMode = t9Options.isNotEmpty() && layoutKind == LayoutKind.T9_ZH
         railTextPaint.textSize = (if (isSyllableMode) 15.5f else 17.5f) * scaledDensity
-        railTextPaint.color = theme.altKeyTextColor
+        railTextPaint.color = if (isSyllableMode) theme.keyTextColor else theme.altKeyTextColor
         val fm = railTextPaint.fontMetrics
         val fontCenterOffset = -(fm.ascent + fm.descent) * 0.5f
 

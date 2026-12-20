@@ -49,21 +49,34 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
     private var currentCandidates: List<DisplayCandidate> = emptyList()
     private var currentT9Options: List<T9SyllableOption> = emptyList()
 
-    private class SylHolder(val tv: TextView) : RecyclerView.ViewHolder(tv)
+    private class SylHolder(val root: LinearLayout, val tv: TextView, val divider: View) :
+        RecyclerView.ViewHolder(root)
 
     private val syllableAdapter = object : RecyclerView.Adapter<SylHolder>() {
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SylHolder {
+            val container = LinearLayout(parent.context).apply {
+                orientation = VERTICAL
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(40)
+                )
+            }
             val tv = TextView(parent.context).apply {
                 gravity = Gravity.CENTER
                 textSize = 15.5f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                layoutParams = RecyclerView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(42)
-                )
             }
-            return SylHolder(tv)
+            val div = View(parent.context)
+            container.addView(tv, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+            container.addView(
+                div,
+                LayoutParams(LayoutParams.MATCH_PARENT, dp(1)).apply {
+                    leftMargin = dp(8)
+                    rightMargin = dp(8)
+                }
+            )
+            return SylHolder(container, tv, div)
         }
 
         override fun getItemCount(): Int = currentT9Options.size
@@ -73,10 +86,12 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
             holder.tv.text = opt.label
             customTypeface?.let { holder.tv.typeface = it }
             theme?.let { t ->
-                holder.tv.setTextColor(t.altKeyTextColor)
+                holder.tv.setTextColor(t.keyTextColor)
+                holder.divider.setBackgroundColor(t.dividerColor)
             }
-            holder.tv.setOnClickListener {
-                InputFeedbacks.hapticFeedback(holder.tv)
+            holder.divider.visibility = if (position < currentT9Options.lastIndex) VISIBLE else INVISIBLE
+            holder.root.setOnClickListener {
+                InputFeedbacks.hapticFeedback(holder.root)
                 listener?.onT9SyllableClick(opt)
             }
         }
@@ -189,12 +204,16 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         }
 
         val showRail = t9Options.isNotEmpty()
+        val optionsChanged = currentT9Options != t9Options
         currentT9Options = t9Options
         syllableRailView.visibility = if (showRail) VISIBLE else GONE
         railDivider.visibility = if (showRail) VISIBLE else GONE
         (recyclerView.layoutParams as LayoutParams).weight = if (showRail) 0.835f else 1f
         syllableRailView.requestLayout()
         syllableAdapter.notifyDataSetChanged()
+        if (showRail && optionsChanged) {
+            syllableRailView.scrollToPosition(0)
+        }
 
         val primary = ArrayList<DisplayCandidate>(candidates.size)
         val demoted = ArrayList<DisplayCandidate>()

@@ -99,11 +99,12 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         super.onComputeInsets(outInsets)
         val view = inputView ?: return
         if (view.height <= 0) return
-        val topBarTop = view.topBarTopInWindow()
-        val preeditTop = view.preeditTopInWindow()
-        // Keep host app content anchored to topBar so the floating 26dp preedit bar never causes host-app layout jumps.
-        outInsets.contentTopInsets = topBarTop
-        outInsets.visibleTopInsets = preeditTop
+        val keyboardTop = view.keyboardTopInWindow()
+        // Match v0.1: anchor content & touchable insets to the keyboard container top so
+        // the translucent left-docked preedit tab floats cleanly over the host app without layout jumps
+        // and taps to the right of the tab pass straight through to the host app.
+        outInsets.contentTopInsets = keyboardTop
+        outInsets.visibleTopInsets = keyboardTop
         outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_VISIBLE
     }
 

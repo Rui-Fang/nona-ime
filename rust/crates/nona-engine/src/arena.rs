@@ -51,12 +51,13 @@ struct T9Cursor {
 }
 
 /// Active cursor inside one mounted `.ndict`'s 16-bit syllable CSR trie.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct SylCursor {
     start: u16,
     dict_idx: u16,
     node_idx: u32,
     penalty_q1000: i16,
+    syl_lens: SmallVec<[u8; 6]>,
 }
 
 /// Active multi-syllable cursor inside `UserStore` for QWERTY, Shuangpin, and fuzzy-T9.
@@ -64,6 +65,7 @@ struct SylCursor {
 struct UserSylCursor {
     start: u16,
     syls: SmallVec<[SyllableId; 6]>,
+    syl_lens: SmallVec<[u8; 6]>,
     penalty_q1000: i16,
 }
 
@@ -77,6 +79,9 @@ pub struct WordEdge {
     pub dict_cost_q1000: i32,
     pub is_user_word: bool,
     pub syllables: SmallVec<[SyllableId; 6]>,
+    /// Exact input byte length consumed by each syllable (excluding inline separators),
+    /// used to prevent abbreviated syllables from auto-completing un-typed letters in preedit.
+    pub syl_lens: SmallVec<[u8; 6]>,
 }
 
 /// A beam hypothesis ending at column `pos`.
@@ -111,6 +116,7 @@ pub struct DecodedSegment {
     pub end: u16,
     pub word: String,
     pub syllables: SmallVec<[SyllableId; 6]>,
+    pub syl_lens: SmallVec<[u8; 6]>,
     pub is_user_word: bool,
 }
 
@@ -362,6 +368,37 @@ impl IncrementalDecoder {
         let locks = &self.locks;
         let is_t9_mode = self.mode == DecoderMode::T9;
         let check_locks = |start: usize, end: usize, syls: &[SyllableId]| -> bool {
+            // Ensure any inline separator (`'` or T9 `1`) inside `[start..end]` falls strictly
+            // on a syllable boundary rather than inside a single syllable (e.g. `94126` must match `xi'an`, not `xiao`).
+            let has_sep = bytes[start..end]
+                .iter()
+                .any(|&b| b == b'\'' || (is_t9_mode && b == b'1'));
+            if has_sep {
+                let mut pos = start;
+                for &s in syls {
+                    while pos < end && (bytes[pos] == b'\'' || (is_t9_mode && bytes[pos] == b'1')) {
+                        pos += 1;
+                    }
+                    let slen = s.to_pinyin_string().len();
+                    if pos + slen > end {
+                        return false;
+                    }
+                    // No separator may appear inside a single syllable's span
+                    if bytes[pos..pos + slen]
+                        .iter()
+                        .any(|&b| b == b'\'' || (is_t9_mode && b == b'1'))
+                    {
+                        return false;
+                    }
+                    pos += slen;
+                }
+                while pos < end && (bytes[pos] == b'\'' || (is_t9_mode && bytes[pos] == b'1')) {
+                    pos += 1;
+                }
+                if pos != end {
+                    return false;
+                }
+            }
             if locks.is_empty() {
                 return true;
             }
@@ -405,7 +442,8 @@ impl IncrementalDecoder {
                                   word: &str,
                                   dict_cost_q1000: i32,
                                   is_user_word: bool,
-                                  syls: SmallVec<[SyllableId; 6]>| {
+                                  syls: SmallVec<[SyllableId; 6]>,
+                                  syl_lens: SmallVec<[u8; 6]>| {
             let word_id = lm.word_id_or_unk(word);
             let uni = lm.unigram_score(word_id);
             let rank_score = uni + dict_cost_q1000;
@@ -415,6 +453,7 @@ impl IncrementalDecoder {
                     existing.0 = rank_score;
                     existing.1.dict_cost_q1000 = dict_cost_q1000;
                     existing.1.syllables = syls;
+                    existing.1.syl_lens = syl_lens;
                 }
             } else {
                 bucket.push((
@@ -427,6 +466,7 @@ impl IncrementalDecoder {
                         dict_cost_q1000,
                         is_user_word,
                         syllables: syls,
+                        syl_lens,
                     },
                 ));
             }
@@ -480,7 +520,11 @@ impl IncrementalDecoder {
                     if check_locks(c.start as usize, col, &self.syl_scratch) {
                         let syls: SmallVec<[SyllableId; 6]> =
                             self.syl_scratch.iter().copied().collect();
-                        push_candidate(c.start, entry.word, entry.cost_q1000 as i32, false, syls);
+                        let lens: SmallVec<[u8; 6]> = syls
+                            .iter()
+                            .map(|s| s.to_pinyin_string().len() as u8)
+                            .collect();
+                        push_candidate(c.start, entry.word, entry.cost_q1000 as i32, false, syls, lens);
                         emitted += 1;
                     }
                     emitted < max_per_cursor
@@ -511,7 +555,11 @@ impl IncrementalDecoder {
                     for (syls, word) in user.lookup_user_t9(&stripped) {
                         if check_locks(start, col, syls) {
                             let sv: SmallVec<[SyllableId; 6]> = syls.iter().copied().collect();
-                            push_candidate(start as u16, word, 0, true, sv);
+                            let lens: SmallVec<[u8; 6]> = sv
+                                .iter()
+                                .map(|s| s.to_pinyin_string().len() as u8)
+                                .collect();
+                            push_candidate(start as u16, word, 0, true, sv, lens);
                         }
                     }
                 }
@@ -543,6 +591,7 @@ impl IncrementalDecoder {
             } else {
                 Vec::new()
             };
+            let edge_span_len = (col - begin) as u8;
             for &(syl, edge_pen) in &seg_edge.syllables {
                 // a) Extend multi-syllable cursors
                 for sc in &prev_syls {
@@ -552,21 +601,27 @@ impl IncrementalDecoder {
                         let mut ab_count = 0usize;
                         dict.step_initial(sc.node_idx, syl.initial() as u8, |nid, _| {
                             if ab_count < 16 {
+                                let mut lens = sc.syl_lens.clone();
+                                lens.push(edge_span_len);
                                 next_syl_cursors.push(SylCursor {
                                     start: sc.start,
                                     dict_idx: sc.dict_idx,
                                     node_idx: nid,
                                     penalty_q1000: total_pen,
+                                    syl_lens: lens,
                                 });
                                 ab_count += 1;
                             }
                         });
                     } else if let Some(nid) = dict.step_syllable(sc.node_idx, syl) {
+                        let mut lens = sc.syl_lens.clone();
+                        lens.push(edge_span_len);
                         next_syl_cursors.push(SylCursor {
                             start: sc.start,
                             dict_idx: sc.dict_idx,
                             node_idx: nid,
                             penalty_q1000: total_pen,
+                            syl_lens: lens,
                         });
                     }
                 }
@@ -577,21 +632,27 @@ impl IncrementalDecoder {
                         let mut ab_count = 0usize;
                         dict.step_initial(0, syl.initial() as u8, |nid, _| {
                             if ab_count < 16 {
+                                let mut lens = SmallVec::new();
+                                lens.push(edge_span_len);
                                 next_syl_cursors.push(SylCursor {
                                     start: seg_edge.begin,
                                     dict_idx: di as u16,
                                     node_idx: nid,
                                     penalty_q1000: edge_pen,
+                                    syl_lens: lens,
                                 });
                                 ab_count += 1;
                             }
                         });
                     } else if let Some(nid) = dict.step_syllable(0, syl) {
+                        let mut lens = SmallVec::new();
+                        lens.push(edge_span_len);
                         next_syl_cursors.push(SylCursor {
                             start: seg_edge.begin,
                             dict_idx: di as u16,
                             node_idx: nid,
                             penalty_q1000: edge_pen,
+                            syl_lens: lens,
                         });
                     }
                 }
@@ -604,12 +665,22 @@ impl IncrementalDecoder {
                             extended.push(syl);
                             if user.has_user_syllable_prefix(&extended) {
                                 let total_pen = usc.penalty_q1000.saturating_add(edge_pen);
+                                let mut ext_lens = usc.syl_lens.clone();
+                                ext_lens.push(edge_span_len);
                                 for w in user.lookup_user_syllables(&extended) {
-                                    push_candidate(usc.start, w, total_pen as i32, true, extended.clone());
+                                    push_candidate(
+                                        usc.start,
+                                        w,
+                                        total_pen as i32,
+                                        true,
+                                        extended.clone(),
+                                        ext_lens.clone(),
+                                    );
                                 }
                                 next_user_syl_cursors.push(UserSylCursor {
                                     start: usc.start,
                                     syls: extended,
+                                    syl_lens: ext_lens,
                                     penalty_q1000: total_pen,
                                 });
                             }
@@ -619,12 +690,15 @@ impl IncrementalDecoder {
                     if user.has_user_syllable_prefix(&single) {
                         let mut sv: SmallVec<[SyllableId; 6]> = SmallVec::new();
                         sv.push(syl);
+                        let mut sl: SmallVec<[u8; 6]> = SmallVec::new();
+                        sl.push(edge_span_len);
                         for w in user.lookup_user_syllables(&single) {
-                            push_candidate(seg_edge.begin, w, edge_pen as i32, true, sv.clone());
+                            push_candidate(seg_edge.begin, w, edge_pen as i32, true, sv.clone(), sl.clone());
                         }
                         next_user_syl_cursors.push(UserSylCursor {
                             start: seg_edge.begin,
                             syls: sv,
+                            syl_lens: sl,
                             penalty_q1000: edge_pen,
                         });
                     }
@@ -661,6 +735,7 @@ impl IncrementalDecoder {
                     entry.cost_q1000 as i32 + sc.penalty_q1000 as i32,
                     false,
                     sv,
+                    sc.syl_lens.clone(),
                 );
                 emitted += 1;
                 emitted < limit
@@ -813,6 +888,7 @@ impl IncrementalDecoder {
                         end: edge.end,
                         word: edge.word.clone(),
                         syllables: edge.syllables.clone(),
+                        syl_lens: edge.syl_lens.clone(),
                         is_user_word: edge.is_user_word,
                     });
                 }
@@ -931,35 +1007,78 @@ impl IncrementalDecoder {
     }
 
     /// Collect left-panel T9 syllable options starting at `frontier` (after locked spans).
-    /// Includes full syllables first, falling back to initial abbreviations (e.g. `g`, `h` for `4426`)
-    /// so the left T9 rail remains usable during abbreviated T9 input as well.
-    pub fn t9_options_at(&self, frontier: usize) -> Vec<(u16, u16, SyllableId, String)> {
+    /// Prioritizes exact syllables actually used at `frontier` by top decoded candidates (matching v0.1 `libime`),
+    /// then remaining exact complete syllables (longest first, excluding fuzzy expansions from other digits),
+    /// and falls back to initial abbreviations (`g`, `h`) only if no full syllable starts at `frontier`.
+    pub fn t9_options_at(
+        &self,
+        frontier: usize,
+        priority_syls: &[(u16, u16, SyllableId)],
+    ) -> Vec<(u16, u16, SyllableId, String)> {
         if self.mode != DecoderMode::T9 || frontier >= self.input.len() {
             return Vec::new();
         }
         let mut seen = FxHashSet::default();
         let mut opts = Vec::new();
         if let Some(edges) = self.graph.edges_starting_at.get(frontier) {
-            // Prefer longer full syllables first
+            // Collect exact (non-fuzzy, pen == 0) full syllables available at `frontier`
+            let mut valid_full: FxHashSet<(u16, u16, SyllableId)> = FxHashSet::default();
             let mut sorted: Vec<&nona_pinyin::SegEdge> = edges
                 .iter()
                 .filter(|e| e.kind == SegEdgeKind::Full || e.kind == SegEdgeKind::Locked)
                 .collect();
             sorted.sort_by(|a, b| b.end.cmp(&a.end));
+            for e in &sorted {
+                for &(syl, pen) in &e.syllables {
+                    if pen == 0 && !syl.is_abbrev() {
+                        valid_full.insert((e.begin, e.end, syl));
+                    }
+                }
+            }
+
+            // 1. Prioritize exact full syllables used at `frontier` by top decoded candidates
+            for &(b, e, syl) in priority_syls {
+                if b as usize == frontier
+                    && valid_full.contains(&(b, e, syl))
+                    && seen.insert((b, e, syl))
+                {
+                    opts.push((b, e, syl, syl.to_pinyin_string()));
+                }
+            }
+
+            // 2. Append remaining exact full syllables (longest span first)
             for e in sorted {
-                for &(syl, _) in &e.syllables {
-                    if !syl.is_abbrev() && seen.insert((e.begin, e.end, syl)) {
+                for &(syl, pen) in &e.syllables {
+                    if pen == 0 && !syl.is_abbrev() && seen.insert((e.begin, e.end, syl)) {
                         opts.push((e.begin, e.end, syl, syl.to_pinyin_string()));
                     }
                 }
             }
-            // Fallback to initial abbreviations if no full syllable starts at `frontier` (e.g. `4426` -> `g`/`h`)
+
+            // 3. Fallback to initial abbreviations if no full syllable starts at `frontier` (e.g. `4426` -> `h`/`g`)
             if opts.is_empty() {
                 let mut abbrevs: Vec<&nona_pinyin::SegEdge> = edges
                     .iter()
                     .filter(|e| e.kind == SegEdgeKind::Abbrev)
                     .collect();
                 abbrevs.sort_by(|a, b| b.end.cmp(&a.end));
+                // Prioritize initials used at `frontier` by top decoded candidates
+                for &(b, _, psyl) in priority_syls {
+                    if b as usize != frontier {
+                        continue;
+                    }
+                    let target_ini = psyl.initial();
+                    for e in &abbrevs {
+                        for &(syl, _) in &e.syllables {
+                            if syl.initial() == target_ini {
+                                let label = syl.to_pinyin_string();
+                                if !label.is_empty() && seen.insert((e.begin, e.end, syl)) {
+                                    opts.push((e.begin, e.end, syl, label));
+                                }
+                            }
+                        }
+                    }
+                }
                 for e in abbrevs {
                     for &(syl, _) in &e.syllables {
                         let label = syl.to_pinyin_string();

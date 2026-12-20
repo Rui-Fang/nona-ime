@@ -104,13 +104,19 @@ class InputView(
     private var voiceLoadJob: Job? = null
     private var voiceTimerJob: Job? = null
 
-    val preeditBar = PreeditBarView(context).apply { visibility = GONE }
+    val preeditBar = PreeditBarView(context).apply { visibility = INVISIBLE }
+    private val keyboardContainer = LinearLayout(context).apply {
+        orientation = VERTICAL
+        clipChildren = false
+        clipToPadding = false
+    }
     val topBar = InputTopBarView(context)
     private val bodySlot = FrameLayout(context).apply {
         clipChildren = false
         clipToPadding = false
     }
     val keyboardView = KeyboardCanvasView(context)
+    private val keyboardLocScratch = IntArray(2)
 
     // Lazy sub-panels (inflated only when opened)
     private var expandedPanel: ExpandedCandidatePanelView? = null
@@ -128,9 +134,12 @@ class InputView(
         orientation = VERTICAL
         clipChildren = false
         clipToPadding = false
+        // Keep outer InputView background transparent so the area to the right of preeditBar shows the host app (v0.1 style)
+        background = null
         addView(preeditBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(44)))
-        addView(bodySlot, LayoutParams(LayoutParams.MATCH_PARENT, computeKeyboardHeightPx()))
+        keyboardContainer.addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(44)))
+        keyboardContainer.addView(bodySlot, LayoutParams(LayoutParams.MATCH_PARENT, computeKeyboardHeightPx()))
+        addView(keyboardContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         bodySlot.addView(keyboardView, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
@@ -184,9 +193,10 @@ class InputView(
         }
     }
 
-    fun topBarTopInWindow(): Int = topBar.top
-
-    fun preeditTopInWindow(): Int = if (preeditBar.visibility == VISIBLE) preeditBar.top else topBar.top
+    fun keyboardTopInWindow(): Int {
+        keyboardContainer.getLocationInWindow(keyboardLocScratch)
+        return keyboardLocScratch[1]
+    }
 
     private fun computeKeyboardHeightPx(): Int {
         val dm = resources.displayMetrics
@@ -207,7 +217,9 @@ class InputView(
         theme = t
         val tf = resolveTypeface()
         val keyBorder = ThemeManager.prefs.keyBorder.getValue()
-        background = t.backgroundDrawable(keyBorder)
+        // Outer InputView stays transparent so preeditBar floats cleanly over the host app (v0.1 style)
+        background = null
+        keyboardContainer.background = t.backgroundDrawable(keyBorder)
         preeditBar.applyTheme(t, tf)
         topBar.applyTheme(t, tf)
         topBar.updateOpenCcMode(AppPrefs.getInstance().engine.resolveOpenCcMode())
@@ -224,10 +236,13 @@ class InputView(
         val kb = AppPrefs.getInstance().keyboard
         val sideDp = if (isLandscape) kb.keyboardSidePaddingLandscape.getValue() else kb.keyboardSidePadding.getValue()
         val bottomDp = if (isLandscape) kb.keyboardBottomPaddingLandscape.getValue() else kb.keyboardBottomPadding.getValue()
-        setPadding(
-            dp(sideDp) + systemNavLeftPx,
+        val leftPad = dp(sideDp) + systemNavLeftPx
+        val rightPad = dp(sideDp) + systemNavRightPx
+        preeditBar.setPadding(leftPad, 0, rightPad, 0)
+        keyboardContainer.setPadding(
+            leftPad,
             0,
-            dp(sideDp) + systemNavRightPx,
+            rightPad,
             dp(bottomDp) + systemNavBarBottomPx
         )
         val targetH = computeKeyboardHeightPx()
@@ -435,6 +450,7 @@ class InputView(
                 }
                 val snap = NonaEngineManager.refreshSnapshot(maxCands = 120)
                 lastSnapshot = snap
+                keyboardView.setEngineState(snap.composing, snap.hasLocks, snap.t9Options)
                 p.update(snap.candidates, snap.t9Options)
                 bodySlot.addView(p, lp)
                 topBar.showCandidates(snap.candidates, expanded = true)

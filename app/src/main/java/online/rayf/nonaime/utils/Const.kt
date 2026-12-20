@@ -1,0 +1,14 @@
+/*
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ * SPDX-FileCopyrightText: Copyright 2026 Nona IME Contributors
+ */
+package online.rayf.nonaime.utils
+
+import online.rayf.nonaime.BuildConfig
+
+object Const {
+    const val versionName = "${BuildConfig.VERSION_NAME}-${BuildConfig.BUILD_TYPE}"
+    const val projectRepo = "https://github.com/Rui-Fang/nona-ime"
+    const val licenseSpdxId = "LGPL-2.1-or-later"
+    const val licenseUrl = "https://www.gnu.org/licenses/old-licenses/lgpl-2.1"
+}

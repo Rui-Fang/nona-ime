@@ -3,7 +3,7 @@
 <input-method xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     android:configChanges="uiMode"
-    android:settingsActivity="org.fcitx.fcitx5.android.ui.main.MainActivity"
+    android:settingsActivity="online.rayf.nonaime.ui.main.MainActivity"
     android:supportsInlineSuggestions="true"
     android:supportsSwitchingToNextInputMethod="true"
     tools:targetApi="30">

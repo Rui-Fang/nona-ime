@@ -1,0 +1,48 @@
+/*
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ * SPDX-FileCopyrightText: Copyright 2026 Nona IME Contributors
+ */
+package online.rayf.nonaime.ui.main.settings.behavior
+
+import online.rayf.nonaime.R
+import online.rayf.nonaime.data.prefs.NonaPrefs
+import online.rayf.nonaime.engine.ShuangpinSchemeOption
+import online.rayf.nonaime.engine.SimplifiedVariantOption
+import online.rayf.nonaime.engine.TraditionalVariantOption
+import online.rayf.nonaime.ui.common.SettingsScreenFragment
+
+class EngineSettingsFragment : SettingsScreenFragment() {
+
+    override fun SettingsBuilder.buildScreen() {
+        val eng = NonaPrefs.getInstance().engine
+
+        section(R.string.engine_group_general)
+        enumChoice(R.string.shuangpin_scheme, eng.shuangpinScheme, ShuangpinSchemeOption.entries)
+        switch(R.string.opencc_traditional_enabled, eng.traditionalEnabled, R.string.opencc_traditional_enabled_summary)
+        if (eng.traditionalEnabled.getValue()) {
+            enumChoice(R.string.opencc_traditional_variant, eng.traditionalVariant, TraditionalVariantOption.entries)
+        } else {
+            enumChoice(R.string.opencc_simplified_variant, eng.simplifiedVariant, SimplifiedVariantOption.entries)
+        }
+        switch(R.string.enable_prediction, eng.enablePrediction)
+        switch(R.string.enable_t9_mixed_english, eng.enableT9MixedEnglish)
+        switch(R.string.enable_english_completion, eng.enableEnglishCompletion)
+        switch(R.string.enable_user_learning, eng.enableLearning)
+
+        section(R.string.fuzzy_pinyin_category)
+        switch(R.string.fuzzy_z_zh, eng.fuzzyZZh)
+        switch(R.string.fuzzy_c_ch, eng.fuzzyCCh)
+        switch(R.string.fuzzy_s_sh, eng.fuzzySSh)
+        switch(R.string.fuzzy_n_l, eng.fuzzyNL)
+        switch(R.string.fuzzy_f_h, eng.fuzzyFH)
+        switch(R.string.fuzzy_r_l, eng.fuzzyRL)
+        switch(R.string.fuzzy_an_ang, eng.fuzzyAnAng)
+        switch(R.string.fuzzy_en_eng, eng.fuzzyEnEng)
+        switch(R.string.fuzzy_in_ing, eng.fuzzyInIng)
+        switch(R.string.fuzzy_ian_iang, eng.fuzzyIanIang)
+        switch(R.string.fuzzy_uan_uang, eng.fuzzyUanUang)
+        switch(R.string.fuzzy_u_ou, eng.fuzzyUOu)
+        switch(R.string.fuzzy_ve_ue, eng.fuzzyVeUe)
+        switch(R.string.fuzzy_v_u, eng.fuzzyVU)
+    }
+}

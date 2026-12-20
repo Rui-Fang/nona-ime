@@ -567,6 +567,19 @@ impl NonaSession {
                     item.source,
                     CandidateSource::Prediction | CandidateSource::Chaizi | CandidateSource::CustomPhrase
                 );
+                if item.source == CandidateSource::Prediction && self.config.enable_learning {
+                    if let Some(prev) = self.surrounding_word.clone() {
+                        if !prev.is_empty() && !item.raw_simplified.is_empty() {
+                            self.user.learn_sentence(
+                                &[
+                                    (prev, String::new(), false),
+                                    (item.raw_simplified.clone(), String::new(), false),
+                                ],
+                                now_ms,
+                            );
+                        }
+                    }
+                }
                 if triggers_predict {
                     self.set_surrounding_context(&item.raw_simplified);
                 }
@@ -647,8 +660,18 @@ impl NonaSession {
                     let _ = self.user.add_user_word(&full_py, &full_raw, now_ms);
                 }
             }
+            // Prefer full committed phrase (<=4 chars) as surrounding context if known to LM/user,
+            // falling back to the final segment so next-word prediction sees "你好" instead of just "好".
+            let next_ctx = if (2..=4).contains(&full_raw.chars().count())
+                && (self.resources.lm.word_id(&full_raw).is_some()
+                    || !self.user.predict_next_words(&full_raw, 1).is_empty())
+            {
+                full_raw.clone()
+            } else {
+                last_word
+            };
             // Keep transient surrounding word for static LM next-word prediction even if learning is disabled
-            self.surrounding_word = if last_word.is_empty() { None } else { Some(last_word) };
+            self.surrounding_word = if next_ctx.is_empty() { None } else { Some(next_ctx) };
             self.reset();
             if self.config.enable_prediction {
                 self.populate_predictions();
@@ -829,42 +852,67 @@ impl NonaSession {
 
     fn populate_predictions(&mut self) {
         self.candidates.clear();
-        let Some(ref prev) = self.surrounding_word else {
+        let Some(prev) = self.surrounding_word.clone() else {
             return;
         };
+        const MAX_PREDICTIONS: usize = 12;
         let mut seen: FxHashSet<String> = FxHashSet::default();
-        // 1. User learned bigram predictions first (when learning is enabled)
-        if self.config.enable_learning {
-            for w in self.user.predict_next_words(prev, 6) {
-                if seen.insert(w.clone()) {
-                    let display = self.apply_opencc(&w);
-                    self.candidates.push(CandidateItem {
-                        display,
-                        raw_simplified: w,
-                        comment: String::new(),
-                        source: CandidateSource::Prediction,
-                        consume_end: 0,
-                        syllables: SmallVec::new(),
-                        is_user_word: false,
-                        segments: Vec::new(),
-                    });
+        let mut push_pred = |w: String, candidates: &mut Vec<CandidateItem>, occ: &Option<Arc<OpenCcTable>>, mode: OpenCcMode| {
+            if candidates.len() >= MAX_PREDICTIONS {
+                return;
+            }
+            if !is_predictable_word(&w) || !seen.insert(w.clone()) {
+                return;
+            }
+            let display = if mode == OpenCcMode::Off {
+                w.clone()
+            } else if let Some(ref table) = occ {
+                table.convert(&w, mode)
+            } else {
+                w.clone()
+            };
+            candidates.push(CandidateItem {
+                display,
+                raw_simplified: w,
+                comment: String::new(),
+                source: CandidateSource::Prediction,
+                consume_end: 0,
+                syllables: SmallVec::new(),
+                is_user_word: false,
+                segments: Vec::new(),
+            });
+        };
+
+        // Build suffix backoff sequence: [prev, last-2-chars, last-1-char] (deduplicated)
+        let chars: Vec<char> = prev.chars().collect();
+        let mut queries: Vec<String> = Vec::with_capacity(3);
+        queries.push(prev.clone());
+        if chars.len() > 2 {
+            queries.push(chars[chars.len() - 2..].iter().collect());
+        }
+        if chars.len() > 1 {
+            queries.push(chars[chars.len() - 1..].iter().collect());
+        }
+
+        let occ = self.resources.opencc.clone();
+        let occ_mode = self.config.opencc_mode;
+
+        for (qi, q) in queries.iter().enumerate() {
+            if self.candidates.len() >= MAX_PREDICTIONS {
+                break;
+            }
+            // Only apply suffix backoff when primary query produced fewer than 4 predictions
+            if qi > 0 && self.candidates.len() >= 4 {
+                break;
+            }
+            if self.config.enable_learning {
+                let user_limit = if qi == 0 { 6 } else { 3 };
+                for w in self.user.predict_next_words(q, user_limit) {
+                    push_pred(w, &mut self.candidates, &occ, occ_mode);
                 }
             }
-        }
-        // 2. Static LM predictions
-        for w in self.resources.lm.predict_next(prev, 12) {
-            if seen.insert(w.to_string()) {
-                let display = self.apply_opencc(w);
-                self.candidates.push(CandidateItem {
-                    display,
-                    raw_simplified: w.to_string(),
-                    comment: String::new(),
-                    source: CandidateSource::Prediction,
-                    consume_end: 0,
-                    syllables: SmallVec::new(),
-                    is_user_word: false,
-                    segments: Vec::new(),
-                });
+            for w in self.resources.lm.predict_next(q, MAX_PREDICTIONS) {
+                push_pred(w.to_string(), &mut self.candidates, &occ, occ_mode);
             }
         }
     }
@@ -1142,4 +1190,13 @@ fn is_cjk(c: char) -> bool {
         c as u32,
         0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF
     )
+}
+
+#[inline]
+fn is_predictable_word(s: &str) -> bool {
+    !s.is_empty()
+        && s != "<s>"
+        && s != "</s>"
+        && s != "<unk>"
+        && s.chars().any(|c| is_cjk(c) || c.is_ascii_alphanumeric())
 }

@@ -50,7 +50,7 @@ fn handle_ref<'a>(ptr: jlong) -> Option<&'a EngineHandle> {
 
 /// Create engine from file paths (used for unit tests or extracted assets).
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeCreateFromPaths(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCreateFromPaths(
     mut env: JNIEnv,
     _cls: JClass,
     base_dict_path: JString,
@@ -100,7 +100,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 /// Takes duplicated FDs + (offset, length) from `AssetManager.openFd(...)` and maps read-only directly out of `base.apk`.
 #[cfg(unix)]
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeCreateFromAssetFds(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCreateFromAssetFds(
     mut env: JNIEnv,
     _cls: JClass,
     bd_fd: jint, bd_off: jlong, bd_len: jlong,
@@ -176,7 +176,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeDestroy(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeDestroy(
     _env: JNIEnv,
     _cls: JClass,
     handle: jlong,
@@ -203,7 +203,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 /// - `10`: refresh_snapshot (no state change, e.g. fetch expanded candidates with higher `max_cands`)
 /// - `11`: forget_candidate (`arg0 = candidate index`)
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeProcessEvent(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeProcessEvent(
     env: JNIEnv,
     _cls: JClass,
     handle: jlong,
@@ -271,7 +271,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeUpdateConfig(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeUpdateConfig(
     _env: JNIEnv,
     _cls: JClass,
     handle: jlong,
@@ -299,7 +299,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeSetSurroundingContext(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeSetSurroundingContext(
     mut env: JNIEnv,
     _cls: JClass,
     handle: jlong,
@@ -313,7 +313,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeFlushUserStore(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeFlushUserStore(
     _env: JNIEnv,
     _cls: JClass,
     handle: jlong,
@@ -326,7 +326,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 
 /// On-device dictionary compiler (`.dict.yaml`, `.scel`, `.dict`, TSV -> `.ndict`).
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeCompileDict(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCompileDict(
     mut env: JNIEnv,
     _cls: JClass,
     input_path: JString,
@@ -359,7 +359,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 
 /// Validate a prebuilt `.ndict` file (CRC32 + internal index bounds) and return its entry count, or -1 if invalid.
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeInspectNdict(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeInspectNdict(
     mut env: JNIEnv,
     _cls: JClass,
     path: JString,
@@ -375,7 +375,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 
 /// Mount or replace external `.ndict` slices (hot-reload, zero Private Dirty heap).
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeMountExtraDicts(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeMountExtraDicts(
     mut env: JNIEnv,
     _cls: JClass,
     handle: jlong,
@@ -416,7 +416,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeUserDictOp(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeUserDictOp(
     mut env: JNIEnv,
     _cls: JClass,
     handle: jlong,
@@ -455,7 +455,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 
 /// Export personal dictionary snapshot as compact TSV string (`STATS\t...` followed by `E\t...` lines).
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeGetUserDictSnapshotTsv(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeGetUserDictSnapshotTsv(
     env: JNIEnv,
     _cls: JClass,
     handle: jlong,
@@ -488,7 +488,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeSetCustomPhrasesTsv(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeSetCustomPhrasesTsv(
     mut env: JNIEnv,
     _cls: JClass,
     handle: jlong,
@@ -521,7 +521,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeGetCustomPhrasesTsv(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeGetCustomPhrasesTsv(
     env: JNIEnv,
     _cls: JClass,
     handle: jlong,
@@ -543,7 +543,7 @@ pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_fcitx_fcitx5_android_engine_NonaEngineBridge_nativeExportVoiceHotwords(
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeExportVoiceHotwords(
     mut env: JNIEnv,
     _cls: JClass,
     handle: jlong,

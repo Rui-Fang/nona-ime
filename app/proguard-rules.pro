@@ -2,8 +2,8 @@
 -dontobfuscate
 
 # Keep Rust JNI bridge
--keep class org.fcitx.fcitx5.android.engine.NonaEngineBridge { *; }
--keep class org.fcitx.fcitx5.android.engine.ExternalDictMeta { *; }
+-keep class online.rayf.nonaime.engine.NonaEngineBridge { *; }
+-keep class online.rayf.nonaime.engine.ExternalDictMeta { *; }
 
 # Keep sherpa-onnx JNI config/result classes and fields accessed via GetFieldID/GetMethodID
 -keep class com.k2fsa.sherpa.onnx.** { *; }

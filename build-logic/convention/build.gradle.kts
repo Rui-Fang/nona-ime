@@ -6,7 +6,7 @@ plugins {
     `java-gradle-plugin`
 }
 
-group = "org.fcitx.fcitx5.android.build_logic"
+group = "online.rayf.nonaime.build_logic"
 version = "0.2.0"
 
 java {
@@ -24,11 +24,11 @@ dependencies {
 gradlePlugin {
     plugins {
         register("androidAppConvention") {
-            id = "org.fcitx.fcitx5.android.app-convention"
+            id = "online.rayf.nonaime.app-convention"
             implementationClass = "AndroidAppConventionPlugin"
         }
         register("buildMetadata") {
-            id = "org.fcitx.fcitx5.android.build-metadata"
+            id = "online.rayf.nonaime.build-metadata"
             implementationClass = "BuildMetadataPlugin"
         }
     }

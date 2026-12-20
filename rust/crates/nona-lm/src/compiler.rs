@@ -283,7 +283,17 @@ pub fn compile_arpa_to_bytes(
         while bi_cursor < raw_bis.len() && raw_bis[bi_cursor].w1 == w1 {
             let b = &raw_bis[bi_cursor];
             if allow_predict && b.w2 != eos_id && b.w2 != bos_id && b.w2 != unk_id {
-                top_buf.push((b.prob, b.w2));
+                let w2_str = &raw_unis[b.w2 as usize].word;
+                let has_word_char = w2_str.chars().any(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(
+                            c as u32,
+                            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF
+                        )
+                });
+                if has_word_char {
+                    top_buf.push((b.prob, b.w2));
+                }
             }
             bi_cursor += 1;
         }
@@ -494,5 +504,45 @@ ngram 3=1
 
         let preds = lm.predict_next("你", 5);
         assert_eq!(preds, vec!["好"]);
+    }
+
+    #[test]
+    fn test_predict_next_filters_punctuation_and_falls_back_to_bigrams() {
+        let arpa = "\
+\\data\\
+ngram 1=9
+ngram 2=5
+ngram 3=0
+
+\\1-grams:
+-6.0\t<unk>\t0
+-1.0\t<s>\t-0.1
+-1.5\t</s>\t0
+-2.0\t软件\t-0.2
+-5.5\t输入法\t-0.2
+-1.2\t，\t0
+-1.3\t。\t0
+-2.4\t开发\t0
+-2.6\t框架\t0
+
+\\2-grams:
+-0.2\t软件 ，\t0
+-0.3\t软件 。\t0
+-0.5\t软件 开发\t0
+-0.4\t输入法 框架\t0
+-0.7\t输入法 ，\t0
+
+\\end\\
+";
+        let tmp = std::env::temp_dir().join("nona_lm_predict_filter_test.arpa");
+        std::fs::write(&tmp, arpa).unwrap();
+        let bytes = compile_arpa_to_bytes(&tmp, &ArpaCompileOptions::default()).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let lm = NlmView::from_bytes(bytes).unwrap();
+        // Pure punctuation tokens are excluded
+        assert_eq!(lm.predict_next("软件", 5), vec!["开发"]);
+        // Mid/low-frequency words below predict_top_k cutoff still predict via bigram slice fallback
+        assert_eq!(lm.predict_next("输入法", 5), vec!["框架"]);
     }
 }

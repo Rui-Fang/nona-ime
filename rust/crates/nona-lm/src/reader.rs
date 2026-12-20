@@ -364,23 +364,75 @@ impl NlmView {
     }
 
     /// Return Top-K predicted next words following `prev_word`.
+    /// Filters out special tokens and pure punctuation, and falls back to scanning `w1`'s
+    /// bigram slice when precomputed `predict_offsets` is empty or depleted after filtering.
     pub fn predict_next<'a>(&'a self, prev_word: &str, limit: usize) -> Vec<&'a str> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let Some(w1) = self.word_id(prev_word) else {
             return Vec::new();
         };
+        let mut out: Vec<&'a str> = Vec::with_capacity(limit);
+
+        // 1. Fast path: precomputed top-K prediction slice
         let off_base = self.header.predict_offsets_off as usize;
         let start = self.read_u32_at(off_base + w1 as usize * 4) as usize;
         let end = self.read_u32_at(off_base + (w1 as usize + 1) * 4) as usize;
         let tgt_base = self.header.predict_targets_off as usize;
-        let count = (end - start).min(limit);
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let w2 = self.read_u32_at(tgt_base + (start + i) * 4);
+        for pos in start..end {
+            let w2 = self.read_u32_at(tgt_base + pos * 4);
             let s = self.word_str(w2);
-            if !s.is_empty() && s != "</s>" && s != "<s>" && s != "<unk>" {
+            if is_predictable_token(s) && !out.contains(&s) {
                 out.push(s);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+
+        // 2. Fallback: scan `w1`'s sorted bigram range (covers mid/tail words not in `predict_targets`
+        //    and replenishes slots when punctuation dominated the precomputed top-K).
+        let (_, _, bi_start, bi_end) = self.unigram_info(w1);
+        if bi_end > bi_start {
+            let total = (bi_end - bi_start) as usize;
+            let scan_len = total.min(4096);
+            let base = self.header.bigrams_off as usize;
+            let raw = self.raw();
+            let mut ranked: Vec<(i16, &'a str)> = Vec::with_capacity(scan_len.min(64));
+            for i in 0..scan_len {
+                let o = base + (bi_start as usize + i) * 4;
+                let packed = u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+                let (w2, prob_idx, _, _) = unpack_bigram(packed);
+                let s = self.word_str(w2);
+                if is_predictable_token(s) && !out.contains(&s) {
+                    ranked.push((self.bi_prob_cb[prob_idx], s));
+                }
+            }
+            ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            for (_, s) in ranked {
+                if !out.contains(&s) {
+                    out.push(s);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
             }
         }
         out
     }
+}
+
+#[inline]
+fn is_predictable_token(s: &str) -> bool {
+    if s.is_empty() || s == "</s>" || s == "<s>" || s == "<unk>" {
+        return false;
+    }
+    s.chars().any(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c as u32,
+                0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF
+            )
+    })
 }

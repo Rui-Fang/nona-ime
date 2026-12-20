@@ -25,7 +25,7 @@
     </queries>
 
     <application
-        android:name=".FcitxApplication"
+        android:name=".NonaApplication"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/full_backup_content"
@@ -33,7 +33,7 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/app_icon_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.FcitxAppTheme"
+        android:theme="@style/Theme.NonaAppTheme"
         tools:targetApi="33">
         <activity
             android:name=".ui.setup.SetupActivity"
@@ -108,7 +108,7 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <service
-            android:name=".input.FcitxInputMethodService"
+            android:name=".input.NonaInputMethodService"
             android:directBootAware="true"
             android:exported="true"
             android:label="@string/app_name"
@@ -137,12 +137,7 @@
             android:authorities="${applicationId}.androidx-startup"
             android:directBootAware="true"
             android:exported="false"
-            tools:node="merge">
-            <meta-data
-                android:name="splitties.views.dsl.appcompat.experimental.AppCompatViewInstantiatorInjecter"
-                android:value="androidx.startup"
-                tools:node="remove" />
-        </provider>
+            tools:node="merge" />
     </application>
 
 </manifest>

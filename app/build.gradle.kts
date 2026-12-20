@@ -1,13 +1,13 @@
 plugins {
-    id("org.fcitx.fcitx5.android.app-convention")
-    id("org.fcitx.fcitx5.android.build-metadata")
+    id("online.rayf.nonaime.app-convention")
+    id("online.rayf.nonaime.build-metadata")
     alias(libs.plugins.kotlin.parcelize)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
 }
 
 android {
-    namespace = "org.fcitx.fcitx5.android"
+    namespace = "online.rayf.nonaime"
 
     defaultConfig {
         applicationId = "online.rayf.nonaime"
@@ -63,7 +63,6 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.activity)
     implementation(libs.androidx.appcompat)
-    implementation(libs.androidx.autofill)
     implementation(libs.androidx.constraintlayout)
     implementation(libs.androidx.coordinatorlayout)
     implementation(libs.androidx.core.ktx)
@@ -74,30 +73,14 @@ dependencies {
     implementation(libs.androidx.lifecycle.service)
     implementation(libs.androidx.navigation.fragment)
     implementation(libs.androidx.navigation.ui)
-    implementation(libs.androidx.paging)
-    implementation(libs.androidx.preference)
     implementation(libs.androidx.recyclerview)
     ksp(libs.androidx.room.compiler)
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
-    implementation(libs.androidx.room.paging)
-    implementation(libs.androidx.startup)
     implementation(libs.androidx.viewpager2)
     implementation(libs.material)
-    implementation(libs.arrow.core)
-    implementation(libs.arrow.functions)
     implementation(libs.imagecropper)
-    implementation(libs.flexbox)
     implementation(libs.timber)
-    implementation(libs.splitties.bitflags)
-    implementation(libs.splitties.dimensions)
-    implementation(libs.splitties.resources)
-    implementation(libs.splitties.views.dsl)
-    implementation(libs.splitties.views.dsl.appcompat)
-    implementation(libs.splitties.views.dsl.constraintlayout)
-    implementation(libs.splitties.views.dsl.coordinatorlayout)
-    implementation(libs.splitties.views.dsl.recyclerview)
-    implementation(libs.splitties.views.recyclerview)
     implementation(libs.aboutlibraries.core)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.test.runner)
@@ -109,7 +92,5 @@ dependencies {
 configurations {
     all {
         exclude(group = "androidx.profileinstaller", module = "profileinstaller")
-        exclude(group = "com.louiscad.splitties", module = "splitties-appctx")
-        exclude(group = "com.louiscad.splitties", module = "splitties-systemservices")
     }
 }

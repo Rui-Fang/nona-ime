@@ -477,7 +477,7 @@ impl IncrementalDecoder {
                     while pos < end && (bytes[pos] == b'\'' || (is_t9_mode && bytes[pos] == b'1')) {
                         pos += 1;
                     }
-                    let slen = s.to_pinyin_string().len();
+                    let slen = s.pinyin_len();
                     if pos + slen > end {
                         return false;
                     }
@@ -519,7 +519,7 @@ impl IncrementalDecoder {
                     {
                         cursor_pos += 1;
                     }
-                    let slen = s.to_pinyin_string().len();
+                    let slen = s.pinyin_len();
                     let matches_lock = if lk.syllable.is_abbrev() {
                         cursor_pos == lb && s.initial() == lk.syllable.initial()
                     } else {
@@ -616,7 +616,7 @@ impl IncrementalDecoder {
                 let max_per_cursor = if dict.is_lm_presorted() {
                     cfg.frame_size
                 } else {
-                    usize::MAX
+                    256
                 };
                 dict.for_each_t9_posting(c.node_idx, |entry| {
                     dict.read_syllables(entry.syl_seq_off, &mut self.syl_scratch);
@@ -625,7 +625,7 @@ impl IncrementalDecoder {
                             self.syl_scratch.iter().copied().collect();
                         let lens: SmallVec<[u8; 6]> = syls
                             .iter()
-                            .map(|s| s.to_pinyin_string().len() as u8)
+                            .map(|s| s.pinyin_len() as u8)
                             .collect();
                         push_candidate(c.start, entry.word, entry.cost_q1000 as i32, false, syls, lens);
                         emitted += 1;
@@ -660,7 +660,7 @@ impl IncrementalDecoder {
                             let sv: SmallVec<[SyllableId; 6]> = syls.iter().copied().collect();
                             let lens: SmallVec<[u8; 6]> = sv
                                 .iter()
-                                .map(|s| s.to_pinyin_string().len() as u8)
+                                .map(|s| s.pinyin_len() as u8)
                                 .collect();
                             push_candidate(start as u16, word, 0, true, sv, lens);
                         }
@@ -671,16 +671,22 @@ impl IncrementalDecoder {
 
         // 2. Syllable CSR Trie stepping:
         //    - Always used for QWERTY & Shuangpin & fuzzy T9
-        //    - Also used in T9 when short abbrev/mixed full+abbrev matching is active or an abbrev lock exists
-        let has_abbrev_lock = self.locks.iter().any(|lk| lk.syllable.is_abbrev());
+        //    - Also used in T9 when short abbrev/mixed full+abbrev matching is active or a non-exact/abbrev lock exists
+        let has_nonexact_lock = self.locks.iter().any(|lk| {
+            lk.syllable.is_abbrev() || lk.syllable.pinyin_len() != (lk.end - lk.begin) as usize
+        });
         let use_syl_trie_full = self.mode != DecoderMode::T9
             || !cfg.fuzzy.is_empty()
-            || has_abbrev_lock
+            || has_nonexact_lock
             || (cfg.t9_allow_abbrev && self.input.len() <= cfg.t9_max_abbr_len);
         let edges_here = &self.graph.edges_ending_at[col];
+        let mut has_stray_separator = false;
 
         for seg_edge in edges_here {
             if seg_edge.kind == SegEdgeKind::Separator {
+                if seg_edge.begin as usize == col - 1 {
+                    has_stray_separator = true;
+                }
                 continue;
             }
             if !use_syl_trie_full && seg_edge.kind != SegEdgeKind::Abbrev {
@@ -839,7 +845,7 @@ impl IncrementalDecoder {
             next_syl_cursors.truncate(512);
         }
 
-        let t9_exact_already_emitted = is_t9_mode && cfg.fuzzy.is_empty() && !has_abbrev_lock;
+        let t9_exact_already_emitted = is_t9_mode && cfg.fuzzy.is_empty() && !has_nonexact_lock;
         for sc in &next_syl_cursors {
             // Exact T9 full-syllable words (penalty == 0) were already emitted by Step 1's O(1) T9 digit trie.
             if t9_exact_already_emitted && sc.penalty_q1000 == 0 {
@@ -856,7 +862,7 @@ impl IncrementalDecoder {
             } else if dict.is_lm_presorted() {
                 cfg.frame_size
             } else {
-                usize::MAX
+                256
             };
             dict.for_each_syl_posting(sc.node_idx, |entry| {
                 dict.read_syllables(entry.syl_seq_off, &mut self.syl_scratch);
@@ -898,39 +904,35 @@ impl IncrementalDecoder {
         }
 
         // 4. Forward Viterbi Beam Search into column `col`
-        let mut best_by_state: FxHashMap<LmState, BeamNode> = FxHashMap::default();
+        // Key by `(LmState, oov_hash)` so distinct personal/external OOV homophones sharing `unk_id`
+        // are not collapsed into a single surviving beam node.
+        let unk_id = lm.unk_id();
+        let mut best_by_state: FxHashMap<(LmState, u64), BeamNode> = FxHashMap::default();
         for (ei, edge) in all_edges.iter().enumerate() {
             let prev_col = edge.start as usize;
             let prev_beam = &self.columns[prev_col].beam;
             if prev_beam.is_empty() {
                 continue;
             }
+            let oov_tag = if edge.word_id == unk_id {
+                let mut h = 0xcbf29ce484222325u64;
+                for &b in edge.word.as_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                h.max(1)
+            } else {
+                0u64
+            };
             for (bi, pnode) in prev_beam.iter().enumerate() {
                 let (lm_p, next_state) = lm.score(pnode.lm_state, edge.word_id);
                 // Walk past separator hops (`edge_idx == u16::MAX`) to preserve bigram boost across `'` / T9 `1`
-                let prev_word_str = {
-                    let mut c = prev_col;
-                    let mut b_idx = bi;
-                    let mut found = None;
-                    while c > 0 {
-                        let node = &self.columns[c].beam[b_idx];
-                        if node.edge_idx != u16::MAX {
-                            found = Some(self.columns[c].edges[node.edge_idx as usize].word.as_str());
-                            break;
-                        }
-                        if node.prev_col as usize >= c {
-                            break;
-                        }
-                        c = node.prev_col as usize;
-                        b_idx = node.prev_beam_idx as usize;
-                    }
-                    found.or_else(|| self.prefix_prev_word.as_deref())
-                };
-                let user_boost = user.score_boost_q1000(lm, prev_word_str, &edge.word);
+                let prev_word_str = self.resolve_prev_word(prev_col, bi);
+                let user_boost = user.score_boost_q1000_with_id(lm, prev_word_str, &edge.word, edge.word_id);
                 let total = pnode.score + lm_p + edge.dict_cost_q1000 + user_boost;
 
                 best_by_state
-                    .entry(next_state)
+                    .entry((next_state, oov_tag))
                     .and_modify(|cur| {
                         if total > cur.score {
                             *cur = BeamNode {
@@ -952,6 +954,35 @@ impl IncrementalDecoder {
             }
         }
 
+        // Propagate beam across stray-character `SegEdgeKind::Separator` edges (e.g. QWERTY `i`/`u`/`v` or stray `;`)
+        // with a negative penalty so valid parses win while stray typos never dead-end subsequent syllables.
+        if has_stray_separator {
+            let prev_beam = &self.columns[col - 1].beam;
+            for (bi, pnode) in prev_beam.iter().enumerate() {
+                let hop_score = pnode.score.saturating_sub(1500);
+                best_by_state
+                    .entry((pnode.lm_state, 0))
+                    .and_modify(|cur| {
+                        if hop_score > cur.score {
+                            *cur = BeamNode {
+                                score: hop_score,
+                                lm_state: pnode.lm_state,
+                                prev_col: (col - 1) as u16,
+                                prev_beam_idx: bi as u16,
+                                edge_idx: u16::MAX,
+                            };
+                        }
+                    })
+                    .or_insert(BeamNode {
+                        score: hop_score,
+                        lm_state: pnode.lm_state,
+                        prev_col: (col - 1) as u16,
+                        prev_beam_idx: bi as u16,
+                        edge_idx: u16::MAX,
+                    });
+            }
+        }
+
         let mut beam: Vec<BeamNode> = best_by_state.into_values().collect();
         beam.sort_unstable_by(|a, b| b.score.cmp(&a.score));
         beam.truncate(cfg.beam_size);
@@ -965,8 +996,25 @@ impl IncrementalDecoder {
         };
     }
 
+    fn resolve_prev_word(&self, prev_col: usize, bi: usize) -> Option<&str> {
+        let mut c = prev_col;
+        let mut b_idx = bi;
+        while c > 0 {
+            let node = &self.columns[c].beam[b_idx];
+            if node.edge_idx != u16::MAX {
+                return Some(self.columns[c].edges[node.edge_idx as usize].word.as_str());
+            }
+            if node.prev_col as usize >= c {
+                break;
+            }
+            c = node.prev_col as usize;
+            b_idx = node.prev_beam_idx as usize;
+        }
+        self.prefix_prev_word.as_deref()
+    }
+
     /// Extract Top-K distinct full-sentence paths using A* backward search over the flat Arena columns.
-    pub fn nbest_sentences(&self, lm: &NlmView, max_k: usize) -> Vec<DecodedPath> {
+    pub fn nbest_sentences(&self, lm: &NlmView, user: &UserStore, max_k: usize) -> Vec<DecodedPath> {
         let n = self.input.len();
         if n == 0 || n >= self.columns.len() {
             return Vec::new();
@@ -1103,7 +1151,14 @@ impl IncrementalDecoder {
                     if next_st != bn.lm_state {
                         continue;
                     }
-                    let step_cost = lm_p + chosen_edge.dict_cost_q1000;
+                    let prev_word_str = self.resolve_prev_word(prev_col, pbi);
+                    let user_boost = user.score_boost_q1000_with_id(
+                        lm,
+                        prev_word_str,
+                        &chosen_edge.word,
+                        chosen_edge.word_id,
+                    );
+                    let step_cost = lm_p + chosen_edge.dict_cost_q1000 + user_boost;
                     let mut rev = node.rev_edges.clone();
                     rev.push((node.col, bn.edge_idx));
                     heap.push(AStarNode {
@@ -1119,36 +1174,132 @@ impl IncrementalDecoder {
         results
     }
 
-    /// Collect prefix candidates starting at `from_pos` (e.g., partial words & single characters for selection).
+    /// Collect prefix candidates starting at `from_pos` (partial words & all single-syllable characters).
+    ///
+    /// Viterbi lattice edges stay bounded by `cfg.frame_size` for fast multi-syllable decoding, while
+    /// single-syllable dictionary + user entries starting at `from_pos` are read directly from `dicts`
+    /// without truncation so high-homophone syllables (e.g., `yan`, `yi`, `ji`) expose every character.
     pub fn prefix_candidates_from(
         &self,
         from_pos: usize,
+        dicts: &[&NdictView],
         lm: &NlmView,
+        user: &UserStore,
         limit: usize,
     ) -> Vec<(String, u16, i32, SmallVec<[SyllableId; 6]>, bool)> {
         let n = self.input.len();
-        if from_pos >= n {
+        if from_pos >= n || limit == 0 {
             return Vec::new();
         }
         let mut out: Vec<(String, u16, i32, SmallVec<[SyllableId; 6]>, bool)> = Vec::new();
         let mut seen: FxHashSet<String> = FxHashSet::default();
+        let prev_word = self.prefix_prev_word.as_deref();
 
-        // Longer spans first (multi-char words before single chars), ranked by unigram + dict cost
+        // Collect all valid full/locked single-syllable edges starting at `from_pos`, grouped by `end_col`.
+        let lock_at_start = self
+            .locks
+            .iter()
+            .find(|lk| lk.begin as usize == from_pos);
+        let mut single_syls_by_end: FxHashMap<usize, Vec<(SyllableId, i16)>> = FxHashMap::default();
+        if let Some(edges) = self.graph.edges_starting_at.get(from_pos) {
+            for e in edges {
+                if e.kind != SegEdgeKind::Full && e.kind != SegEdgeKind::Locked {
+                    continue;
+                }
+                let end_col = e.end as usize;
+                if end_col <= from_pos || end_col > n {
+                    continue;
+                }
+                for &(syl, pen) in &e.syllables {
+                    if syl.is_abbrev() {
+                        continue;
+                    }
+                    if let Some(lk) = lock_at_start {
+                        if lk.end != e.end {
+                            continue;
+                        }
+                        if lk.syllable.is_abbrev() {
+                            if syl.initial() != lk.syllable.initial() {
+                                continue;
+                            }
+                        } else if syl != lk.syllable {
+                            continue;
+                        }
+                    }
+                    single_syls_by_end.entry(end_col).or_default().push((syl, pen));
+                }
+            }
+        }
+
+        // Longer spans first (multi-char words before single chars), ranked by LM unigram + dict cost + user boost
         for end_col in (from_pos + 1..=n).rev() {
-            let mut span_edges: Vec<&WordEdge> = self.columns[end_col]
-                .edges
-                .iter()
-                .filter(|e| e.start as usize == from_pos)
+            let mut span_map: FxHashMap<String, (i32, SmallVec<[SyllableId; 6]>, bool)> = FxHashMap::default();
+
+            for e in self.columns[end_col].edges.iter().filter(|e| e.start as usize == from_pos) {
+                let user_boost = user.score_boost_q1000_with_id(lm, prev_word, &e.word, e.word_id);
+                let score = lm.unigram_score(e.word_id) + e.dict_cost_q1000 + user_boost;
+                span_map
+                    .entry(e.word.clone())
+                    .and_modify(|cur| {
+                        if score > cur.0 {
+                            *cur = (score, e.syllables.clone(), e.is_user_word);
+                        }
+                    })
+                    .or_insert((score, e.syllables.clone(), e.is_user_word));
+            }
+
+            if let Some(syl_list) = single_syls_by_end.get(&end_col) {
+                for &(syl, pen) in syl_list {
+                    let mut sv: SmallVec<[SyllableId; 6]> = SmallVec::new();
+                    sv.push(syl);
+                    for dict in dicts {
+                        dict.lookup_syllables(&[syl], |entry| {
+                            let wid = lm.word_id_or_unk(entry.word);
+                            let user_boost = user.score_boost_q1000_with_id(lm, prev_word, entry.word, wid);
+                            let score = lm.unigram_score(wid) + entry.cost_q1000 as i32 + pen as i32 + user_boost;
+                            if let Some(cur) = span_map.get_mut(entry.word) {
+                                if score > cur.0 {
+                                    cur.0 = score;
+                                    cur.1 = sv.clone();
+                                    cur.2 = false;
+                                }
+                            } else {
+                                span_map.insert(entry.word.to_string(), (score, sv.clone(), false));
+                            }
+                            true
+                        });
+                    }
+                    if user.has_user_words() {
+                        for w in user.lookup_user_syllables(&[syl]) {
+                            let wid = lm.word_id_or_unk(w);
+                            let user_boost = user.score_boost_q1000_with_id(lm, prev_word, w, wid);
+                            let score = lm.unigram_score(wid) + pen as i32 + user_boost;
+                            if let Some(cur) = span_map.get_mut(w) {
+                                if score > cur.0 {
+                                    cur.0 = score;
+                                    cur.1 = sv.clone();
+                                    cur.2 = true;
+                                }
+                            } else {
+                                span_map.insert(w.to_string(), (score, sv.clone(), true));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if span_map.is_empty() {
+                continue;
+            }
+            let mut ranked: Vec<(String, i32, SmallVec<[SyllableId; 6]>, bool)> = span_map
+                .into_iter()
+                .map(|(w, (sc, syls, is_u))| (w, sc, syls, is_u))
                 .collect();
-            span_edges.sort_unstable_by(|a, b| {
-                let sa = lm.unigram_score(a.word_id) + a.dict_cost_q1000;
-                let sb = lm.unigram_score(b.word_id) + b.dict_cost_q1000;
-                sb.cmp(&sa)
-            });
-            for e in span_edges {
-                if seen.insert(e.word.clone()) {
-                    let score = lm.unigram_score(e.word_id) + e.dict_cost_q1000;
-                    out.push((e.word.clone(), e.end, score, e.syllables.clone(), e.is_user_word));
+            ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            for (word, score, syls, is_user) in ranked {
+                if seen.insert(word.clone()) {
+                    out.push((word, end_col as u16, score, syls, is_user));
                     if out.len() >= limit {
                         return out;
                     }
@@ -1270,5 +1421,161 @@ impl IncrementalDecoder {
             }
         }
         opts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nona_dict::{compile_entries_to_bytes, DictEntryInput};
+    use nona_lm::compiler::{compile_arpa_to_file, ArpaCompileOptions};
+    use nona_pinyin::syllable::encode_pinyin_sequence;
+
+    fn make_test_resources() -> (NdictView, NlmView, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join("nona_arena_reg_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entries = vec![
+            DictEntryInput {
+                word: "红".into(),
+                syllables: encode_pinyin_sequence("hong").unwrap(),
+                log10_prob: -0.5,
+            },
+            DictEntryInput {
+                word: "你".into(),
+                syllables: encode_pinyin_sequence("ni").unwrap(),
+                log10_prob: -0.4,
+            },
+            DictEntryInput {
+                word: "好".into(),
+                syllables: encode_pinyin_sequence("hao").unwrap(),
+                log10_prob: -0.4,
+            },
+            DictEntryInput {
+                word: "你好".into(),
+                syllables: encode_pinyin_sequence("ni'hao").unwrap(),
+                log10_prob: -0.3,
+            },
+        ];
+        let dict = NdictView::from_bytes(compile_entries_to_bytes(&entries).unwrap()).unwrap();
+        let arpa = dir.join("test.arpa");
+        let nlm = dir.join("test.nlm");
+        std::fs::write(
+            &arpa,
+            "\\data\\\nngram 1=6\nngram 2=1\n\n\\1-grams:\n-1.0 <s> -0.1\n-1.0 </s>\n-1.2 红 -0.1\n-1.1 你 -0.1\n-1.1 好 -0.1\n-0.8 你好 -0.1\n\n\\2-grams:\n-0.5 你 好\n\n\\end\\\n",
+        )
+        .unwrap();
+        compile_arpa_to_file(&arpa, &nlm, &ArpaCompileOptions::default()).unwrap();
+        let lm = NlmView::from_file(&nlm).unwrap();
+        (dict, lm, dir)
+    }
+
+    #[test]
+    fn test_t9_tail_prefix_lock_and_qwerty_stray_separator() {
+        let (dict, lm, dir) = make_test_resources();
+        let user = UserStore::new_in_memory();
+        let dicts: [&NdictView; 1] = [&dict];
+        let cfg = DecodeConfig::default();
+
+        // 1. T9 input "466" with tail-prefix lock 0..3 -> "hong" (len 4 != span 3) must yield "红"
+        let mut t9 = IncrementalDecoder::new(DecoderMode::T9, lm.bos_state());
+        t9.reset_with_input(
+            DecoderMode::T9,
+            lm.bos_state(),
+            None,
+            "466",
+            vec![SyllableLock {
+                begin: 0,
+                end: 3,
+                syllable: SyllableId::parse("hong").unwrap(),
+            }],
+            &dicts,
+            &lm,
+            &user,
+            &cfg,
+        );
+        let t9_res = t9.nbest_sentences(&lm, &user, 5);
+        assert!(
+            t9_res.iter().any(|s| s.sentence == "红"),
+            "expected '红' for locked tail-prefix 466->hong, got {:?}",
+            t9_res
+        );
+
+        // 2. QWERTY stray characters "niuvhao" must bridge over u/v separator and decode "你好"
+        let mut qw = IncrementalDecoder::new(DecoderMode::Qwerty, lm.bos_state());
+        qw.reset_with_input(
+            DecoderMode::Qwerty,
+            lm.bos_state(),
+            None,
+            "niuvhao",
+            Vec::new(),
+            &dicts,
+            &lm,
+            &user,
+            &cfg,
+        );
+        let qw_res = qw.nbest_sentences(&lm, &user, 5);
+        assert!(
+            qw_res.iter().any(|s| s.sentence == "你好"),
+            "expected '你好' for stray 'niuvhao', got {:?}",
+            qw_res
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_single_syllable_candidates_are_not_truncated_by_frame_size() {
+        let dir = std::env::temp_dir().join("nona_arena_uncapped_char_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let syl_yan = encode_pinyin_sequence("yan").unwrap();
+        let syl_ya = encode_pinyin_sequence("ya").unwrap();
+        let mut entries = Vec::new();
+        let mut arpa = String::from("\\data\\\nngram 1=65\n\n\\1-grams:\n-1.0 <s>\n-1.0 </s>\n");
+        // Insert 60 distinct `yan` single chars (> frame_size=36), with `彦` at rank #45
+        for i in 0..60u32 {
+            let ch = if i == 44 {
+                '彦'
+            } else {
+                char::from_u32(0x4E00 + i).unwrap()
+            };
+            let w = ch.to_string();
+            let lp = -1.0 - (i as f32) * 0.05;
+            entries.push(DictEntryInput {
+                word: w.clone(),
+                syllables: syl_yan.clone(),
+                log10_prob: 0.0,
+            });
+            arpa.push_str(&format!("{lp:.3}\t{w}\n"));
+        }
+        // Also insert a high-frequency `ya` character to verify `yan` #45 ranks BEFORE `ya`
+        entries.push(DictEntryInput {
+            word: "压".into(),
+            syllables: syl_ya,
+            log10_prob: 0.0,
+        });
+        arpa.push_str("-0.500\t压\n\\end\\\n");
+
+        let dict = NdictView::from_bytes(compile_entries_to_bytes(&entries).unwrap()).unwrap();
+        let arpa_path = dir.join("test.arpa");
+        let nlm_path = dir.join("test.nlm");
+        std::fs::write(&arpa_path, arpa).unwrap();
+        compile_arpa_to_file(&arpa_path, &nlm_path, &ArpaCompileOptions::default()).unwrap();
+        let lm = NlmView::from_file(&nlm_path).unwrap();
+
+        let user = UserStore::new_in_memory();
+        let cfg = DecodeConfig::default(); // frame_size = 36
+        let mut dec = IncrementalDecoder::new(DecoderMode::Qwerty, lm.bos_state());
+        for ch in "yan".chars() {
+            dec.push_char(ch, &[&dict], &lm, &user, &cfg);
+        }
+        let cands = dec.prefix_candidates_from(0, &[&dict], &lm, &user, usize::MAX);
+        let yan_idx = cands.iter().position(|c| c.0 == "彦").expect("彦 must not be truncated by frame_size");
+        let ya_idx = cands.iter().position(|c| c.0 == "压").expect("压 prefix char should follow yan");
+        assert!(yan_idx < 60, "彦 should be within the 60 yan characters, got idx={yan_idx}");
+        assert!(yan_idx < ya_idx, "All yan characters must precede shorter ya prefix characters");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

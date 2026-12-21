@@ -12,6 +12,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.Toast
+import androidx.core.os.UserManagerCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
@@ -21,7 +22,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import online.rayf.nonaime.BuildConfig
 import online.rayf.nonaime.R
 import online.rayf.nonaime.data.InputFeedbacks
 import online.rayf.nonaime.data.clipboard.ClipboardManager
@@ -99,7 +99,6 @@ class InputView(
     private var voiceHoldActive: Boolean = false
     private var voiceHoldPointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var voiceHoldStartY: Float = 0f
-    private var voiceHoldStartTimeMs: Long = 0L
     private var voiceInCancelZone: Boolean = false
     private var voiceHasSpeech: Boolean = false
     private var voiceComposingWritten: Boolean = false
@@ -107,8 +106,11 @@ class InputView(
     private var voiceFinishing: Boolean = false
     private var voiceCurrentStage: VoiceEngineStage = VoiceEngineStage.Idle
     private var voiceListenStartMs: Long = 0L
+    private var voiceUiGeneration: Long = 0L
+    private var fullCandidatesLoadedRevision: Long = -1L
     private var voiceLoadJob: Job? = null
     private var voiceTimerJob: Job? = null
+    private var voiceFinishJob: Job? = null
 
     val preeditBar = PreeditBarView(context).apply { visibility = INVISIBLE }
     private val keyboardFrame = FrameLayout(context).apply {
@@ -180,6 +182,12 @@ class InputView(
         ViewCompat.getRootWindowInsets(this)?.let { applyWindowInsets(it) }
     }
 
+    override fun onDetachedFromWindow() {
+        cancelVoiceIfRunning()
+        topBar.clearClipboardSuggestion()
+        super.onDetachedFromWindow()
+    }
+
     private fun applyWindowInsets(insets: WindowInsetsCompat) {
         val ignore = NonaPrefs.getInstance().advanced.ignoreSystemWindowInsets.getValue()
         val navBottom: Int
@@ -197,10 +205,13 @@ class InputView(
             val needsBottomInset = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM ||
                 ThemeManager.prefs.navbarBackground.getValue() == NavbarBackground.Full
             val rawBottom = if (needsBottomInset) maxOf(nav.bottom, mand.bottom) else 0
+            val isSideNav = nav.left > 0 || nav.right > 0
             navBottom = if (rawBottom > 0) {
                 rawBottom
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && !DeviceUtil.isSamsungOneUI) {
-                // OriginOS / Android 15 edge-to-edge fallback when fitSides omits BOTTOM
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+                DeviceUtil.isVivoOriginOS && !isSideNav
+            ) {
+                // OriginOS edge-to-edge fallback when fitSides omits BOTTOM in portrait/bottom-nav mode
                 context.navbarFrameHeight()
             } else {
                 0
@@ -304,7 +315,12 @@ class InputView(
 
     fun syncLayoutFromPrefs() {
         val prefs = NonaPrefs.getInstance()
-        val zhMode = prefs.keyboard.chineseLayoutMode.getValue()
+        val shuangpinEnabled = prefs.engine.enableShuangpin.getValue()
+        var zhMode = prefs.keyboard.chineseLayoutMode.getValue()
+        if (!shuangpinEnabled && zhMode == ChineseLayoutMode.Shuangpin) {
+            zhMode = ChineseLayoutMode.T9
+            prefs.keyboard.chineseLayoutMode.setValue(zhMode)
+        }
         lastChineseLayout = when (zhMode) {
             ChineseLayoutMode.T9 -> KeyboardCanvasView.LayoutKind.T9_ZH
             ChineseLayoutMode.Qwerty -> KeyboardCanvasView.LayoutKind.QWERTY_ZH
@@ -333,6 +349,7 @@ class InputView(
         }
         syncEngineConfig()
         topBar.updateOpenCcMode(prefs.engine.resolveOpenCcMode())
+        quickSettingsPanel?.rebuildGrid()
         updateKeyboardPaddingAndHeight()
         if (prevLayout != keyboardView.layoutKind || lastSnapshot.composing || lastSnapshot.candidates.isNotEmpty()) {
             val maxC = if (activePanel == ActivePanel.EXPANDED_CANDIDATES) 120 else 48
@@ -361,6 +378,31 @@ class InputView(
         )
     }
 
+    fun refreshClipboardPrefState() {
+        val clipPrefs = NonaPrefs.getInstance().clipboard
+        if (passwordField || !clipPrefs.clipboardSuggestion.getValue()) {
+            topBar.clearClipboardSuggestion()
+        } else {
+            val lastClip = ClipboardManager.lastEntry
+            if (lastClip != null && lastClip.text.isNotBlank() && !lastSnapshot.composing) {
+                val timeout = clipPrefs.clipboardItemTimeout.getValue()
+                val ageMs = System.currentTimeMillis() - lastClip.timestamp
+                if (timeout <= 0 || ageMs < timeout * 1000L) {
+                    val mask = clipPrefs.clipboardMaskSensitive.getValue()
+                    val disp = if (lastClip.sensitive && mask) "••••••••" else lastClip.text
+                    val remSec = if (timeout > 0) ((timeout * 1000L - ageMs) / 1000L).toInt().coerceAtLeast(1) else 0
+                    topBar.showClipboardSuggestion(lastClip.text, disp, remSec)
+                } else {
+                    ClipboardManager.clearLastEntry()
+                    topBar.clearClipboardSuggestion()
+                }
+            }
+        }
+        if (activePanel == ActivePanel.CLIPBOARD) {
+            clipboardPanel?.refresh()
+        }
+    }
+
     fun onStartInput(
         isSensitive: Boolean,
         isPassword: Boolean,
@@ -372,11 +414,14 @@ class InputView(
     ) {
         sensitiveField = isSensitive
         passwordField = isPassword
+        if (isPassword && voiceActive) {
+            cancelVoiceIfRunning()
+        }
         textEditPanel?.resetSelectionState()
         keyboardView.setEnterLabel(enterActionLabel)
         expandedPanel?.setEnterLabel(enterActionLabel)
-        if (isSensitive) {
-            ClipboardManager.clearLastEntry()
+        // Suppress clipboard suggestion only in password fields; never wipe ClipboardManager.lastEntry on URI/search bars
+        if (isPassword) {
             topBar.clearClipboardSuggestion()
         } else if (NonaPrefs.getInstance().clipboard.clipboardSuggestion.getValue()) {
             val lastClip = ClipboardManager.lastEntry
@@ -390,11 +435,14 @@ class InputView(
                     topBar.showClipboardSuggestion(lastClip.text, disp, remSec)
                 } else {
                     ClipboardManager.clearLastEntry()
+                    topBar.clearClipboardSuggestion()
                 }
             }
+        } else {
+            topBar.clearClipboardSuggestion()
         }
         val resetOnFocus = NonaPrefs.getInstance().keyboard.focusChangeResetKeyboard.getValue()
-        if (resetOnFocus || !restarting) {
+        if (!restarting && resetOnFocus) {
             showPanel(ActivePanel.KEYBOARD)
             val targetLayout = when {
                 preferNumber -> KeyboardCanvasView.LayoutKind.NUMBER
@@ -403,6 +451,9 @@ class InputView(
             }
             setActiveLayout(targetLayout)
         } else {
+            if (!restarting && activePanel == ActivePanel.EXPANDED_CANDIDATES) {
+                showPanel(ActivePanel.KEYBOARD)
+            }
             if (preferNumber) {
                 setActiveLayout(KeyboardCanvasView.LayoutKind.NUMBER)
             } else if (preferEnglish) {
@@ -432,8 +483,10 @@ class InputView(
     }
 
     fun onExternalCursorJump(fromOwnCommit: Boolean = false) {
-        if (voiceActive && !fromOwnCommit) {
-            finalizeVoiceImmediatelyForTyping()
+        if (voiceActive) {
+            if (!fromOwnCommit && !voiceHoldActive && !voiceFinishing) {
+                finalizeVoiceImmediatelyForTyping()
+            }
             return
         }
         if (lastSnapshot.composing || (!fromOwnCommit && lastSnapshot.candidates.isNotEmpty())) {
@@ -452,6 +505,9 @@ class InputView(
         }
     }
 
+    fun canHandleBackKey(): Boolean =
+        voiceActive || activePanel != ActivePanel.KEYBOARD || lastSnapshot.composing
+
     fun handleBackKey(): Boolean {
         if (voiceActive) {
             cancelVoiceIfRunning()
@@ -469,10 +525,12 @@ class InputView(
     }
 
     fun showClipboardSuggestion(rawText: String?, displayText: String? = rawText, timeoutSeconds: Int = 30) {
-        if (!sensitiveField && !lastSnapshot.composing) {
+        if (!passwordField && !lastSnapshot.composing) {
             topBar.showClipboardSuggestion(rawText, displayText, timeoutSeconds)
         }
     }
+
+    private fun primaryDisplayedCandidateIndex(): Int = topBar.candidateStrip.firstEngineIndexOrZero()
 
     private fun setActiveLayout(kind: KeyboardCanvasView.LayoutKind, shift: KeyboardCanvasView.ShiftState = KeyboardCanvasView.ShiftState.LOWER) {
         if (kind != KeyboardCanvasView.LayoutKind.NUMBER) {
@@ -496,13 +554,28 @@ class InputView(
         if (voiceActive && panel != ActivePanel.KEYBOARD) {
             cancelVoiceIfRunning()
         }
+        if (lastSnapshot.composing &&
+            (panel == ActivePanel.SYMBOLS ||
+                panel == ActivePanel.CLIPBOARD ||
+                panel == ActivePanel.TEXT_EDIT ||
+                panel == ActivePanel.QUICK_SETTINGS)
+        ) {
+            flushComposingBeforeDirectCommit(clearOnly = false)
+        }
+        val reuseKeyboard = panel == ActivePanel.KEYBOARD &&
+            activePanel == ActivePanel.KEYBOARD &&
+            keyboardView.parent === bodySlot
         activePanel = panel
-        bodySlot.removeAllViews()
+        if (!reuseKeyboard) {
+            bodySlot.removeAllViews()
+        }
         val lp = FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         when (panel) {
             ActivePanel.KEYBOARD -> {
                 expandedPanel?.resetFilters()
-                bodySlot.addView(keyboardView, lp)
+                if (!reuseKeyboard) {
+                    bodySlot.addView(keyboardView, lp)
+                }
                 topBar.clearPanelTitle(lastSnapshot.candidates.isNotEmpty())
                 topBar.showCandidates(lastSnapshot.candidates, expanded = false)
             }
@@ -518,10 +591,20 @@ class InputView(
                             handleForgetCandidate(engineIndex, candidate)
                         }
                         override fun onT9SyllableClick(option: T9SyllableOption) {
-                            renderSnapshot(NonaEngineManager.lockT9Syllable(lastSnapshot.revision, option, maxCands = 120))
+                            renderSnapshot(
+                                NonaEngineManager.lockT9Syllable(
+                                    lastSnapshot.revision,
+                                    option,
+                                    maxCands = NonaEngineManager.UNLIMITED_CANDS
+                                ),
+                                fullLoaded = true
+                            )
                         }
                         override fun onUnlockLastSyllable() {
-                            renderSnapshot(NonaEngineManager.unlockLastT9Syllable(maxCands = 120))
+                            renderSnapshot(
+                                NonaEngineManager.unlockLastT9Syllable(maxCands = NonaEngineManager.UNLIMITED_CANDS),
+                                fullLoaded = true
+                            )
                         }
                         override fun onBackspace() {
                             keyboardView.listener?.onBackspace()
@@ -537,8 +620,9 @@ class InputView(
                 }
                 p.resetFilters()
                 val offset = topBar.candidateStrip.visibleFullyFitCount()
-                val snap = NonaEngineManager.refreshSnapshot(maxCands = 120)
+                val snap = NonaEngineManager.refreshSnapshot(maxCands = NonaEngineManager.UNLIMITED_CANDS)
                 lastSnapshot = snap
+                fullCandidatesLoadedRevision = snap.revision
                 keyboardView.setEngineState(snap.composing, snap.hasLocks, snap.t9Options)
                 p.update(snap.candidates, snap.t9Options, hasLocks = snap.hasLocks, offset = offset)
                 bodySlot.addView(p, lp)
@@ -587,7 +671,8 @@ class InputView(
                     onClose = { showPanel(ActivePanel.KEYBOARD) },
                     onModeChanged = { kind ->
                         topBar.showPanelTitle(kind.title)
-                    }
+                    },
+                    isIncognito = { sensitiveField }
                 ).also { symbolPanel = it }
                 val initialKind = when (title) {
                     "表情" -> SymbolPickerPanelView.PickerKind.EMOJI
@@ -615,10 +700,14 @@ class InputView(
         }
     }
 
-    private fun renderSnapshot(snap: EngineSnapshot) {
+    private fun renderSnapshot(snap: EngineSnapshot, fullLoaded: Boolean = false) {
         lastSnapshot = snap
+        fullCandidatesLoadedRevision = if (fullLoaded) snap.revision else -1L
         if (snap.commitText.isNotEmpty()) {
+            topBar.clearClipboardSuggestion()
             service.commitText(snap.commitText)
+        } else if (snap.composing) {
+            topBar.clearClipboardSuggestion()
         }
         preeditBar.updateSpans(snap.preeditSpans)
         keyboardView.setEngineState(snap.composing, snap.hasLocks, snap.t9Options)
@@ -646,10 +735,11 @@ class InputView(
         val popup = PopupMenu(context, anchor)
         popup.menu.add(0, 1, 0, "遗忘「${candidate.display}」")
         popup.setOnMenuItemClickListener {
-            val maxC = if (activePanel == ActivePanel.EXPANDED_CANDIDATES) 120 else 48
+            val isExpanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
+            val maxC = if (isExpanded) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
             val snap = NonaEngineManager.forgetCandidate(engineIndex, maxCands = maxC)
             Toast.makeText(context, "已遗忘「${candidate.display}」", Toast.LENGTH_SHORT).show()
-            renderSnapshot(snap)
+            renderSnapshot(snap, fullLoaded = isExpanded)
             true
         }
         popup.show()
@@ -657,9 +747,10 @@ class InputView(
 
     private fun handleSelectCandidate(index: Int, appendEnglishSpace: Boolean = true) {
         val wasEnglish = keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH
-        val maxC = if (activePanel == ActivePanel.EXPANDED_CANDIDATES) 120 else 48
+        val isExpanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
+        val maxC = if (isExpanded) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
         val snap = NonaEngineManager.selectCandidate(index, maxCands = maxC)
-        renderSnapshot(snap)
+        renderSnapshot(snap, fullLoaded = isExpanded)
         if (wasEnglish && appendEnglishSpace && snap.commitText.isNotEmpty()) {
             service.commitText(" ")
         }
@@ -678,7 +769,7 @@ class InputView(
         while (lastSnapshot.composing && guard < 16) {
             guard++
             val snap = if (lastSnapshot.candidates.isNotEmpty()) {
-                NonaEngineManager.selectCandidate(0)
+                NonaEngineManager.selectCandidate(primaryDisplayedCandidateIndex())
             } else {
                 NonaEngineManager.commitRawInput()
             }
@@ -691,6 +782,7 @@ class InputView(
 
     private fun commitTextDirect(text: String, checkPairedCursor: Boolean = false) {
         flushComposingBeforeDirectCommit(clearOnly = false)
+        topBar.clearClipboardSuggestion()
         service.commitText(text)
         clearStalePredictions()
         if (checkPairedCursor && PairedSymbols.isPaired(text)) {
@@ -699,6 +791,18 @@ class InputView(
     }
 
     private fun wireCallbacks() {
+        topBar.candidateStrip.onScrollNearEnd = {
+            if (activePanel == ActivePanel.KEYBOARD &&
+                lastSnapshot.composing &&
+                fullCandidatesLoadedRevision != lastSnapshot.revision &&
+                lastSnapshot.candidates.size >= NonaEngineManager.DEFAULT_STRIP_CANDS
+            ) {
+                val snap = NonaEngineManager.refreshSnapshot(maxCands = NonaEngineManager.UNLIMITED_CANDS)
+                lastSnapshot = snap
+                fullCandidatesLoadedRevision = snap.revision
+                topBar.candidateStrip.updateCandidates(snap.candidates, preserveScroll = true)
+            }
+        }
         topBar.listener = object : InputTopBarView.Listener {
             override fun onToolbarItemClick(item: ToolbarItem) {
                 when (item) {
@@ -758,6 +862,12 @@ class InputView(
                 handleForgetCandidate(engineIndex, candidate)
             }
 
+            override fun onCandidateLayoutChanged(visibleFitCount: Int) {
+                if (activePanel == ActivePanel.EXPANDED_CANDIDATES) {
+                    expandedPanel?.updateOffset(visibleFitCount)
+                }
+            }
+
             override fun onVoiceCancelClick() {
                 cancelVoiceIfRunning()
             }
@@ -793,6 +903,7 @@ class InputView(
                 if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
                     // Static read-only en_words.ntab works everywhere except password fields
                     if (!NonaPrefs.getInstance().engine.enableEnglishCompletion.getValue() || passwordField) {
+                        topBar.clearClipboardSuggestion()
                         service.commitText(ch.toString())
                     } else {
                         renderSnapshot(NonaEngineManager.pushChar(ch))
@@ -812,6 +923,7 @@ class InputView(
                     NonaPrefs.getInstance().keyboard.t9LongPressComposingBehavior.getValue() ==
                     T9LongPressComposingBehavior.ClearAndCommit
                 flushComposingBeforeDirectCommit(clearOnly = clearOnly)
+                topBar.clearClipboardSuggestion()
                 service.commitText(text)
                 clearStalePredictions()
                 if (PairedSymbols.isPaired(text)) {
@@ -826,7 +938,9 @@ class InputView(
                     return
                 }
                 if (lastSnapshot.composing) {
-                    renderSnapshot(NonaEngineManager.backspace())
+                    val isExpanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
+                    val maxC = if (isExpanded) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
+                    renderSnapshot(NonaEngineManager.backspace(maxCands = maxC), fullLoaded = isExpanded)
                 } else if (lastSnapshot.candidates.isNotEmpty()) {
                     // Match fcitx5 two-stage Backspace: 1st tap dismisses next-word predictions without deleting text
                     clearStalePredictions()
@@ -856,9 +970,9 @@ class InputView(
                 if (lastSnapshot.composing) {
                     when (keyboardView.layoutKind) {
                         KeyboardCanvasView.LayoutKind.T9_ZH -> {
-                            // Match v0.1 fcitx5 T9: Enter selects top Chinese candidate (never raw digits)
+                            // Match v0.1 fcitx5 T9: Enter selects top displayed Chinese candidate (never raw digits)
                             if (lastSnapshot.candidates.isNotEmpty()) {
-                                handleSelectCandidate(0)
+                                handleSelectCandidate(primaryDisplayedCandidateIndex())
                             } else {
                                 renderSnapshot(NonaEngineManager.reset())
                             }
@@ -873,6 +987,7 @@ class InputView(
                         }
                     }
                 } else {
+                    topBar.clearClipboardSuggestion()
                     service.sendEnterKey()
                     clearStalePredictions()
                 }
@@ -885,19 +1000,24 @@ class InputView(
                 }
                 if (lastSnapshot.composing) {
                     if (lastSnapshot.candidates.isNotEmpty()) {
-                        handleSelectCandidate(0, appendEnglishSpace = true)
+                        handleSelectCandidate(primaryDisplayedCandidateIndex(), appendEnglishSpace = true)
                     } else {
                         renderSnapshot(NonaEngineManager.commitRawInput())
                     }
                 } else {
+                    topBar.clearClipboardSuggestion()
                     service.commitText(" ")
                     clearStalePredictions()
                 }
             }
 
-            override fun onSpaceLongPress() {
+            override fun onSpaceLongPress(pointerId: Int, lastY: Float) {
                 when (NonaPrefs.getInstance().keyboard.spaceKeyLongPressBehavior.getValue()) {
-                    SpaceLongPressBehavior.VoiceInput -> triggerVoiceEntry(fromSpaceHold = true)
+                    SpaceLongPressBehavior.VoiceInput -> triggerVoiceEntry(
+                        fromSpaceHold = true,
+                        spacePointerId = pointerId,
+                        spaceTouchY = lastY
+                    )
                     SpaceLongPressBehavior.None -> {}
                     else -> InputMethodUtil.showPicker()
                 }
@@ -919,7 +1039,7 @@ class InputView(
 
             override fun onToggleNumberLayout() {
                 if (lastSnapshot.composing) {
-                    renderSnapshot(NonaEngineManager.selectCandidate(0))
+                    renderSnapshot(NonaEngineManager.selectCandidate(primaryDisplayedCandidateIndex()))
                 } else {
                     clearStalePredictions()
                 }
@@ -933,7 +1053,7 @@ class InputView(
             override fun onToggleLang() {
                 if (lastSnapshot.composing) {
                     if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.T9_ZH && lastSnapshot.candidates.isNotEmpty()) {
-                        renderSnapshot(NonaEngineManager.selectCandidate(0))
+                        renderSnapshot(NonaEngineManager.selectCandidate(primaryDisplayedCandidateIndex()))
                     } else {
                         renderSnapshot(NonaEngineManager.commitRawInput())
                     }
@@ -1016,8 +1136,13 @@ class InputView(
         val prefs = NonaPrefs.getInstance()
         when (action) {
             QuickSettingsPanelView.ActionId.CYCLE_LAYOUT -> {
-                val all = ChineseLayoutMode.entries
-                val next = all[(prefs.keyboard.chineseLayoutMode.getValue().ordinal + 1) % all.size]
+                val available = if (prefs.engine.enableShuangpin.getValue()) {
+                    ChineseLayoutMode.entries
+                } else {
+                    listOf(ChineseLayoutMode.T9, ChineseLayoutMode.Qwerty)
+                }
+                val curIdx = available.indexOf(prefs.keyboard.chineseLayoutMode.getValue()).coerceAtLeast(0)
+                val next = available[(curIdx + 1) % available.size]
                 prefs.keyboard.chineseLayoutMode.setValue(next)
                 syncLayoutFromPrefs()
                 setActiveLayout(lastChineseLayout)
@@ -1059,12 +1184,20 @@ class InputView(
     }
 
     private fun launchSettings(route: String?) {
+        if (!UserManagerCompat.isUserUnlocked(context)) {
+            Toast.makeText(context, "请先解锁屏幕后再打开设置", Toast.LENGTH_SHORT).show()
+            return
+        }
         val intent = Intent(context, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (route != null) putExtra(MainActivity.EXTRA_SETTINGS_ROUTE, route)
         }
-        context.startActivity(intent)
-        service.requestHideSelf(0)
+        runCatching {
+            context.startActivity(intent)
+            service.requestHideSelf(0)
+        }.onFailure {
+            Toast.makeText(context, "无法打开设置页面", Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -1072,6 +1205,16 @@ class InputView(
             MotionEvent.ACTION_DOWN -> {
                 activeTouchPointerId = ev.getPointerId(0)
                 lastTouchY = ev.y
+                isPointerDown = true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (voiceHoldActive) {
+                    // Swallow extra touches while holding Space for voice so keys underneath cannot fire
+                    return true
+                }
+                val downIdx = ev.actionIndex
+                activeTouchPointerId = ev.getPointerId(downIdx)
+                lastTouchY = ev.getY(downIdx)
                 isPointerDown = true
             }
             MotionEvent.ACTION_MOVE -> {
@@ -1092,15 +1235,23 @@ class InputView(
             MotionEvent.ACTION_POINTER_UP -> {
                 val upIdx = ev.actionIndex
                 val upPid = ev.getPointerId(upIdx)
-                if (voiceHoldActive && upPid == voiceHoldPointerId) {
-                    val y = ev.getY(upIdx)
-                    val heldMs = SystemClock.uptimeMillis() - voiceHoldStartTimeMs
-                    onVoiceHoldRelease(y - voiceHoldStartY, heldMs, isSystemCancel = false)
+                if (voiceHoldActive) {
+                    if (upPid == voiceHoldPointerId) {
+                        val y = ev.getY(upIdx)
+                        onVoiceHoldRelease(y - voiceHoldStartY, isSystemCancel = false)
+                    }
                     return true
                 }
                 if (upPid == activeTouchPointerId) {
-                    isPointerDown = false
-                    activeTouchPointerId = MotionEvent.INVALID_POINTER_ID
+                    // Hand off to a remaining pointer if any so multi-touch stays tracked
+                    val nextIdx = if (upIdx == 0 && ev.pointerCount > 1) 1 else 0
+                    if (ev.pointerCount > 1 && nextIdx != upIdx) {
+                        activeTouchPointerId = ev.getPointerId(nextIdx)
+                        lastTouchY = ev.getY(nextIdx)
+                    } else {
+                        isPointerDown = false
+                        activeTouchPointerId = MotionEvent.INVALID_POINTER_ID
+                    }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -1109,9 +1260,8 @@ class InputView(
                 if (voiceHoldActive) {
                     val idx = ev.findPointerIndex(voiceHoldPointerId)
                     val y = if (idx >= 0) ev.getY(idx) else lastTouchY
-                    val heldMs = SystemClock.uptimeMillis() - voiceHoldStartTimeMs
                     activeTouchPointerId = MotionEvent.INVALID_POINTER_ID
-                    onVoiceHoldRelease(y - voiceHoldStartY, heldMs, isSystemCancel = wasCancel)
+                    onVoiceHoldRelease(y - voiceHoldStartY, isSystemCancel = wasCancel)
                     return true
                 }
                 activeTouchPointerId = MotionEvent.INVALID_POINTER_ID
@@ -1131,15 +1281,16 @@ class InputView(
         }
     }
 
-    private fun triggerVoiceEntry(fromSpaceHold: Boolean = false) {
-        if (sensitiveField || passwordField) return
+    private fun triggerVoiceEntry(
+        fromSpaceHold: Boolean = false,
+        spacePointerId: Int = MotionEvent.INVALID_POINTER_ID,
+        spaceTouchY: Float = lastTouchY
+    ) {
+        // Gate voice only on password fields (never silently block browser address/search bars)
+        if (passwordField) return
         val engine = NonaPrefs.getInstance().keyboard.voiceInputEngine.getValue()
-        if (engine == VoiceInputEngine.SystemVoiceIme || !BuildConfig.VOICE_FEATURE_ENABLED) {
-            if (!BuildConfig.VOICE_FEATURE_ENABLED) {
-                Toast.makeText(context, R.string.voice_lite_unavailable, Toast.LENGTH_SHORT).show()
-            } else {
-                switchToSystemVoiceIme()
-            }
+        if (engine == VoiceInputEngine.SystemVoiceIme) {
+            switchToSystemVoiceIme()
             return
         }
         if (!LocalVoiceEngine.hasRecordPermission(context)) {
@@ -1153,7 +1304,7 @@ class InputView(
         }
         // Commit any active composing preedit (not predictions) before recording
         if (lastSnapshot.composing) {
-            renderSnapshot(NonaEngineManager.selectCandidate(0))
+            renderSnapshot(NonaEngineManager.selectCandidate(primaryDisplayedCandidateIndex()))
         }
         renderSnapshot(NonaEngineManager.reset())
 
@@ -1166,15 +1317,25 @@ class InputView(
         val hold = fromSpaceHold && isPointerDown
         voiceActive = true
         voiceHoldActive = hold
-        voiceHoldPointerId = if (hold) activeTouchPointerId else MotionEvent.INVALID_POINTER_ID
-        voiceHoldStartY = lastTouchY
-        voiceHoldStartTimeMs = SystemClock.uptimeMillis()
+        voiceHoldPointerId = when {
+            !hold -> MotionEvent.INVALID_POINTER_ID
+            spacePointerId != MotionEvent.INVALID_POINTER_ID -> spacePointerId
+            else -> activeTouchPointerId
+        }
+        voiceHoldStartY = if (hold && spacePointerId != MotionEvent.INVALID_POINTER_ID) {
+            keyboardView.top.toFloat() + spaceTouchY
+        } else {
+            lastTouchY
+        }
         voiceInCancelZone = false
         startInlineVoiceInput(triggeredByHold = hold)
     }
 
     private fun startInlineVoiceInput(triggeredByHold: Boolean) {
+        val gen = ++voiceUiGeneration
         voiceLoadJob?.cancel()
+        voiceFinishJob?.cancel()
+        voiceFinishJob = null
         voiceTimerJob?.cancel()
         voiceSessionId = -1L
         voiceHasSpeech = false
@@ -1194,7 +1355,7 @@ class InputView(
 
         voiceLoadJob = scope.launch {
             val inv = withContext(Dispatchers.IO) { LocalVoiceEngine.inspectModels(context) }
-            if (!voiceActive) return@launch
+            if (!voiceActive || gen != voiceUiGeneration) return@launch
             val refine = NonaPrefs.getInstance().keyboard.voiceTwoPassRefine.getValue()
             val runMode = LocalVoiceEngine.resolveRunMode(inv, refine)
             if (runMode == online.rayf.nonaime.input.voice.VoiceRunMode.Unavailable) {
@@ -1208,7 +1369,8 @@ class InputView(
                 )
                 return@launch
             }
-            val hotwords = if (NonaPrefs.getInstance().keyboard.voiceHotwordsEnabled.getValue()) {
+            // Skip hotword export in incognito/sensitive fields so personal words don't leak into cache
+            val hotwords = if (!sensitiveField && NonaPrefs.getInstance().keyboard.voiceHotwordsEnabled.getValue()) {
                 NonaEngineManager.exportVoiceHotwords(200)
             } else {
                 emptyList()
@@ -1220,29 +1382,30 @@ class InputView(
                 hotwordPhrases = hotwords,
                 onStage = { stage ->
                     post {
-                        if (voiceActive) applyVoiceStageUi(stage)
+                        if (voiceActive && gen == voiceUiGeneration) applyVoiceStageUi(stage)
                     }
                 },
                 onPartial = { text ->
                     post {
-                        if (voiceActive && !voiceFinishing) {
+                        if (voiceActive && !voiceFinishing && gen == voiceUiGeneration) {
                             if (text.isNotEmpty()) {
                                 voiceHasSpeech = true
                                 voiceComposingWritten = true
-                                // Stream directly into host editor with composing underline (Gboard-style)
-                                service.setComposingText(text)
+                                // Stream directly into host editor with composing underline (Gboard-style),
+                                // applying active OpenCC Simplified/Traditional conversion seamlessly.
+                                service.setComposingText(NonaEngineManager.convertOpenCc(text))
                             }
                         }
                     }
                 },
                 onLevel = { lvl ->
                     post {
-                        if (voiceActive) topBar.voiceWaveform.updateLevel(lvl)
+                        if (voiceActive && gen == voiceUiGeneration) topBar.voiceWaveform.updateLevel(lvl)
                     }
                 },
                 onError = { msg ->
                     post {
-                        if (!voiceActive) return@post
+                        if (!voiceActive || gen != voiceUiGeneration) return@post
                         stopVoiceTimer()
                         voiceHoldActive = false
                         voiceCurrentStage = VoiceEngineStage.Error
@@ -1252,12 +1415,16 @@ class InputView(
                 },
                 onMaxDuration = {
                     post {
-                        if (voiceActive && !voiceFinishing) {
+                        if (voiceActive && !voiceFinishing && gen == voiceUiGeneration) {
                             finishVoiceAndCommit()
                         }
                     }
                 }
             )
+            if (!voiceActive || gen != voiceUiGeneration) {
+                if (id > 0L) LocalVoiceEngine.cancelSession(id)
+                return@launch
+            }
             voiceSessionId = id
             if (id > 0L) {
                 topBar.voiceWaveform.setAnimating(true)
@@ -1371,7 +1538,7 @@ class InputView(
         }
     }
 
-    private fun onVoiceHoldRelease(dyPx: Float, heldMs: Long, isSystemCancel: Boolean) {
+    private fun onVoiceHoldRelease(dyPx: Float, isSystemCancel: Boolean) {
         if (!voiceActive || !voiceHoldActive || voiceFinishing) return
         voiceHoldActive = false
         voiceHoldPointerId = MotionEvent.INVALID_POINTER_ID
@@ -1381,8 +1548,8 @@ class InputView(
             return
         }
         val speechDetected = voiceHasSpeech || (voiceSessionId > 0L && LocalVoiceEngine.hasSpeechEnergy(voiceSessionId))
-        if ((heldMs < VOICE_QUICK_RELEASE_LOCK_MS || voiceSessionId <= 0L) && !speechDetected) {
-            // Quick release before speaking (or while model is loading): stay inline in hands-free mode
+        if (!speechDetected || voiceSessionId <= 0L) {
+            // Released before speaking (or while model is still loading): stay inline in hands-free listening mode
             voiceInCancelZone = false
             InputFeedbacks.hapticFeedback(this)
             topBar.showInlineVoice(
@@ -1405,6 +1572,7 @@ class InputView(
      */
     private fun finalizeVoiceImmediatelyForTyping() {
         if (!voiceActive) return
+        ++voiceUiGeneration
         val hadDraft = voiceComposingWritten
         voiceActive = false
         voiceHoldActive = false
@@ -1415,6 +1583,8 @@ class InputView(
         voiceComposingWritten = false
         voiceLoadJob?.cancel()
         voiceLoadJob = null
+        voiceFinishJob?.cancel()
+        voiceFinishJob = null
         stopVoiceTimer()
         val sid = voiceSessionId
         if (sid > 0L) {
@@ -1438,6 +1608,7 @@ class InputView(
             }
             return
         }
+        val gen = voiceUiGeneration
         voiceFinishing = true
         voiceHoldActive = false
         stopVoiceTimer()
@@ -1447,35 +1618,40 @@ class InputView(
             holding = false,
             refining = true
         )
-        scope.launch {
+        voiceFinishJob?.cancel()
+        voiceFinishJob = scope.launch {
             val res = withContext(Dispatchers.Default) {
                 LocalVoiceEngine.finishSession(sid)
             }
+            if (gen != voiceUiGeneration || !voiceActive) return@launch
             voiceSessionId = -1L
-            if (voiceActive) {
-                val text = res?.finalText.orEmpty()
-                if (text.isNotBlank()) {
-                    // Atomically replaces the live setComposingText draft with Pass 2 refined + punctuated text
-                    service.commitText(text)
-                    if (!sensitiveField) {
-                        val clause = SurroundingContextExtractor.extract(text)
-                        if (clause.isNotEmpty()) {
-                            NonaEngineManager.setSurroundingContext(clause)
-                        }
+            val text = res.finalText
+            if (text.isNotBlank()) {
+                // Atomically replaces the live setComposingText draft with Pass 2 refined + punctuated text
+                // converted to the active Simplified/Traditional variant.
+                val displayCommit = NonaEngineManager.convertOpenCc(text)
+                topBar.clearClipboardSuggestion()
+                service.commitText(displayCommit)
+                if (!sensitiveField) {
+                    val clause = SurroundingContextExtractor.extract(text)
+                    if (clause.isNotEmpty()) {
+                        NonaEngineManager.setSurroundingContext(clause)
                     }
-                } else if (voiceComposingWritten) {
-                    service.setComposingText("")
-                    service.finishComposingText()
                 }
-                voiceComposingWritten = false
-                voiceFinishing = false
-                voiceActive = false
-                topBar.hideInlineVoice(lastSnapshot.candidates.isNotEmpty())
+            } else if (voiceComposingWritten) {
+                service.setComposingText("")
+                service.finishComposingText()
             }
+            voiceComposingWritten = false
+            voiceFinishing = false
+            voiceActive = false
+            voiceFinishJob = null
+            topBar.hideInlineVoice(lastSnapshot.candidates.isNotEmpty())
         }
     }
 
     private fun cancelVoiceIfRunning() {
+        ++voiceUiGeneration
         val hadDraft = voiceComposingWritten
         voiceActive = false
         voiceHoldActive = false
@@ -1486,6 +1662,8 @@ class InputView(
         voiceComposingWritten = false
         voiceLoadJob?.cancel()
         voiceLoadJob = null
+        voiceFinishJob?.cancel()
+        voiceFinishJob = null
         stopVoiceTimer()
         val sid = voiceSessionId
         if (sid > 0L) {
@@ -1497,9 +1675,5 @@ class InputView(
             service.finishComposingText()
         }
         topBar.hideInlineVoice(lastSnapshot.candidates.isNotEmpty())
-    }
-
-    companion object {
-        private const val VOICE_QUICK_RELEASE_LOCK_MS = 550L
     }
 }

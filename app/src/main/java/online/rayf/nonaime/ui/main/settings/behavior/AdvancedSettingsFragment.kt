@@ -13,9 +13,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import online.rayf.nonaime.NonaApplication
 import online.rayf.nonaime.R
 import online.rayf.nonaime.data.UserDataManager
 import online.rayf.nonaime.data.prefs.NonaPrefs
@@ -38,32 +40,48 @@ class AdvancedSettingsFragment : SettingsScreenFragment() {
     private lateinit var exportLauncher: ActivityResultLauncher<String>
     private lateinit var importLauncher: ActivityResultLauncher<String>
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(KEY_EXPORT_TIMESTAMP, exportTimestamp)
+        outState.putBoolean(KEY_EXPORT_INCLUDE_CLIPBOARD, exportIncludeClipboard)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            exportTimestamp = savedInstanceState.getLong(KEY_EXPORT_TIMESTAMP, exportTimestamp)
+            exportIncludeClipboard = savedInstanceState.getBoolean(KEY_EXPORT_INCLUDE_CLIPBOARD, true)
+        }
         importLauncher =
             registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
                 if (uri == null) return@registerForActivityResult
                 val ctx = requireContext()
                 val cr = ctx.contentResolver
                 lifecycleScope.withLoadingDialog(ctx) {
-                    val name = cr.queryFileName(uri) ?: return@withLoadingDialog
-                    if (!name.endsWith(".zip")) {
+                    val name = cr.queryFileName(uri)
+                        ?: uri.lastPathSegment?.substringAfterLast('/')
+                    if (name != null && !name.lowercase().endsWith(".zip")) {
                         ctx.importErrorDialog(R.string.exception_user_data_filename, name)
                         return@withLoadingDialog
                     }
                     try {
-                        NonaEngineManager.shutdown()
+                        NonaPrefs.isRestoringAndExiting = true
+                        NonaEngineManager.shutdown(flush = false)
                         val metadata = withContext(Dispatchers.IO) {
-                            val inputStream = cr.openInputStream(uri)!!
-                            UserDataManager.import(inputStream).getOrThrow()
+                            val inputStream = cr.openInputStream(uri)
+                                ?: throw IllegalStateException("Cannot open backup archive")
+                            inputStream.use { UserDataManager.import(it).getOrThrow() }
                         }
                         AppUtil.showRestartNotification(ctx)
                         ctx.toast(getString(R.string.user_data_imported, formatDateTime(metadata.exportTime)))
-                        lifecycleScope.launch {
-                            delay(400L)
-                            AppUtil.exit()
+                        NonaApplication.getInstance().coroutineScope.launch {
+                            withContext(NonCancellable) {
+                                delay(400L)
+                                AppUtil.exit()
+                            }
                         }
                     } catch (e: Exception) {
+                        NonaPrefs.isRestoringAndExiting = false
                         NonaEngineManager.ensureInitialized(ctx.applicationContext)
                         ctx.importErrorDialog(e)
                     }
@@ -77,12 +95,15 @@ class AdvancedSettingsFragment : SettingsScreenFragment() {
                     try {
                         withContext(Dispatchers.IO) {
                             NonaEngineManager.flushUserStore()
-                            val outputStream = ctx.contentResolver.openOutputStream(uri)!!
-                            UserDataManager.export(
-                                outputStream,
-                                exportTimestamp,
-                                includeClipboard = exportIncludeClipboard
-                            ).getOrThrow()
+                            val outputStream = ctx.contentResolver.openOutputStream(uri)
+                                ?: throw IllegalStateException("Cannot open output stream")
+                            outputStream.use {
+                                UserDataManager.export(
+                                    it,
+                                    exportTimestamp,
+                                    includeClipboard = exportIncludeClipboard
+                                ).getOrThrow()
+                            }
                         }
                     } catch (e: Exception) {
                         ctx.toast(e)
@@ -136,5 +157,10 @@ class AdvancedSettingsFragment : SettingsScreenFragment() {
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()
         }
+    }
+
+    companion object {
+        private const val KEY_EXPORT_TIMESTAMP = "export_timestamp"
+        private const val KEY_EXPORT_INCLUDE_CLIPBOARD = "export_include_clipboard"
     }
 }

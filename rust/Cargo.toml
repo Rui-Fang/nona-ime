@@ -12,9 +12,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-license = "LGPL-2.1-or-later"
+license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 nona-pinyin = { path = "crates/nona-pinyin" }
@@ -36,7 +36,6 @@ jni = "0.21"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
 strip = "symbols"
 
 [profile.bench]

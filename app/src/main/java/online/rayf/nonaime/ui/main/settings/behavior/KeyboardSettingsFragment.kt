@@ -16,7 +16,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import online.rayf.nonaime.BuildConfig
 import online.rayf.nonaime.R
 import online.rayf.nonaime.data.InputFeedbacks.InputFeedbackMode
 import online.rayf.nonaime.data.prefs.NonaPrefs
@@ -126,7 +125,13 @@ class KeyboardSettingsFragment : SettingsScreenFragment() {
 
         // Layout & Input
         section(R.string.settings_cat_keyboard_layout)
-        enumChoice(R.string.chinese_layout_mode, kb.chineseLayoutMode, ChineseLayoutMode.entries)
+        val shuangpinEnabled = NonaPrefs.getInstance().engine.enableShuangpin.getValue()
+        val layoutOptions = if (shuangpinEnabled) {
+            ChineseLayoutMode.entries
+        } else {
+            listOf(ChineseLayoutMode.T9, ChineseLayoutMode.Qwerty)
+        }
+        enumChoice(R.string.chinese_layout_mode, kb.chineseLayoutMode, layoutOptions)
         enumChoice(R.string.t9_long_press_composing_behavior, kb.t9LongPressComposingBehavior, T9LongPressComposingBehavior.entries)
         enumChoice(R.string.space_long_press_behavior, kb.spaceKeyLongPressBehavior, SpaceLongPressBehavior.entries)
         switch(R.string.space_swipe_move_cursor, kb.spaceSwipeMoveCursor)
@@ -142,66 +147,63 @@ class KeyboardSettingsFragment : SettingsScreenFragment() {
         // Voice Input
         section(R.string.settings_cat_voice)
         val inv = voiceInventory ?: LocalVoiceEngine.cachedModels()
-        val isLocalVoice = BuildConfig.VOICE_FEATURE_ENABLED && kb.voiceInputEngine.getValue() == VoiceInputEngine.LocalOffline
-        if (BuildConfig.VOICE_FEATURE_ENABLED) {
-            enumChoice(R.string.voice_input_engine, kb.voiceInputEngine, VoiceInputEngine.entries)
-            if (isLocalVoice) {
-                switch(R.string.voice_two_pass_refine, kb.voiceTwoPassRefine)
-                switch(R.string.voice_hotwords_enabled, kb.voiceHotwordsEnabled, R.string.voice_hotwords_enabled_summary)
-                slider(R.string.voice_idle_unload_minutes, kb.voiceIdleUnloadMinutes)
-            }
-            action(
-                R.string.voice_model_status_title,
-                summaryText = LocalVoiceEngine.formatDetailedStatus(context, inv)
-            ) {
-                if (kb.voiceInputEngine.getValue() == VoiceInputEngine.LocalOffline) {
-                    if (!LocalVoiceEngine.hasRecordPermission(context)) {
-                        VoicePermissionActivity.launch(context)
-                    } else {
-                        lifecycleScope.launch {
-                            val fresh = withContext(Dispatchers.IO) { LocalVoiceEngine.inspectModels(context) }
-                            if (isAdded) {
-                                voiceInventory = fresh
-                                refreshScreen()
-                                if (!fresh.hasAnyModel) launchVoiceZipPicker()
-                            }
+        val isLocalVoice = kb.voiceInputEngine.getValue() == VoiceInputEngine.LocalOffline
+        enumChoice(R.string.voice_input_engine, kb.voiceInputEngine, VoiceInputEngine.entries)
+        if (isLocalVoice) {
+            switch(R.string.voice_two_pass_refine, kb.voiceTwoPassRefine)
+            switch(R.string.voice_hotwords_enabled, kb.voiceHotwordsEnabled, R.string.voice_hotwords_enabled_summary)
+            slider(R.string.voice_idle_unload_minutes, kb.voiceIdleUnloadMinutes)
+        }
+        action(
+            R.string.voice_model_status_title,
+            summaryText = LocalVoiceEngine.formatDetailedStatus(context, inv)
+        ) {
+            if (kb.voiceInputEngine.getValue() == VoiceInputEngine.LocalOffline) {
+                if (!LocalVoiceEngine.hasRecordPermission(context)) {
+                    VoicePermissionActivity.launch(context)
+                } else {
+                    lifecycleScope.launch {
+                        val fresh = withContext(Dispatchers.IO) { LocalVoiceEngine.inspectModels(context) }
+                        if (isAdded) {
+                            voiceInventory = fresh
+                            refreshScreen()
+                            if (!fresh.hasAnyModel) launchVoiceZipPicker()
                         }
                     }
                 }
             }
-            if (isLocalVoice) {
-                action(R.string.voice_quick_deploy_title, summaryRes = R.string.voice_quick_deploy_summary) {
-                    showQuickDeployVoiceDialog()
-                }
-                action(R.string.voice_import_model_title, summaryRes = R.string.voice_import_model_summary) {
-                    launchVoiceZipPicker()
-                }
-                if (inv?.hasAnyModel == true) {
-                    action(R.string.voice_clear_models_title) {
-                        val rootPath = VoiceModelLocator.primaryAsrDir(context).absolutePath
-                        MaterialAlertDialogBuilder(context)
-                            .setTitle(R.string.voice_clear_models_title)
-                            .setMessage(context.getString(R.string.voice_clear_models_confirm, rootPath))
-                            .setNegativeButton(android.R.string.cancel, null)
-                            .setPositiveButton(R.string.delete) { _, _ ->
-                                lifecycleScope.launch {
-                                    VoiceModelImporter.clearAllModels(context)
-                                    if (isAdded) {
-                                        refreshVoiceInventoryAsync()
-                                        context.toast(R.string.voice_clear_models_done)
-                                    }
+        }
+        if (isLocalVoice) {
+            action(R.string.voice_quick_deploy_title, summaryRes = R.string.voice_quick_deploy_summary) {
+                showQuickDeployVoiceDialog()
+            }
+            action(R.string.voice_import_model_title, summaryRes = R.string.voice_import_model_summary) {
+                launchVoiceZipPicker()
+            }
+            if (inv?.hasAnyModel == true) {
+                action(R.string.voice_clear_models_title) {
+                    val rootPath = VoiceModelLocator.primaryAsrDir(context).absolutePath
+                    MaterialAlertDialogBuilder(context)
+                        .setTitle(R.string.voice_clear_models_title)
+                        .setMessage(context.getString(R.string.voice_clear_models_confirm, rootPath))
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.delete) { _, _ ->
+                            lifecycleScope.launch {
+                                VoiceModelImporter.clearAllModels(context)
+                                if (isAdded) {
+                                    refreshVoiceInventoryAsync()
+                                    context.toast(R.string.voice_clear_models_done)
                                 }
                             }
-                            .show()
-                    }
+                        }
+                        .show()
                 }
             }
         }
-        val showSystemVoicePicker = !BuildConfig.VOICE_FEATURE_ENABLED ||
-            (kb.voiceInputEngine.getValue() == VoiceInputEngine.SystemVoiceIme && (
-                ToolbarItem.BuiltinItem(ToolbarItem.Builtin.VoiceInput) in kb.toolbarItems.getValue() ||
-                    kb.spaceKeyLongPressBehavior.getValue() == SpaceLongPressBehavior.VoiceInput
-                ))
+        val showSystemVoicePicker = kb.voiceInputEngine.getValue() == VoiceInputEngine.SystemVoiceIme && (
+            ToolbarItem.BuiltinItem(ToolbarItem.Builtin.VoiceInput) in kb.toolbarItems.getValue() ||
+                kb.spaceKeyLongPressBehavior.getValue() == SpaceLongPressBehavior.VoiceInput
+            )
         if (showSystemVoicePicker) {
             val pm = context.packageManager
             val voiceMethods = InputMethodUtil.listVoiceInputMethods()
@@ -251,9 +253,7 @@ class KeyboardSettingsFragment : SettingsScreenFragment() {
         enumChoice(R.string.button_haptic_feedback, kb.hapticOnKeyPress, InputFeedbackMode.entries)
         if (hapticEnabled) {
             switch(R.string.button_up_haptic_feedback, kb.hapticOnKeyUp)
-        }
-        switch(R.string.haptic_on_repeat, kb.hapticOnRepeat)
-        if (hapticEnabled) {
+            switch(R.string.haptic_on_repeat, kb.hapticOnRepeat)
             twinSlider(
                 R.string.button_vibration_milliseconds,
                 R.string.button_press, kb.buttonPressVibrationMilliseconds,

@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "nona-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nona-dict",
  "nona-engine",
@@ -165,11 +165,12 @@ dependencies = [
  "nona-pinyin",
  "nona-text",
  "nona-user",
+ "rustc-hash",
 ]
 
 [[package]]
 name = "nona-dict"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crc32fast",
  "memmap2",
@@ -181,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "nona-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nona-dict",
  "nona-lm",
@@ -195,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "nona-jni"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jni",
  "nona-dict",
@@ -208,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "nona-lm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crc32fast",
  "memmap2",
@@ -218,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "nona-pinyin"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bitflags",
  "rustc-hash",
@@ -227,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "nona-text"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "memmap2",
  "nona-pinyin",
@@ -237,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "nona-user"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nona-lm",
  "nona-pinyin",

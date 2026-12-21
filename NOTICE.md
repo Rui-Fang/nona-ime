@@ -1,14 +1,16 @@
 # Third-Party Notices & Upstream Attribution
 
-Nona IME (`online.rayf.nonaime`) is distributed under the **GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)**, matching its upstream `fcitx5-android` foundation.
+Nona IME (`online.rayf.nonaime`) is distributed as a combined work under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)** (upgraded from `LGPL-2.1-or-later` pursuant to Section 3 of LGPL-2.1 to incorporate `iDvel/rime-ice`).
 
 ## Core Upstream Components & Data Sources
 
 | Component | Upstream Repository | License | Usage in Nona IME |
 | :--- | :--- | :--- | :--- |
 | `fcitx5-android` (`0.1.3`) | https://github.com/fcitx5-android/fcitx5-android | LGPL-2.1-or-later | Android IME service shell, themes, settings UI infrastructure, Gradle conventions |
-| `libime` data tarballs | https://github.com/fcitx/libime | LGPL-2.1-or-later | Upstream Chinese Pinyin dictionary, stroke table, English dictionary, and ARPA language model compiled into zero-copy `.ndict` / `.nlm` / `.ntab` assets at build time |
-| `OpenCC` (`1.4.2`) | https://github.com/BYVoid/OpenCC | Apache-2.0 | Simplified/Traditional Chinese conversion dictionary tables compiled into `opencc.ntab` at build time |
-| `sherpa-onnx` (`2.0.4`) | https://github.com/k2-fsa/sherpa-onnx | Apache-2.0 | On-device offline speech recognition runtime (Full flavor only; downloaded & SHA-256 verified at build time) |
+| `libime` data tarballs | https://github.com/fcitx/libime | LGPL-2.1-or-later | Upstream Chinese Pinyin pronunciation probabilities, stroke table, English dictionary, and 3-gram ARPA language model (`lm_sc.arpa`) compiled into zero-copy `.ndict` / `.nlm` / `.ntab` assets at build time |
+| `rime-ice` (`a324536`) | https://github.com/iDvel/rime-ice | GPL-3.0-or-later | Modern Simplified Chinese lexicon (`8105`, `base`, `ext`, `others`, `41448`) quantile-calibrated with `lm_sc.arpa` and compiled into `base.ndict` / `base.nlm` at build time |
+| `libchewing-data` (`c44e81a`) | https://github.com/chewing/libchewing-data | LGPL-2.1-or-later | Taiwan Traditional Chinese lexicon & corpus frequencies (`dict/chewing/tsi.csv`) compiled into the auto-mounted `tw_extra.ndict` overlay at build time |
+| `OpenCC` (`1.4.2`) | https://github.com/BYVoid/OpenCC | Apache-2.0 | Simplified/Traditional Chinese conversion tables (`opencc.ntab`) and TW/HK regional phrase tables (`TWPhrasesRev.txt`, `HKPhrasesRev.txt`) |
+| `sherpa-onnx` (`2.0.4`) | https://github.com/k2-fsa/sherpa-onnx | Apache-2.0 | On-device offline speech recognition runtime (downloaded & SHA-256 verified at build time) |
 
 All original upstream copyright notices and SPDX headers have been preserved in source files.

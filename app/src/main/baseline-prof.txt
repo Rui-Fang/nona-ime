@@ -5,10 +5,13 @@ HSPLonline/rayf/nonaime/engine/NonaEngineManager;->**(**)**
 HSPLonline/rayf/nonaime/engine/EngineSnapshot;->**(**)**
 HSPLonline/rayf/nonaime/input/NonaInputMethodService;->**(**)**
 HSPLonline/rayf/nonaime/input/InputView;->**(**)**
+HSPLonline/rayf/nonaime/input/cursor/CursorTracker;->**(**)**
+HSPLonline/rayf/nonaime/input/keyboard/T9PopupMapping;->**(**)**
 HSPLonline/rayf/nonaime/input/canvas/KeyboardCanvasView;->**(**)**
 HSPLonline/rayf/nonaime/input/canvas/InputTopBarView;->**(**)**
 HSPLonline/rayf/nonaime/input/canvas/CandidateStripView;->**(**)**
 HSPLonline/rayf/nonaime/input/canvas/PreeditBarView;->**(**)**
 HSPLonline/rayf/nonaime/input/canvas/ExpandedCandidatePanelView;->**(**)**
 HSPLonline/rayf/nonaime/data/prefs/NonaPrefs;->**(**)**
+HSPLonline/rayf/nonaime/data/prefs/NonaPrefs$**;->**(**)**
 HSPLonline/rayf/nonaime/data/theme/ThemeManager;->**(**)**

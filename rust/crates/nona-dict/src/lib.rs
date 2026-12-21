@@ -12,7 +12,8 @@ pub use compiler::{
 };
 pub use format::{FLAG_LM_PRESORTED, NDICT_MAGIC};
 pub use importers::{
-    load_libime_binary_dict, load_libime_text_dict, load_rime_yaml_dict, load_scel_dict,
+    load_chewing_csv_raw, load_libime_binary_dict, load_libime_text_dict, load_rime_yaml_dict,
+    load_rime_yaml_single_raw, load_scel_dict,
 };
 pub use reader::{DictEntryRef, NdictView};
 

@@ -23,9 +23,23 @@ class RecentlyUsed(val type: String, val limit: Int) {
 
     private val map = LinkedHashMap<String, Boolean>(limit).apply {
         (migrate() ?: load()).forEach { put(it, true) }
+        trimToLimit(this)
     }
 
     val items: List<String> get() = map.keys.reversed()
+
+    private fun trimToLimit(target: LinkedHashMap<String, Boolean>) {
+        val cap = limit.coerceAtLeast(1)
+        while (target.size > cap) {
+            val it = target.entries.iterator()
+            if (it.hasNext()) {
+                it.next()
+                it.remove()
+            } else {
+                break
+            }
+        }
+    }
 
     private fun load(): List<String> {
         val rawValue = sharedPreferences.getString(type, "") ?: ""
@@ -51,6 +65,7 @@ class RecentlyUsed(val type: String, val limit: Int) {
             if (map.containsKey(item)) map.remove(item)
             map.put(item, true)
         }
+        trimToLimit(map)
         save()
     }
 

@@ -72,10 +72,14 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
     let mut dedup: FxHashMap<(Vec<SyllableId>, String), i16> = FxHashMap::default();
     dedup.reserve(entries.len());
     for e in entries {
-        if e.word.is_empty() || e.syllables.is_empty() || e.word.len() > u16::MAX as usize {
+        if e.word.is_empty()
+            || e.syllables.is_empty()
+            || e.syllables.len() > 64
+            || e.word.len() > u16::MAX as usize
+        {
             continue;
         }
-        let q = (e.log10_prob * 1000.0).round().clamp(-32000.0, 0.0) as i16;
+        let q = (e.log10_prob * 1000.0).round().clamp(-32000.0, 15000.0) as i16;
         dedup
             .entry((e.syllables.clone(), e.word.clone()))
             .and_modify(|old| {

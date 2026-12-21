@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "online.rayf.nonaime.build_logic"
-version = "0.3.0"
+version = "0.4.0"
 
 java {
     withSourcesJar()

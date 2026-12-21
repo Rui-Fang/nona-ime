@@ -15,6 +15,8 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.updateLayoutParams
+import androidx.core.view.updatePadding
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -30,9 +32,11 @@ import online.rayf.nonaime.R
 import online.rayf.nonaime.engine.ExternalDictMeta
 import online.rayf.nonaime.engine.NonaEngineManager
 import online.rayf.nonaime.ui.common.withLoadingDialog
+import online.rayf.nonaime.utils.m3BorderlessRipple
 import online.rayf.nonaime.utils.m3Color
 import online.rayf.nonaime.utils.queryFileName
 import online.rayf.nonaime.utils.dp
+import java.io.File
 
 /**
  * Native Material 3 External Dictionary Manager (.ndict).
@@ -84,7 +88,8 @@ class PinyinDictionaryFragment : Fragment() {
             val toggle = MaterialSwitch(ctx)
             val deleteBtn = ImageButton(ctx).apply {
                 setImageResource(R.drawable.ic_baseline_delete_24)
-                background = null
+                background = ctx.m3BorderlessRipple(20f)
+                contentDescription = ctx.getString(R.string.delete)
                 setColorFilter(ctx.m3Color(com.google.android.material.R.attr.colorOnSurfaceVariant))
             }
             row.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -106,7 +111,7 @@ class PinyinDictionaryFragment : Fragment() {
             holder.toggle.setOnCheckedChangeListener(null)
             holder.toggle.isChecked = item.enabled
             holder.toggle.setOnCheckedChangeListener { _, checked ->
-                lifecycleScope.launch(Dispatchers.IO) {
+                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                     NonaEngineManager.setExternalDictEnabled(ctx.applicationContext, item.id, checked)
                     withContext(Dispatchers.Main) { reloadList() }
                 }
@@ -117,7 +122,7 @@ class PinyinDictionaryFragment : Fragment() {
                     .setMessage(item.name)
                     .setNegativeButton(android.R.string.cancel, null)
                     .setPositiveButton(android.R.string.ok) { _, _ ->
-                        lifecycleScope.launch(Dispatchers.IO) {
+                        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                             NonaEngineManager.deleteExternalDict(ctx.applicationContext, item.id)
                             withContext(Dispatchers.Main) { reloadList() }
                         }
@@ -156,22 +161,28 @@ class PinyinDictionaryFragment : Fragment() {
         }
         val fab = FloatingActionButton(ctx).apply {
             setImageResource(R.drawable.ic_baseline_plus_24)
+            contentDescription = ctx.getString(R.string.add)
             setOnClickListener {
                 importLauncher.launch(arrayOf("*/*"))
             }
         }
+        val baseListBottom = ctx.dp(88)
+        val baseFabMargin = ctx.dp(16)
         rootView.addView(recyclerView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         rootView.addView(emptyView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         rootView.addView(
             fab,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
-                setMargins(ctx.dp(16), ctx.dp(16), ctx.dp(16), ctx.dp(16))
+                setMargins(baseFabMargin, baseFabMargin, baseFabMargin, baseFabMargin)
             }
         )
-        ViewCompat.setOnApplyWindowInsetsListener(fab) { v, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(rootView) { _, insets ->
             val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
-            (v.layoutParams as FrameLayout.LayoutParams).bottomMargin = ctx.dp(16) + nav.bottom
+            fab.updateLayoutParams<FrameLayout.LayoutParams> {
+                bottomMargin = baseFabMargin + nav.bottom
+            }
+            recyclerView.updatePadding(bottom = baseListBottom + nav.bottom)
             insets
         }
         return rootView
@@ -183,21 +194,51 @@ class PinyinDictionaryFragment : Fragment() {
         val pendingUri = arguments?.getString("uri")
         if (!pendingUri.isNullOrEmpty()) {
             arguments?.remove("uri")
-            importUri(Uri.parse(pendingUri))
+            promptAndImportExternalUri(Uri.parse(pendingUri))
         }
+    }
+
+    private fun promptAndImportExternalUri(uri: Uri) {
+        val ctx = requireContext()
+        // Reject file:// URIs pointing inside this app's own private data directory
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val rawPath = uri.path ?: return
+            val insideData = runCatching {
+                val dataRoot = File(ctx.applicationInfo.dataDir).canonicalPath
+                val target = File(rawPath).canonicalPath
+                target == dataRoot || target.startsWith(dataRoot + File.separator)
+            }.getOrDefault(true)
+            if (insideData) return
+        }
+        val displayName = ctx.contentResolver.queryFileName(uri)
+            ?: uri.lastPathSegment?.substringAfterLast('/')
+            ?: uri.toString()
+        MaterialAlertDialogBuilder(ctx)
+            .setTitle(R.string.external_dicts_title)
+            .setMessage(ctx.getString(R.string.external_dict_import_confirm_fmt, displayName))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ -> importUri(uri) }
+            .show()
     }
 
     private fun reloadList() {
         val ctx = context ?: return
-        entries = NonaEngineManager.listExternalDicts(ctx.applicationContext)
-        adapter.notifyDataSetChanged()
-        emptyView.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
+        val appCtx = ctx.applicationContext
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val loaded = NonaEngineManager.listExternalDicts(appCtx)
+            withContext(Dispatchers.Main) {
+                if (!isAdded) return@withContext
+                entries = loaded
+                adapter.notifyDataSetChanged()
+                emptyView.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
+            }
+        }
     }
 
     private fun importUri(uri: Uri) {
         val ctx = requireContext()
         val cr = ctx.contentResolver
-        lifecycleScope.withLoadingDialog(ctx, R.string.external_dict_compiling) {
+        viewLifecycleOwner.lifecycleScope.withLoadingDialog(ctx, R.string.external_dict_compiling) {
             val fileName = cr.queryFileName(uri)
                 ?: uri.lastPathSegment?.substringAfterLast('/')
                 ?: "imported.dict.yaml"

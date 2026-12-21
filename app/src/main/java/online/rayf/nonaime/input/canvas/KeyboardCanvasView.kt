@@ -38,7 +38,7 @@ import kotlin.math.min
  * - Left-column scrollable T9 syllable/symbol rail (subtle hairline divider + fade in borderless mode)
  * - Right-column dynamic `,` <-> unhighlighted `解锁` key
  * - Tall 2-row merged Enter key with identical geometry in bordered and borderless modes
- * - Long-press `abc2ABC` / `1` `[1|@|.|/|:]` floating selection overlay
+ * - Gboard-style 2-row T9 long-press directional overlay with swipe-down case toggle
  * - Backspace repeat + left-swipe clear, Space swipe cursor movement + long-press voice/IME switcher
  */
 class KeyboardCanvasView(context: Context) : View(context) {
@@ -91,7 +91,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
         fun onBackspaceSwipeLeft()
         fun onEnter()
         fun onSpace()
-        fun onSpaceLongPress()
+        fun onSpaceLongPress(pointerId: Int = MotionEvent.INVALID_POINTER_ID, lastY: Float = 0f)
         fun onSpaceSwipeCursor(steps: Int)
         fun onUnlockLastSyllable()
         fun onT9SyllableClick(option: T9SyllableOption)
@@ -164,10 +164,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private var activeLongPressPointerId: Int = -1
     private var activePopupSpec: T9PopupMapping.PopupSpec? = null
     private var activePopupAnchor: RectF? = null
-    private var activePopupSelectedIdx: Int = -1
+    private var popupGestureState: T9PopupMapping.GestureState = T9PopupMapping.GestureState()
     private var popupOriginX: Float = 0f
-    private var popupSlideUnlocked: Boolean = false
-    private var popupCellW: Float = 34f * density
+    private var popupOriginY: Float = 0f
 
     // Paints & geometry scratch objects (reused, zero alloc in onDraw)
     private val bgPaint = Paint()
@@ -233,11 +232,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
                     ps.consumed = true
                     activePopupSpec = spec
                     activePopupAnchor = RectF(key.rect)
-                    activePopupSelectedIdx = spec.initialFocusColumn
+                    popupGestureState = T9PopupMapping.GestureState()
                     popupOriginX = ps.lastX
-                    popupSlideUnlocked = false
+                    popupOriginY = ps.lastY
                     InputFeedbacks.hapticFeedback(this, longPress = true)
-                    invalidate()
+                    invalidateWithPopup(hadNegativePopup = key.rect.top < 80f * density)
                 }
             }
             KeyRole.ALPHA -> {
@@ -278,7 +277,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
             KeyRole.SPACE -> {
                 ps.consumed = true
                 InputFeedbacks.hapticFeedback(this, longPress = true)
-                listener?.onSpaceLongPress()
+                listener?.onSpaceLongPress(pid, ps.lastY)
                 invalidate()
             }
             else -> {}
@@ -318,13 +317,23 @@ class KeyboardCanvasView(context: Context) : View(context) {
     }
 
     fun setLayout(kind: LayoutKind, shift: ShiftState = shiftState) {
-        val changed = layoutKind != kind || shiftState != shift
+        val kindChanged = layoutKind != kind
+        val shiftChanged = shiftState != shift
         layoutKind = kind
         shiftState = shift
-        if (changed) {
+        if (kindChanged) {
             railScrollY = 0f
             cancelAllPointers()
             rebuildGeometry()
+            invalidate()
+        } else if (shiftChanged) {
+            // Preserve concurrent multi-touch pointers across English auto-unshift by rebinding key refs by id
+            rebuildGeometry()
+            for (i in 0 until activePointers.size()) {
+                val ps = activePointers.valueAt(i)
+                val oldKey = ps.key ?: continue
+                ps.key = keys.firstOrNull { it.id == oldKey.id }
+            }
             invalidate()
         }
     }
@@ -791,7 +800,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
         val spec = activePopupSpec
         val anchor = activePopupAnchor
         if (spec != null && anchor != null) {
-            drawLongPressPopup(canvas, spec, anchor, activePopupSelectedIdx)
+            drawLongPressPopup(canvas, spec, anchor, popupGestureState)
         }
     }
 
@@ -903,7 +912,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
             key.rect.bottom - marginVPx
         )
 
-        val shouldDrawCard = keyBorder || key.isAccentStyle || key.role == KeyRole.SPACE
+        val shouldDrawCard = keyBorder || key.isAccentStyle || (key.role == KeyRole.SPACE && !key.isAltStyle)
         if (shouldDrawCard) {
             if (keyBorder && !keyBorderStroke && theme.keyShadowColor != 0) {
                 canvas.drawRoundRect(
@@ -1064,43 +1073,153 @@ class KeyboardCanvasView(context: Context) : View(context) {
         canvas.drawLine(xCx + xr, cy - xr, xCx - xr, cy + xr, iconStrokePaint)
     }
 
+    private fun drawPopupCell(
+        canvas: Canvas,
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float,
+        label: String,
+        selected: Boolean
+    ) {
+        if (selected) {
+            popupCellRect.set(
+                left + 2f * density,
+                top + 2f * density,
+                left + width - 2f * density,
+                top + height - 2f * density
+            )
+            canvas.drawRoundRect(popupCellRect, 6f * density, 6f * density, popupSelPaint)
+            popupTextPaint.color = theme.accentKeyTextColor
+        } else {
+            popupTextPaint.color = theme.popupTextColor
+        }
+        val fm = popupTextPaint.fontMetrics
+        val baseline = top + height * 0.5f - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(label, left + width * 0.5f, baseline, popupTextPaint)
+    }
+
     private fun drawLongPressPopup(
         canvas: Canvas,
         spec: T9PopupMapping.PopupSpec,
         anchor: RectF,
-        selectedIdx: Int
+        gesture: T9PopupMapping.GestureState
     ) {
-        val count = spec.row.size
-        if (width <= 0 || height <= 0 || count <= 0) return
-        val cellW = (34f * density).coerceAtMost(((width - 16f * density) / count).coerceAtLeast(16f * density))
-        popupCellW = cellW
-        val totalW = cellW * count
-        val boxH = 44f * density
+        if (width <= 0 || height <= 0) return
+        val padH = 4f * density
+        val padTop = 4f * density
+        val padBottom = 4f * density
+        val rowGap = 2f * density
+        val cellW = (36f * density).coerceAtMost(((width - 20f * density) / 3f).coerceAtLeast(24f * density))
+        val rowH = 31f * density
+        val caseStripH = if (spec.supportsCaseToggle) 14f * density else 0f
+
+        val totalW = cellW * 3f + padH * 2f
+        val totalH = padTop + rowH + rowGap + rowH + caseStripH + padBottom
         val minLeft = 6f * density
         val maxLeft = (width - totalW - 6f * density).coerceAtLeast(minLeft)
-        // Align the initial focus column (e.g. `1` at index 0, `2` at index 3) directly above the anchor key
-        val desiredLeft = anchor.centerX() - (spec.initialFocusColumn + 0.5f) * cellW
+        val desiredLeft = anchor.centerX() - totalW * 0.5f
         val left = desiredLeft.coerceIn(minLeft, maxLeft)
-        // Keep Row-0 popup neatly inside the 44dp top bar without protruding above the IME window
-        val top = (anchor.top - boxH - 6f * density).coerceAtLeast(-42f * density)
-        popupRect.set(left, top, left + totalW, top + boxH)
+        // Clamp above keyboard top while staying inside the topBar + preeditBar IME window budget (~72dp)
+        val top = (anchor.top - totalH - 6f * density).coerceAtLeast(-68f * density)
+        popupRect.set(left, top, left + totalW, top + totalH)
 
-        canvas.drawRoundRect(popupRect, 8f * density, 8f * density, popupBgPaint)
-        canvas.drawRoundRect(popupRect, 8f * density, 8f * density, keyStrokePaint)
+        canvas.drawRoundRect(popupRect, 10f * density, 10f * density, popupBgPaint)
+        canvas.drawRoundRect(popupRect, 10f * density, 10f * density, keyStrokePaint)
+
+        val innerLeft = left + padH
+        val row0Top = top + padTop
+        val row1Top = row0Top + rowH + rowGap
+        val upper = gesture.uppercase
+        val sel = gesture.selectedSlot
+
         popupTextPaint.textSize = 16.5f * scaledDensity
-        val fm = popupTextPaint.fontMetrics
-        val baseline = popupRect.centerY() - (fm.ascent + fm.descent) * 0.5f
 
-        for (i in 0 until count) {
-            val cl = left + i * cellW
-            if (i == selectedIdx) {
-                popupCellRect.set(cl + 2f * density, top + 3f * density, cl + cellW - 2f * density, top + boxH - 3f * density)
+        // Top row: 1 centered cell (`[b]`) or 2 centered cells (`[q, r]`, `[/, :]`)
+        if (spec.top.size == 1) {
+            drawPopupCell(
+                canvas = canvas,
+                left = innerLeft + cellW,
+                top = row0Top,
+                width = cellW,
+                height = rowH,
+                label = spec.labelForSlot(T9PopupMapping.SLOT_TOP_SINGLE, upper),
+                selected = sel == T9PopupMapping.SLOT_TOP_SINGLE
+            )
+        } else if (spec.top.size >= 2) {
+            drawPopupCell(
+                canvas = canvas,
+                left = innerLeft + cellW * 0.5f,
+                top = row0Top,
+                width = cellW,
+                height = rowH,
+                label = spec.labelForSlot(T9PopupMapping.SLOT_TOP_LEFT, upper),
+                selected = sel == T9PopupMapping.SLOT_TOP_LEFT
+            )
+            drawPopupCell(
+                canvas = canvas,
+                left = innerLeft + cellW * 1.5f,
+                top = row0Top,
+                width = cellW,
+                height = rowH,
+                label = spec.labelForSlot(T9PopupMapping.SLOT_TOP_RIGHT, upper),
+                selected = sel == T9PopupMapping.SLOT_TOP_RIGHT
+            )
+        }
+
+        // Bottom row: [left, center digit, right]
+        drawPopupCell(
+            canvas = canvas,
+            left = innerLeft,
+            top = row1Top,
+            width = cellW,
+            height = rowH,
+            label = spec.labelForSlot(T9PopupMapping.SLOT_LEFT, upper),
+            selected = sel == T9PopupMapping.SLOT_LEFT
+        )
+        drawPopupCell(
+            canvas = canvas,
+            left = innerLeft + cellW,
+            top = row1Top,
+            width = cellW,
+            height = rowH,
+            label = spec.labelForSlot(T9PopupMapping.SLOT_CENTER, upper),
+            selected = sel == T9PopupMapping.SLOT_CENTER
+        )
+        drawPopupCell(
+            canvas = canvas,
+            left = innerLeft + cellW * 2f,
+            top = row1Top,
+            width = cellW,
+            height = rowH,
+            label = spec.labelForSlot(T9PopupMapping.SLOT_RIGHT, upper),
+            selected = sel == T9PopupMapping.SLOT_RIGHT
+        )
+
+        // Subtle swipe-down case toggle indicator on letter keys (`2`..`9`)
+        if (spec.supportsCaseToggle) {
+            val stripTop = row1Top + rowH + 1f * density
+            val stripCenterY = stripTop + (caseStripH - 1f * density) * 0.5f
+            val centerX = popupRect.centerX()
+            secondaryTextPaint.textSize = 10f * scaledDensity
+            val fm = secondaryTextPaint.fontMetrics
+            val baseline = stripCenterY - (fm.ascent + fm.descent) * 0.5f
+            if (upper) {
+                val pillW = 34f * density
+                val pillH = 12f * density
+                popupCellRect.set(
+                    centerX - pillW * 0.5f,
+                    stripCenterY - pillH * 0.5f,
+                    centerX + pillW * 0.5f,
+                    stripCenterY + pillH * 0.5f
+                )
                 canvas.drawRoundRect(popupCellRect, 6f * density, 6f * density, popupSelPaint)
-                popupTextPaint.color = theme.accentKeyTextColor
+                secondaryTextPaint.color = theme.accentKeyTextColor
+                canvas.drawText("⇧ A", centerX, baseline, secondaryTextPaint)
             } else {
-                popupTextPaint.color = theme.popupTextColor
+                secondaryTextPaint.color = theme.altKeyTextColor
+                canvas.drawText("↓ A", centerX, baseline, secondaryTextPaint)
             }
-            canvas.drawText(spec.row[i], cl + cellW * 0.5f, baseline, popupTextPaint)
         }
     }
 
@@ -1204,7 +1323,18 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
     }
 
+    private fun invalidateWithPopup(hadNegativePopup: Boolean = false) {
+        invalidate()
+        val overlapsTop = hadNegativePopup ||
+            popupRect.top < 0f ||
+            (activePopupAnchor != null && activePopupAnchor!!.top < 80f * density)
+        if (overlapsTop) {
+            (rootView ?: parent as? View)?.invalidate()
+        }
+    }
+
     private fun cancelAllPointers() {
+        val hadNegativePopup = popupRect.top < 0f || (activePopupAnchor != null && activePopupAnchor!!.top < 80f * density)
         handler.removeCallbacks(backspaceRepeatRunnable)
         handler.removeCallbacks(longPressRunnable)
         railScroller.forceFinished(true)
@@ -1214,10 +1344,12 @@ class KeyboardCanvasView(context: Context) : View(context) {
         activeLongPressPointerId = -1
         activePopupSpec = null
         activePopupAnchor = null
-        activePopupSelectedIdx = -1
-        popupSlideUnlocked = false
+        popupGestureState = T9PopupMapping.GestureState()
         popupRect.setEmpty()
         activePointers.clear()
+        if (hadNegativePopup) {
+            (rootView ?: parent as? View)?.invalidate()
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1233,25 +1365,32 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
                 // If a long-press popup was active on another finger, commit/dismiss it before rollover
                 activePopupSpec?.let { spec ->
-                    val sel = activePopupSelectedIdx
+                    val hadNeg = popupRect.top < 0f || (activePopupAnchor != null && activePopupAnchor!!.top < 80f * density)
+                    val committed = spec.labelForSlot(popupGestureState.selectedSlot, popupGestureState.uppercase)
                     activePopupSpec = null
                     activePopupAnchor = null
-                    activePopupSelectedIdx = -1
+                    popupGestureState = T9PopupMapping.GestureState()
                     activeLongPressPointerId = -1
-                    popupSlideUnlocked = false
                     popupRect.setEmpty()
-                    if (sel in spec.row.indices) {
-                        listener?.onDirectCommit(spec.row[sel], fromLongPressPopup = true)
+                    if (hadNeg) (rootView ?: parent as? View)?.invalidate()
+                    if (committed.isNotEmpty()) {
+                        listener?.onDirectCommit(committed, fromLongPressPopup = true)
                     }
                 }
 
-                // Multi-touch rollover: commit any previous unconsumed primary key immediately
+                // Multi-touch rollover: commit any previous unconsumed primary/punctuation/space key immediately
                 for (i in 0 until activePointers.size()) {
                     val prev = activePointers.valueAt(i)
-                    val pk = prev.key
-                    if (!prev.consumed && pk != null &&
-                        (pk.role == KeyRole.T9_DIGIT || pk.role == KeyRole.ALPHA || pk.role == KeyRole.NUMBER_CHAR)
-                    ) {
+                    if (prev.consumed) continue
+                    val pk = prev.key ?: continue
+                    val rolloverEligible =
+                        pk.role == KeyRole.T9_DIGIT ||
+                            pk.role == KeyRole.ALPHA ||
+                            pk.role == KeyRole.NUMBER_CHAR ||
+                            pk.role == KeyRole.SYMBOL_DIRECT ||
+                            pk.role == KeyRole.UNLOCK_OR_COMMA ||
+                            (pk.role == KeyRole.SPACE && prev.spaceMovedSteps == 0)
+                    if (rolloverEligible) {
                         prev.consumed = true
                         handler.removeCallbacks(longPressRunnable)
                         fireKeyAction(pk)
@@ -1341,20 +1480,25 @@ class KeyboardCanvasView(context: Context) : View(context) {
                         continue
                     }
 
-                    // Active long-press popup finger slide selection (anchored to long-press origin with jitter deadzone)
+                    // Active 2D long-press popup directional gesture (anchored to long-press origin)
                     val spec = activePopupSpec
                     if (spec != null && pId == activeLongPressPointerId) {
-                        val (targetIdx, unlocked) = T9PopupMapping.resolveSlideIndex(
+                        val unlockRadius = max(touchSlop * 0.75f, 12f * density)
+                        val downThreshold = max(unlockRadius * 1.25f, 22f * density)
+                        val res = T9PopupMapping.resolveGesture(
                             spec = spec,
                             dxPx = x - popupOriginX,
-                            cellWidthPx = popupCellW.coerceAtLeast(24f * density),
-                            unlockThresholdPx = touchSlop * 0.75f,
-                            alreadyUnlocked = popupSlideUnlocked
+                            dyPx = y - popupOriginY,
+                            unlockRadiusPx = unlockRadius,
+                            downToggleDistancePx = downThreshold,
+                            prev = popupGestureState
                         )
-                        popupSlideUnlocked = unlocked
-                        if (targetIdx != activePopupSelectedIdx) {
-                            activePopupSelectedIdx = targetIdx
-                            invalidate()
+                        if (res.caseToggled) {
+                            InputFeedbacks.hapticFeedback(this)
+                        }
+                        if (res.state != popupGestureState) {
+                            popupGestureState = res.state
+                            invalidateWithPopup()
                         }
                         ps.lastX = x
                         ps.lastY = y
@@ -1362,39 +1506,74 @@ class KeyboardCanvasView(context: Context) : View(context) {
                     }
 
                     val key = ps.key
-                    if (key?.role == KeyRole.SPACE && !ps.consumed &&
-                        NonaPrefs.getInstance().keyboard.spaceSwipeMoveCursor.getValue()
-                    ) {
-                        val dx = x - ps.downX
-                        val deadzonePx = 28f * density
-                        if (ps.spaceMovedSteps != 0 || abs(dx) >= deadzonePx) {
-                            val stepPx = 18f * density
-                            val adjustedDx = if (dx >= 0f) (dx - deadzonePx).coerceAtLeast(0f) else (dx + deadzonePx).coerceAtMost(0f)
-                            val totalSteps = (adjustedDx / stepPx).toInt() + if (dx >= deadzonePx) 1 else if (dx <= -deadzonePx) -1 else 0
-                            if (totalSteps != ps.spaceMovedSteps) {
-                                val delta = totalSteps - ps.spaceMovedSteps
-                                ps.spaceMovedSteps = totalSteps
-                                handler.removeCallbacks(longPressRunnable)
-                                if (NonaPrefs.getInstance().keyboard.hapticOnRepeat.getValue()) {
-                                    InputFeedbacks.hapticFeedback(this)
+                    if (key?.role == KeyRole.SPACE && !ps.consumed) {
+                        val swipeEnabled = NonaPrefs.getInstance().keyboard.spaceSwipeMoveCursor.getValue()
+                        if (swipeEnabled) {
+                            val dx = x - ps.downX
+                            val deadzonePx = 28f * density
+                            if (ps.spaceMovedSteps != 0 || abs(dx) >= deadzonePx) {
+                                val stepPx = 18f * density
+                                val adjustedDx = if (dx >= 0f) (dx - deadzonePx).coerceAtLeast(0f) else (dx + deadzonePx).coerceAtMost(0f)
+                                val totalSteps = (adjustedDx / stepPx).toInt() + if (dx >= deadzonePx) 1 else if (dx <= -deadzonePx) -1 else 0
+                                if (totalSteps != ps.spaceMovedSteps) {
+                                    val delta = totalSteps - ps.spaceMovedSteps
+                                    ps.spaceMovedSteps = totalSteps
+                                    handler.removeCallbacks(longPressRunnable)
+                                    if (NonaPrefs.getInstance().keyboard.hapticOnRepeat.getValue()) {
+                                        InputFeedbacks.hapticFeedback(this)
+                                    }
+                                    listener?.onSpaceSwipeCursor(delta)
                                 }
-                                listener?.onSpaceSwipeCursor(delta)
+                            } else {
+                                // Before cursor-swipe activates, dragging vertically off Space cancels press/long-press
+                                val padY = 12f * density
+                                if (y < key.rect.top - padY || y > key.rect.bottom + padY) {
+                                    if (pId == activeLongPressPointerId) handler.removeCallbacks(longPressRunnable)
+                                    ps.key = null
+                                    ps.consumed = true
+                                    invalidate()
+                                }
+                            }
+                        } else if (abs(x - ps.downX) > touchSlop * 1.5f || abs(y - ps.downY) > touchSlop * 1.5f) {
+                            if (pId == activeLongPressPointerId) handler.removeCallbacks(longPressRunnable)
+                            val pad = 10f * density
+                            val stillSticky = x >= key.rect.left - pad && x <= key.rect.right + pad &&
+                                y >= key.rect.top - pad && y <= key.rect.bottom + pad
+                            if (!stillSticky) {
+                                ps.key = null
+                                ps.consumed = true
+                                invalidate()
                             }
                         }
-                    } else if (key?.role == KeyRole.BACKSPACE && !ps.consumed) {
-                        if (ps.downX - x > 44f * density) {
+                    } else if (key?.role == KeyRole.BACKSPACE) {
+                        if (!ps.consumed && ps.downX - x > 44f * density) {
                             ps.consumed = true
                             activeRepeatKey = null
                             handler.removeCallbacks(backspaceRepeatRunnable)
                             InputFeedbacks.hapticFeedback(this, longPress = true)
                             listener?.onBackspaceSwipeLeft()
+                        } else {
+                            // Cancel backspace tap/repeat if dragged off key (preserving leftward swipe corridor)
+                            val pad = 12f * density
+                            val outVertical = y < key.rect.top - pad || y > key.rect.bottom + pad
+                            val outRight = x > key.rect.right + pad
+                            val outLeftAfterRepeat = ps.consumed && x < key.rect.left - pad
+                            if (outVertical || outRight || outLeftAfterRepeat) {
+                                activeRepeatKey = null
+                                handler.removeCallbacks(backspaceRepeatRunnable)
+                                ps.key = null
+                                ps.consumed = true
+                                invalidate()
+                            }
                         }
                     } else if (!ps.consumed && key != null) {
                         if (abs(x - ps.downX) > touchSlop * 1.5f || abs(y - ps.downY) > touchSlop * 1.5f) {
                             if (pId == activeLongPressPointerId) {
                                 handler.removeCallbacks(longPressRunnable)
                             }
-                            val isCharKey = key.role == KeyRole.T9_DIGIT || key.role == KeyRole.ALPHA
+                            val isCharKey = key.role == KeyRole.T9_DIGIT ||
+                                key.role == KeyRole.ALPHA ||
+                                key.role == KeyRole.NUMBER_CHAR
                             val pad = if (isCharKey) 6f * density else 10f * density
                             val stillSticky = x >= key.rect.left - pad && x <= key.rect.right + pad &&
                                 y >= key.rect.top - pad && y <= key.rect.bottom + pad
@@ -1402,7 +1581,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
                                 if (isCharKey) {
                                     val drifted = hitTestKey(x, y, expandPx = 0f)
                                     if (drifted != null && drifted.id != key.id &&
-                                        (drifted.role == KeyRole.T9_DIGIT || drifted.role == KeyRole.ALPHA)
+                                        (drifted.role == KeyRole.T9_DIGIT ||
+                                            drifted.role == KeyRole.ALPHA ||
+                                            drifted.role == KeyRole.NUMBER_CHAR)
                                     ) {
                                         ps.key = drifted
                                         invalidate()
@@ -1434,16 +1615,19 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 if (pid == activeLongPressPointerId) {
                     handler.removeCallbacks(longPressRunnable)
                     val spec = activePopupSpec
-                    val sel = activePopupSelectedIdx
+                    val gesture = popupGestureState
+                    val hadNeg = popupRect.top < 0f || (activePopupAnchor != null && activePopupAnchor!!.top < 80f * density)
                     activePopupSpec = null
                     activePopupAnchor = null
-                    activePopupSelectedIdx = -1
+                    popupGestureState = T9PopupMapping.GestureState()
                     activeLongPressPointerId = -1
-                    popupSlideUnlocked = false
                     popupRect.setEmpty()
-                    if (spec != null && sel in spec.row.indices) {
-                        listener?.onDirectCommit(spec.row[sel], fromLongPressPopup = true)
-                        invalidate()
+                    if (spec != null) {
+                        val committed = spec.labelForSlot(gesture.selectedSlot, gesture.uppercase)
+                        if (committed.isNotEmpty()) {
+                            listener?.onDirectCommit(committed, fromLongPressPopup = true)
+                        }
+                        invalidateWithPopup(hadNegativePopup = hadNeg)
                         return true
                     }
                 }
@@ -1458,7 +1642,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
                         if (ps.railDragging && vt != null) {
                             vt.addMovement(event)
                             vt.computeCurrentVelocity(1000, maxFlingVelocity)
-                            val vy = vt.yVelocity
+                            val vy = vt.getYVelocity(pid)
                             if (abs(vy) >= minFlingVelocity) {
                                 railScroller.fling(
                                     0,

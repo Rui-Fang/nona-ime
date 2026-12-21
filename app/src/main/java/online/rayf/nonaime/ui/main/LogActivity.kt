@@ -58,11 +58,13 @@ class LogActivity : AppCompatActivity() {
         if (intent.hasExtra(FROM_CRASH)) {
             fromCrash = true
             supportActionBar?.setTitle(R.string.crash_logs)
-            MaterialAlertDialogBuilder(this)
-                .setTitle(R.string.app_crash)
-                .setMessage(R.string.app_crash_message)
-                .setPositiveButton(android.R.string.ok, null)
-                .show()
+            if (savedInstanceState == null) {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle(R.string.app_crash)
+                    .setMessage(R.string.app_crash_message)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+            }
             logView.append("--------- Crash stacktrace")
             logView.append(intent.getStringExtra(CRASH_STACK_TRACE) ?: "<empty>")
             logView.setLogcat(Logcat(NonaApplication.getLastPid()))
@@ -73,15 +75,18 @@ class LogActivity : AppCompatActivity() {
         }
         launcher = registerForActivityResult(CreateDocument("text/plain")) { uri ->
             if (uri == null) return@registerForActivityResult
+            // Snapshot deviceInfo and log entries on Main thread to avoid ConcurrentModificationException
+            val deviceInfo = DeviceInfo.get(this@LogActivity)
+            val logSnapshot = logView.currentLog
             lifecycleScope.launch {
                 runCatching {
                     withContext(Dispatchers.IO) {
-                        contentResolver.openOutputStream(uri)!!.use { stream ->
+                        contentResolver.openOutputStream(uri)?.use { stream ->
                             stream.bufferedWriter().use { writer ->
-                                writer.write(DeviceInfo.get(this@LogActivity))
-                                writer.write(logView.currentLog)
+                                writer.write(deviceInfo)
+                                writer.write(logSnapshot)
                             }
-                        }
+                        } ?: throw IllegalStateException("Cannot open log export stream")
                     }
                 }.let { toast(it) }
             }

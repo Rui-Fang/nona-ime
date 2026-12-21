@@ -107,37 +107,64 @@ object VoiceHotwordManager {
                         i++
                     }
                     val run = phrase.substring(start, i)
-                    val candidates = listOf(
-                        SPIECE_UNDERLINE + run,
-                        SPIECE_UNDERLINE + run.lowercase(),
-                        SPIECE_UNDERLINE + run.uppercase(),
-                        run,
-                        run.lowercase(),
-                        run.uppercase()
-                    )
-                    val direct = candidates.firstOrNull { it in tokenSet }
-                    if (direct != null) {
-                        out.add(direct)
-                    } else {
-                        // Fall back to exact single-letter tokens if available
-                        for (ch in run) {
-                            val u = ch.uppercaseChar().toString()
-                            val l = ch.lowercaseChar().toString()
-                            val letterTok = when {
-                                u in tokenSet -> u
-                                l in tokenSet -> l
-                                (SPIECE_UNDERLINE + u) in tokenSet -> SPIECE_UNDERLINE + u
-                                (SPIECE_UNDERLINE + l) in tokenSet -> SPIECE_UNDERLINE + l
-                                else -> return null
-                            }
-                            out.add(letterTok)
-                        }
-                    }
+                    val pieces = encodeLatinRunGreedyBpe(run, tokenSet) ?: return null
+                    out.addAll(pieces)
                 }
                 else -> return null
             }
         }
         return if (out.size >= 2) out.joinToString(" ") else null
+    }
+
+    /**
+     * Greedy longest-prefix SentencePiece/BPE encoder for Latin words:
+     * prefers `▁`-prefixed tokens at word start (`pos == 0`) and unprefixed subwords for continuations,
+     * falling back to single-letter tokens only when no longer subword matches.
+     */
+    private fun encodeLatinRunGreedyBpe(run: String, tokenSet: Set<String>): List<String>? {
+        val result = ArrayList<String>(4)
+        var pos = 0
+        val n = run.length
+        while (pos < n) {
+            var matched: String? = null
+            var matchedEnd = pos
+            val atWordStart = pos == 0
+            for (end in n downTo pos + 1) {
+                val sub = run.substring(pos, end)
+                val upper = sub.uppercase()
+                val lower = sub.lowercase()
+                val tok = if (atWordStart) {
+                    when {
+                        (SPIECE_UNDERLINE + sub) in tokenSet -> SPIECE_UNDERLINE + sub
+                        (SPIECE_UNDERLINE + upper) in tokenSet -> SPIECE_UNDERLINE + upper
+                        (SPIECE_UNDERLINE + lower) in tokenSet -> SPIECE_UNDERLINE + lower
+                        sub in tokenSet -> sub
+                        upper in tokenSet -> upper
+                        lower in tokenSet -> lower
+                        else -> null
+                    }
+                } else {
+                    when {
+                        sub in tokenSet -> sub
+                        upper in tokenSet -> upper
+                        lower in tokenSet -> lower
+                        (SPIECE_UNDERLINE + sub) in tokenSet -> SPIECE_UNDERLINE + sub
+                        (SPIECE_UNDERLINE + upper) in tokenSet -> SPIECE_UNDERLINE + upper
+                        (SPIECE_UNDERLINE + lower) in tokenSet -> SPIECE_UNDERLINE + lower
+                        else -> null
+                    }
+                }
+                if (tok != null) {
+                    matched = tok
+                    matchedEnd = end
+                    break
+                }
+            }
+            if (matched == null) return null
+            result.add(matched)
+            pos = matchedEnd
+        }
+        return result
     }
 
     fun encodeTokenLines(tokensFile: File, phrases: List<String>, maxLines: Int = 200): List<String> {

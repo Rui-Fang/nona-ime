@@ -87,6 +87,11 @@ impl OpenCcTable {
     /// # Safety
     /// Underlying file region must remain immutable.
     pub unsafe fn from_file_slice(file: &File, offset: u64, len: usize) -> Result<Self, TextError> {
+        let file_len = file.metadata()?.len();
+        let end = offset.checked_add(len as u64).ok_or(TextError::InvalidHeader)?;
+        if len == 0 || end > file_len {
+            return Err(TextError::Corrupted("file slice out of bounds"));
+        }
         let mmap = memmap2::MmapOptions::new().offset(offset).len(len).map(file)?;
         Self::from_backing(Backing::Mmap(mmap))
     }
@@ -165,12 +170,15 @@ impl OpenCcTable {
             let o = base + mid * 12;
             let k_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
             let k_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
-            let cand = &r[str_base + k_off..str_base + k_off + k_len];
+            let Some(cand) = r.get(str_base + k_off..str_base + k_off + k_len) else {
+                return None;
+            };
             match cand.cmp(key) {
                 Ordering::Equal => {
                     let v_off = u32::from_le_bytes([r[o + 6], r[o + 7], r[o + 8], r[o + 9]]) as usize;
                     let v_len = u16::from_le_bytes([r[o + 10], r[o + 11]]) as usize;
-                    return std::str::from_utf8(&r[str_base + v_off..str_base + v_off + v_len]).ok();
+                    return r.get(str_base + v_off..str_base + v_off + v_len)
+                        .and_then(|s| std::str::from_utf8(s).ok());
                 }
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,

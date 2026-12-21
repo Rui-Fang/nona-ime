@@ -11,3 +11,4 @@ nona-lm.workspace = true
 nona-text.workspace = true
 nona-user.workspace = true
 nona-engine.workspace = true
+rustc-hash.workspace = true

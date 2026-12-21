@@ -93,7 +93,7 @@ object VoiceModelLocator {
     internal fun inspectRefineDir(base: File): RefineModelSpec? = findRefineModel(base)
 
     private fun isReadableFile(file: File): Boolean {
-        if (!file.isFile) return false
+        if (!file.isFile || file.length() <= 0L) return false
         return try {
             file.inputStream().use { true }
         } catch (e: IOException) {

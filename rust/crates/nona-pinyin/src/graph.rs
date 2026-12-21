@@ -509,4 +509,35 @@ mod tests {
         let g_stray = build_qwerty_graph("niuvhao", FuzzyFlags::empty());
         assert!(!g_stray.edges_ending_at[7].is_empty());
     }
+
+    #[test]
+    fn test_sogou_shuangpin_u_umlaut_and_unicode_tones() {
+        // Sogou Shuangpin maps ü (Final::V) to 'y' (ny -> nv, ly -> lv); Ziranma keeps 'v'.
+        let sg = build_shuangpin_graph("nyly", ShuangpinScheme::Sogou, FuzzyFlags::empty());
+        assert!(sg.edges_ending_at[2][0]
+            .syllables
+            .iter()
+            .any(|(s, _)| *s == SyllableId::parse("nv").unwrap()));
+        assert!(sg.edges_ending_at[4][0]
+            .syllables
+            .iter()
+            .any(|(s, _)| *s == SyllableId::parse("lv").unwrap()));
+
+        let zm = build_shuangpin_graph("nvlv", ShuangpinScheme::Ziranma, FuzzyFlags::empty());
+        assert!(zm.edges_ending_at[2][0]
+            .syllables
+            .iter()
+            .any(|(s, _)| *s == SyllableId::parse("nv").unwrap()));
+
+        // Unicode ü/üe + tone digits in encode_pinyin_sequence
+        let seq = crate::syllable::encode_pinyin_sequence("lü3 nü3 ni3 hao3").unwrap();
+        assert_eq!(seq.len(), 4);
+        assert_eq!(seq[0], SyllableId::parse("lv").unwrap());
+        assert_eq!(seq[1], SyllableId::parse("nv").unwrap());
+        assert_eq!(seq[2], SyllableId::parse("ni").unwrap());
+        assert_eq!(seq[3], SyllableId::parse("hao").unwrap());
+        for s in seq {
+            assert_eq!(s.pinyin_len(), s.to_pinyin_string().len());
+        }
+    }
 }

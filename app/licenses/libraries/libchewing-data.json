@@ -1,0 +1,11 @@
+{
+    "uniqueId": "chewing/libchewing-data",
+    "artifactVersion": "c44e81a",
+    "description": "Taiwan Traditional Chinese phrase frequency corpus (tsi.csv) compiled into the auto-mounted tw_extra.ndict regional overlay",
+    "name": "libchewing-data (新酷音词库)",
+    "website": "https://github.com/chewing/libchewing-data",
+    "tag": "native",
+    "licenses": [
+        "LGPL-2.1-or-later"
+    ]
+}

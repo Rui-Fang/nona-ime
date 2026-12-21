@@ -41,6 +41,11 @@ impl StrokeTable {
     /// # Safety
     /// Underlying file region must remain immutable.
     pub unsafe fn from_file_slice(file: &File, offset: u64, len: usize) -> Result<Self, TextError> {
+        let file_len = file.metadata()?.len();
+        let end = offset.checked_add(len as u64).ok_or(TextError::InvalidHeader)?;
+        if len == 0 || end > file_len {
+            return Err(TextError::Corrupted("file slice out of bounds"));
+        }
         let mmap = memmap2::MmapOptions::new().offset(offset).len(len).map(file)?;
         Self::from_backing(Backing::Mmap(mmap))
     }
@@ -99,7 +104,10 @@ impl StrokeTable {
                 let mut ok = true;
                 for (i, &want) in filter.iter().enumerate() {
                     let want_nib = want.wrapping_sub(b'0');
-                    let byte = r[self.payload_off + p_off + (i >> 1)];
+                    let Some(&byte) = r.get(self.payload_off + p_off + (i >> 1)) else {
+                        ok = false;
+                        break;
+                    };
                     let got_nib = if (i & 1) == 0 { byte & 0x0F } else { byte >> 4 };
                     if got_nib != want_nib {
                         ok = false;

@@ -20,7 +20,6 @@ import online.rayf.nonaime.utils.alpha
 import online.rayf.nonaime.utils.appContext
 import java.io.File
 
-@Serializable
 sealed class Theme : Parcelable {
 
     abstract val name: String
@@ -152,7 +151,12 @@ sealed class Theme : Parcelable {
             fun toDrawable(): Drawable? {
                 val cropped = File(croppedFilePath)
                 if (!cropped.exists()) return null
-                val bitmap = cropped.inputStream().use { BitmapFactory.decodeStream(it) } ?: return null
+                val cacheKey = "$croppedFilePath:${cropped.lastModified()}"
+                val bitmap = fullImageCache.get(cacheKey) ?: run {
+                    val decoded = cropped.inputStream().use { BitmapFactory.decodeStream(it) } ?: return null
+                    fullImageCache.put(cacheKey, decoded)
+                    decoded
+                }
                 return BitmapDrawable(appContext.resources, bitmap).apply {
                     colorFilter = DarkenColorFilter(100 - brightness)
                 }
@@ -185,6 +189,7 @@ sealed class Theme : Parcelable {
             }
 
             companion object {
+                private val fullImageCache = android.util.LruCache<String, android.graphics.Bitmap>(2)
                 private val thumbnailCache = android.util.LruCache<String, android.graphics.Bitmap>(16)
             }
         }

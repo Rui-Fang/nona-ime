@@ -6,7 +6,7 @@ package online.rayf.nonaime.input.voice
 object VoiceTextNormalizer {
     private val metaTagRegex = Regex("""<\|[^|>]+\|>""")
     private val multiSpaceRegex = Regex("""[ \t]{2,}""")
-    private val spaceBetweenCjkRegex = Regex("""(?<=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]) +(?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])""")
+    private val spaceBetweenCjkRegex = Regex("""(?<=[\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]) +(?=[\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])""")
     private val spaceBeforePunctRegex = Regex(""" +([,.;:!?，。！？：；、])""")
     private val spaceAfterCjkPunctRegex = Regex("""([，。！？：；、]) +""")
 

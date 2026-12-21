@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use nona_pinyin::syllable::encode_pinyin_sequence;
+use nona_pinyin::zhuyin::encode_zhuyin_sequence;
 use nona_pinyin::SyllableId;
 use crate::compiler::DictEntryInput;
 use crate::DictError;
@@ -16,7 +17,7 @@ pub fn load_libime_text_dict(path: impl AsRef<Path>) -> Result<Vec<DictEntryInpu
     let mut entries = Vec::new();
     for line in reader.lines() {
         let line = line?;
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches('\u{FEFF}').trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -93,7 +94,7 @@ fn load_rime_yaml_recursive(
 
     for line in reader.lines() {
         let line = line?;
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches('\u{FEFF}').trim();
         if in_header {
             if trimmed == "..." {
                 in_header = false;
@@ -108,9 +109,26 @@ fn load_rime_yaml_recursive(
                 continue;
             }
             if trimmed.starts_with("columns:") {
-                in_columns = true;
                 in_imports = false;
                 col_idx = 0;
+                let rest = trimmed["columns:".len()..].trim();
+                if let (Some(l), Some(r)) = (rest.find('['), rest.rfind(']')) {
+                    if l < r {
+                        for item in rest[l + 1..r].split(',') {
+                            let val = item.trim().trim_matches('"').trim_matches('\'');
+                            match val {
+                                "text" => col_text = col_idx,
+                                "code" => col_code = col_idx,
+                                "weight" => col_weight = col_idx,
+                                _ => {}
+                            }
+                            col_idx += 1;
+                        }
+                        in_columns = false;
+                        continue;
+                    }
+                }
+                in_columns = true;
                 continue;
             }
             if trimmed.starts_with("- ") {
@@ -138,7 +156,8 @@ fn load_rime_yaml_recursive(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = line.split('\t').collect();
+        let line_clean = line.trim_start_matches('\u{FEFF}');
+        let cols: Vec<&str> = line_clean.split('\t').collect();
         if cols.len() <= col_text.max(col_code) {
             continue;
         }
@@ -188,6 +207,122 @@ fn load_rime_yaml_recursive(
     Ok(())
 }
 
+/// Parse a single Rime `.dict.yaml` file (without following `import_tables:`), returning raw
+/// `(word, syllables, optional_weight)` tuples so asset builders can apply corpus-specific calibration.
+pub fn load_rime_yaml_single_raw(
+    path: impl AsRef<Path>,
+) -> Result<Vec<(String, Vec<SyllableId>, Option<f64>)>, DictError> {
+    let f = File::open(path)?;
+    let reader = BufReader::with_capacity(1 << 20, f);
+    let mut in_header = true;
+    let mut col_text = 0usize;
+    let mut col_code = 1usize;
+    let mut col_weight = 2usize;
+    let mut in_columns = false;
+    let mut col_idx = 0usize;
+    let mut out = Vec::new();
+
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim_start_matches('\u{FEFF}').trim();
+        if in_header {
+            if trimmed == "..." {
+                in_header = false;
+                continue;
+            }
+            if trimmed.starts_with('#') || trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("columns:") {
+                col_idx = 0;
+                let rest = trimmed["columns:".len()..].trim();
+                if let (Some(l), Some(r)) = (rest.find('['), rest.rfind(']')) {
+                    if l < r {
+                        for item in rest[l + 1..r].split(',') {
+                            let val = item.trim().trim_matches('"').trim_matches('\'');
+                            match val {
+                                "text" => col_text = col_idx,
+                                "code" => col_code = col_idx,
+                                "weight" => col_weight = col_idx,
+                                _ => {}
+                            }
+                            col_idx += 1;
+                        }
+                        in_columns = false;
+                        continue;
+                    }
+                }
+                in_columns = true;
+                continue;
+            }
+            if trimmed.starts_with("- ") && in_columns {
+                let raw_val = trimmed.trim_start_matches("- ");
+                let no_comment = raw_val.split('#').next().unwrap_or(raw_val);
+                let val = no_comment.trim().trim_matches('"').trim_matches('\'');
+                match val {
+                    "text" => col_text = col_idx,
+                    "code" => col_code = col_idx,
+                    "weight" => col_weight = col_idx,
+                    _ => {}
+                }
+                col_idx += 1;
+            } else if trimmed.contains(':') {
+                in_columns = false;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line_clean = line.trim_start_matches('\u{FEFF}');
+        let cols: Vec<&str> = line_clean.split('\t').collect();
+        if cols.len() <= col_text.max(col_code) {
+            continue;
+        }
+        let word = cols[col_text].trim();
+        let code = cols[col_code].trim();
+        if word.is_empty() || code.is_empty() {
+            continue;
+        }
+        let weight = cols
+            .get(col_weight)
+            .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok());
+        if let Some(syllables) = encode_pinyin_sequence(code) {
+            out.push((word.to_string(), syllables, weight));
+        }
+    }
+    Ok(out)
+}
+
+/// Parse `libchewing-data/dict/chewing/tsi.csv` (`phrase,freq,zhuyin_seq`) into `(phrase, syllables, freq)`.
+pub fn load_chewing_csv_raw(
+    path: impl AsRef<Path>,
+) -> Result<Vec<(String, Vec<SyllableId>, u64)>, DictError> {
+    let f = File::open(path)?;
+    let reader = BufReader::with_capacity(1 << 20, f);
+    let mut out = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim_start_matches('\u{FEFF}').trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, ',');
+        let Some(word) = parts.next() else { continue };
+        let Some(freq_s) = parts.next() else { continue };
+        let Some(zhuyin_s) = parts.next() else { continue };
+        let word = word.trim();
+        if word.is_empty() {
+            continue;
+        }
+        let freq = freq_s.trim().parse::<u64>().unwrap_or(0);
+        if let Some(syllables) = encode_zhuyin_sequence(zhuyin_s) {
+            out.push((word.to_string(), syllables, freq));
+        }
+    }
+    Ok(out)
+}
+
 /// Parse Sogou `.scel` cell dictionary binary format directly in pure Rust.
 pub fn load_scel_dict(path: impl AsRef<Path>) -> Result<Vec<DictEntryInput>, DictError> {
     let mut data = Vec::new();
@@ -221,12 +356,13 @@ pub fn load_scel_dict(path: impl AsRef<Path>) -> Result<Vec<DictEntryInput>, Dic
         if pos + len > data.len() {
             break;
         }
-        let s = read_utf16le(pos, len).to_ascii_lowercase();
+        let s_raw = read_utf16le(pos, len).to_lowercase();
+        let s = s_raw.trim().trim_end_matches(|c: char| matches!(c, '1'..='5'));
         pos += len;
         if idx >= py_table.len() {
             py_table.resize(idx + 1, None);
         }
-        py_table[idx] = SyllableId::parse(&s);
+        py_table[idx] = SyllableId::parse(s);
     }
 
     // Word entries start at 0x2628
@@ -236,7 +372,7 @@ pub fn load_scel_dict(path: impl AsRef<Path>) -> Result<Vec<DictEntryInput>, Dic
         let same_count = read_u16(cur) as usize;
         let py_byte_len = read_u16(cur + 2) as usize;
         cur += 4;
-        if cur + py_byte_len > data.len() {
+        if py_byte_len % 2 != 0 || cur + py_byte_len > data.len() {
             break;
         }
         let mut syls = Vec::with_capacity(py_byte_len / 2);
@@ -446,5 +582,37 @@ mod tests {
             true
         });
         assert_eq!(xian_words, vec!["西安"]);
+    }
+
+    #[test]
+    fn test_rime_yaml_bom_flow_columns_and_malformed_scel() {
+        let dir = std::env::temp_dir().join("nona_dict_importer_reg_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // UTF-8 BOM + single-line flow columns + Unicode ü + tone digits
+        let yaml = dir.join("flow.dict.yaml");
+        std::fs::write(
+            &yaml,
+            "\u{feff}---\nname: test\ncolumns: [text, weight, code]\n...\n旅行\t500\tlü3 xing2\n女人\t300\tnü3 ren2\n",
+        )
+        .unwrap();
+        let entries = load_rime_yaml_dict(&yaml).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].word, "旅行");
+        assert_eq!(entries[1].word, "女人");
+
+        // Malformed .scel with odd py_byte_len must NOT panic
+        let scel = dir.join("odd.scel");
+        let mut bytes = vec![0u8; 0x2628 + 16];
+        bytes[0..8].copy_from_slice(&[0x40, 0x15, 0x00, 0x00, 0x44, 0x43, 0x53, 0x01]);
+        // At 0x2628: same=1, py_byte_len=3 (odd!)
+        bytes[0x2628..0x262a].copy_from_slice(&1u16.to_le_bytes());
+        bytes[0x262a..0x262c].copy_from_slice(&3u16.to_le_bytes());
+        std::fs::write(&scel, &bytes).unwrap();
+        let scel_res = load_scel_dict(&scel);
+        assert!(scel_res.is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

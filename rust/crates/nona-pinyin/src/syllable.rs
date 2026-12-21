@@ -36,6 +36,11 @@ impl SyllableId {
         self.fin() as u8 == Final::Zero as u8 && self.initial() as u8 != Initial::Zero as u8
     }
 
+    #[inline]
+    pub const fn pinyin_len(self) -> usize {
+        self.initial().as_str().len() + self.fin().as_str().len()
+    }
+
     pub fn to_pinyin_string(self) -> String {
         let mut s = String::with_capacity(6);
         let init = self.initial().as_str();
@@ -357,14 +362,26 @@ pub fn syllable_lookup_map() -> &'static FxHashMap<&'static str, SyllableId> {
         for (alias, canon) in [
             ("lue", "lve"),
             ("nue", "nve"),
+            ("lü", "lv"),
+            ("nü", "nv"),
+            ("lüe", "lve"),
+            ("nüe", "nve"),
             ("jv", "ju"),
             ("qv", "qu"),
             ("xv", "xu"),
             ("yv", "yu"),
+            ("jü", "ju"),
+            ("qü", "qu"),
+            ("xü", "xu"),
+            ("yü", "yu"),
             ("jve", "jue"),
             ("qve", "que"),
             ("xve", "xue"),
             ("yve", "yue"),
+            ("jüe", "jue"),
+            ("qüe", "que"),
+            ("xüe", "xue"),
+            ("yüe", "yue"),
             ("r", "er"),
         ] {
             if let Some(&id) = m.get(canon) {
@@ -413,12 +430,20 @@ pub fn encode_pinyin_sequence(pinyin: &str) -> Option<Vec<SyllableId>> {
         }
         let lower = if p.bytes().all(|b| b.is_ascii_lowercase()) {
             std::borrow::Cow::Borrowed(p)
-        } else {
+        } else if p.is_ascii() {
             std::borrow::Cow::Owned(p.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Owned(p.to_lowercase())
         };
-        let id = SyllableId::parse(&lower).or_else(|| {
+        let stripped = lower
+            .strip_suffix(|c: char| matches!(c, '1'..='5'))
+            .unwrap_or(&lower);
+        if stripped.is_empty() {
+            return None;
+        }
+        let id = SyllableId::parse(stripped).or_else(|| {
             // Allow single-initial abbreviation in custom phrases/user entries
-            Initial::from_str(&lower)
+            Initial::from_str(stripped)
                 .filter(|&i| i != Initial::Zero)
                 .map(|i| SyllableId::new(i, Final::Zero))
         })?;

@@ -75,6 +75,11 @@ impl NlmView {
     /// # Safety
     /// Underlying file region must remain immutable.
     pub unsafe fn from_file_slice(file: &File, offset: u64, len: usize) -> Result<Self, LmError> {
+        let file_len = file.metadata()?.len();
+        let end = offset.checked_add(len as u64).ok_or(LmError::InvalidHeader)?;
+        if len == 0 || end > file_len {
+            return Err(LmError::Corrupted("file slice out of bounds"));
+        }
         let mmap = memmap2::MmapOptions::new().offset(offset).len(len).map(file)?;
         Self::from_backing(Backing::Mmap(mmap))
     }
@@ -202,7 +207,11 @@ impl NlmView {
         let s_start = self.read_u32_at(off_base + word_id as usize * 4) as usize;
         let s_end = self.read_u32_at(off_base + (word_id as usize + 1) * 4) as usize;
         let bytes_base = self.header.word_bytes_off as usize;
-        std::str::from_utf8(&self.raw()[bytes_base + s_start..bytes_base + s_end]).unwrap_or("")
+        let slice = self
+            .raw()
+            .get(bytes_base.saturating_add(s_start)..bytes_base.saturating_add(s_end))
+            .unwrap_or(&[]);
+        std::str::from_utf8(slice).unwrap_or("")
     }
 
     /// Look up UTF-8 word in sorted vocab via 256-way jump table + binary search (~25-60 ns).
@@ -222,7 +231,9 @@ impl NlmView {
             let o = off_base + mid * 4;
             let s0 = u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]) as usize;
             let s1 = u32::from_le_bytes([raw[o + 4], raw[o + 5], raw[o + 6], raw[o + 7]]) as usize;
-            let cand = &raw[bytes_base + s0..bytes_base + s1];
+            let Some(cand) = raw.get(bytes_base.saturating_add(s0)..bytes_base.saturating_add(s1)) else {
+                return None;
+            };
             match cand.cmp(wb) {
                 Ordering::Equal => return Some(mid as u32),
                 Ordering::Less => lo = mid + 1,

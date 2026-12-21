@@ -19,6 +19,7 @@ import online.rayf.nonaime.data.clipboard.ClipboardManager
 import online.rayf.nonaime.data.prefs.NonaPrefs
 import online.rayf.nonaime.engine.NonaEngineManager
 import online.rayf.nonaime.ui.common.SettingsScreenFragment
+import online.rayf.nonaime.ui.common.withLoadingDialog
 import online.rayf.nonaime.utils.iso8601UTCDateTime
 import online.rayf.nonaime.utils.setupForest
 import online.rayf.nonaime.utils.startActivity
@@ -28,29 +29,38 @@ import java.io.File
 
 class DeveloperFragment : SettingsScreenFragment() {
 
-    private lateinit var hprofFile: File
+    private var hprofFilePath: String? = null
     private lateinit var launcher: ActivityResultLauncher<String>
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        hprofFilePath?.let { outState.putString(KEY_HPROF_PATH, it) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        hprofFilePath = savedInstanceState?.getString(KEY_HPROF_PATH)
         launcher = registerForActivityResult(CreateDocument("application/octet-stream")) { uri ->
-            if (uri == null) {
-                hprofFile.delete()
+            val file = hprofFilePath?.let { File(it) }
+            hprofFilePath = null
+            if (uri == null || file == null || !file.isFile) {
+                file?.delete()
                 return@registerForActivityResult
             }
             val ctx = requireContext()
             lifecycleScope.launch {
                 try {
                     withContext(Dispatchers.IO) {
-                        ctx.contentResolver.openOutputStream(uri)!!.use { o ->
-                            hprofFile.inputStream().use { i -> i.copyTo(o) }
-                        }
+                        ctx.contentResolver.openOutputStream(uri)?.use { o ->
+                            file.inputStream().use { i -> i.copyTo(o) }
+                        } ?: throw IllegalStateException("Cannot open output stream")
                     }
+                    ctx.toast(R.string.done)
                 } catch (e: Exception) {
                     ctx.toast(e)
                 } finally {
                     withContext(NonCancellable + Dispatchers.IO) {
-                        hprofFile.delete()
+                        file.delete()
                     }
                 }
             }
@@ -97,10 +107,24 @@ class DeveloperFragment : SettingsScreenFragment() {
         }
         action(R.string.capture_heap_dump) {
             val fileName = "${ctx.packageName}_${iso8601UTCDateTime()}.hprof"
-            hprofFile = ctx.cacheDir.resolve(fileName)
-            System.gc()
-            Debug.dumpHprofData(hprofFile.absolutePath)
-            launcher.launch(fileName)
+            val outFile = ctx.cacheDir.resolve(fileName)
+            lifecycleScope.withLoadingDialog(ctx) {
+                try {
+                    withContext(Dispatchers.IO) {
+                        System.gc()
+                        Debug.dumpHprofData(outFile.absolutePath)
+                    }
+                    hprofFilePath = outFile.absolutePath
+                    launcher.launch(fileName)
+                } catch (e: Exception) {
+                    outFile.delete()
+                    ctx.toast(e)
+                }
+            }
         }
+    }
+
+    companion object {
+        private const val KEY_HPROF_PATH = "hprof_file_path"
     }
 }

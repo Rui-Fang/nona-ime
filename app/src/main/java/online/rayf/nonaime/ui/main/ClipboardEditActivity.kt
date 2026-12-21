@@ -59,31 +59,66 @@ class ClipboardEditActivity : AppCompatActivity() {
         setContentView(binding.root)
         window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         inputMethodManager.showSoftInput(editText, InputMethodManager.SHOW_IMPLICIT)
-        processIntent(intent)
+        if (savedInstanceState != null) {
+            mode = savedInstanceState.getInt(STATE_MODE, MODE_CLIPBOARD)
+            entryId = savedInstanceState.getInt(STATE_ENTRY_ID, -1)
+            phraseId = savedInstanceState.getLong(STATE_PHRASE_ID, -1L)
+            applyModeChrome()
+        } else {
+            processIntent(intent)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_MODE, mode)
+        outState.putInt(STATE_ENTRY_ID, entryId)
+        outState.putLong(STATE_PHRASE_ID, phraseId)
+    }
+
+    private fun applyModeChrome() {
+        when (mode) {
+            MODE_PHRASE_ADD -> {
+                titleText.setText(R.string.add_common_phrase)
+                inputLayout.hint = getString(R.string.common_phrase_edit_hint)
+                copyButton.visibility = View.GONE
+            }
+            MODE_PHRASE_EDIT -> {
+                titleText.setText(R.string.edit_common_phrase)
+                inputLayout.hint = getString(R.string.common_phrase_edit_hint)
+                copyButton.visibility = View.VISIBLE
+            }
+            else -> {
+                titleText.setText(R.string.edit_clipboard)
+                inputLayout.hint = getString(R.string.clipboard_edit_text_hint)
+                copyButton.visibility = View.VISIBLE
+            }
+        }
     }
 
     private fun finishEditing(copy: Boolean = false) {
         val str = editText.str
+        if (str.isBlank()) {
+            inputLayout.error = getString(R.string.cannot_be_empty)
+            editText.requestFocus()
+            return
+        }
         when (mode) {
             MODE_PHRASE_ADD -> {
-                if (str.isBlank()) {
-                    inputLayout.error = getString(R.string.cannot_be_empty)
-                    editText.requestFocus()
-                    return
-                }
                 CommonPhraseManager.launch { CommonPhraseManager.add(str) }
             }
             MODE_PHRASE_EDIT -> {
-                if (str.isBlank()) {
-                    inputLayout.error = getString(R.string.cannot_be_empty)
-                    editText.requestFocus()
-                    return
-                }
                 if (phraseId >= 0L) {
                     CommonPhraseManager.launch { CommonPhraseManager.update(phraseId, str) }
                 }
             }
-            else -> scope.launch { ClipboardManager.updateText(entryId, str) }
+            else -> {
+                val idToUpdate = entryId
+                if (idToUpdate >= 0) {
+                    // Use process-scoped ClipboardManager coroutine scope so finish() does not cancel the DB write
+                    ClipboardManager.launch { ClipboardManager.updateText(idToUpdate, str) }
+                }
+            }
         }
         if (copy && str.isNotEmpty()) {
             clipboardManager.setPrimaryClip(ClipData.newPlainText("", str))
@@ -105,35 +140,32 @@ class ClipboardEditActivity : AppCompatActivity() {
     private fun processIntent(intent: Intent) {
         inputLayout.error = null
         mode = intent.getIntExtra(MODE, MODE_CLIPBOARD)
+        applyModeChrome()
         when (mode) {
             MODE_PHRASE_ADD -> {
                 phraseId = -1L
-                titleText.setText(R.string.add_common_phrase)
-                inputLayout.hint = getString(R.string.common_phrase_edit_hint)
                 editText.setText("")
-                copyButton.visibility = View.GONE
             }
             MODE_PHRASE_EDIT -> {
                 phraseId = intent.getLongExtra(PHRASE_ID, -1L)
-                titleText.setText(R.string.edit_common_phrase)
-                inputLayout.hint = getString(R.string.common_phrase_edit_hint)
-                copyButton.visibility = View.VISIBLE
                 CommonPhraseManager.get(phraseId)?.let {
                     editText.setText(it.text)
                     editText.setSelection(it.text.length)
                 }
             }
             else -> {
-                titleText.setText(R.string.edit_clipboard)
-                inputLayout.hint = getString(R.string.clipboard_edit_text_hint)
-                copyButton.visibility = View.VISIBLE
                 scope.launch {
                     val entry = if (intent.getBooleanExtra(LAST_ENTRY, false)) {
                         ClipboardManager.lastEntry
                     } else {
                         ClipboardManager.get(intent.getIntExtra(ENTRY_ID, -1))
                     }
-                    entry?.let { setEntry(it) }
+                    // Never load sensitive clipboard entries (e.g. OTP/passwords) into plaintext editor
+                    if (entry == null || entry.sensitive) {
+                        finish()
+                        return@launch
+                    }
+                    setEntry(entry)
                 }
             }
         }
@@ -141,7 +173,9 @@ class ClipboardEditActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
-        finish()
+        if (!isChangingConfigurations) {
+            finish()
+        }
     }
 
     override fun onDestroy() {
@@ -157,5 +191,8 @@ class ClipboardEditActivity : AppCompatActivity() {
         const val ENTRY_ID = "id"
         const val PHRASE_ID = "phrase_id"
         const val LAST_ENTRY = "last_entry"
+        private const val STATE_MODE = "state_mode"
+        private const val STATE_ENTRY_ID = "state_entry_id"
+        private const val STATE_PHRASE_ID = "state_phrase_id"
     }
 }

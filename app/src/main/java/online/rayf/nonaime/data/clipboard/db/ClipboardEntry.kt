@@ -41,6 +41,7 @@ data class ClipboardEntry(
             clipData: ClipData,
             transformer: ((String) -> String)? = null
         ): ClipboardEntry? {
+            if (clipData.itemCount <= 0) return null
             val desc = clipData.description
             val item = clipData.getItemAt(0) ?: return null
             val str = item.text?.toString() ?: return null
@@ -49,10 +50,15 @@ data class ClipboardEntry(
             } else {
                 false
             }
+            val mimeType = if (desc.mimeTypeCount > 0) {
+                desc.getMimeType(0)
+            } else {
+                ClipDescription.MIMETYPE_TEXT_PLAIN
+            }
             return ClipboardEntry(
                 text = if (transformer != null) transformer(str) else str,
                 timestamp = clipData.timestamp(),
-                type = desc.getMimeType(0),
+                type = mimeType,
                 sensitive = sensitive
             )
         }

@@ -14,7 +14,6 @@ import org.gradle.api.internal.provider.Providers
 import org.gradle.api.plugins.BasePluginExtension
 import org.gradle.kotlin.dsl.configure
 import org.gradle.kotlin.dsl.withType
-import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 @Suppress("unused")
 class AndroidAppConventionPlugin : AndroidBaseConventionPlugin() {
@@ -25,7 +24,7 @@ class AndroidAppConventionPlugin : AndroidBaseConventionPlugin() {
         super.apply(target)
 
         val isBuildingBundle = target.rootProject.gradle.startParameter.taskNames.any {
-            it.startsWith("${target.path}:bundle")
+            it.startsWith("bundle") || it.contains(":bundle")
         }
 
         target.extensions.configure<ApplicationExtension> {
@@ -91,20 +90,6 @@ class AndroidAppConventionPlugin : AndroidBaseConventionPlugin() {
             doFirst {
                 valueField.set(appMetadata, Providers.notDefined<RegularFile>())
                 allInputFilesWithNameOnlyPathSensitivity.removeAll { true }
-            }
-        }
-
-        target.tasks.withType<KotlinCompile> {
-            doLast f@{
-                val ktClass = outputs.files.files.filter { it.path.contains("kotlin-classes") }
-                if (ktClass.isEmpty()) return@f
-                val metaInf = ktClass.first().resolve("META-INF")
-                if (!metaInf.exists() || !metaInf.isDirectory) return@f
-                metaInf.listFiles()?.forEach {
-                    if (it.name.endsWith(".kotlin_module")) {
-                        it.delete()
-                    }
-                }
             }
         }
 

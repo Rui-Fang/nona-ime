@@ -29,10 +29,9 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     private var navBarManager = NavigationBarManager()
     private val cursorTracker = CursorTracker()
     private var isSelecting = false
-    private var backHandledOnDown = false
+    private var manualSelecting = false
+    private var rawHostSelEnd = 0
     private var lastConfig: Configuration? = null
-    private var lastOwnCommitTimeMs: Long = 0L
-    private var lastOwnCommitLen: Int = 0
 
     @Keep
     private val onThemeChangeListener = ThemeManager.OnThemeChangeListener { theme ->
@@ -60,6 +59,20 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     }
 
     @Keep
+    private val enginePrefListener = PrefGroup.OnChangeListener { _ ->
+        inputView?.post {
+            inputView?.syncLayoutFromPrefs()
+        }
+    }
+
+    @Keep
+    private val clipboardPrefListener = PrefGroup.OnChangeListener { _ ->
+        inputView?.post {
+            inputView?.refreshClipboardPrefState()
+        }
+    }
+
+    @Keep
     private val categoryPrefListener = PrefGroup.OnChangeListener { _ ->
         inputView?.post {
             inputView?.syncLayoutFromPrefs()
@@ -77,8 +90,9 @@ class NonaInputMethodService : LifecycleInputMethodService() {
         ThemeManager.addOnChangedListener(onThemeChangeListener)
         ClipboardManager.addOnUpdateListener(onClipboardChangeListener)
         val prefs = NonaPrefs.getInstance()
-        prefs.engine.registerOnChangeListener(categoryPrefListener)
+        prefs.engine.registerOnChangeListener(enginePrefListener)
         prefs.keyboard.registerOnChangeListener(categoryPrefListener)
+        prefs.clipboard.registerOnChangeListener(clipboardPrefListener)
         prefs.symbols.registerOnChangeListener(categoryPrefListener)
         prefs.advanced.registerOnChangeListener(categoryPrefListener)
     }
@@ -87,8 +101,9 @@ class NonaInputMethodService : LifecycleInputMethodService() {
         ThemeManager.removeOnChangedListener(onThemeChangeListener)
         ClipboardManager.removeOnUpdateListener(onClipboardChangeListener)
         val prefs = NonaPrefs.getInstance()
-        prefs.engine.unregisterOnChangeListener(categoryPrefListener)
+        prefs.engine.unregisterOnChangeListener(enginePrefListener)
         prefs.keyboard.unregisterOnChangeListener(categoryPrefListener)
+        prefs.clipboard.unregisterOnChangeListener(clipboardPrefListener)
         prefs.symbols.unregisterOnChangeListener(categoryPrefListener)
         prefs.advanced.unregisterOnChangeListener(categoryPrefListener)
         NonaEngineManager.flushUserStore()
@@ -100,6 +115,7 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     override fun onEvaluateFullscreenMode(): Boolean = false
 
     override fun onCreateInputView(): View {
+        this.inputView?.onFinishInput()
         NonaEngineManager.ensureInitialized(applicationContext)
         val view = InputView(this, this, lifecycleScope)
         inputView = view
@@ -124,10 +140,11 @@ class NonaInputMethodService : LifecycleInputMethodService() {
         super.onStartInputView(info, restarting)
         InputFeedbacks.syncSystemPrefs()
         NonaEngineManager.ensureInitialized(applicationContext)
+        manualSelecting = false
         setTextSelecting(false)
-        backHandledOnDown = false
         val initStart = info?.initialSelStart?.coerceAtLeast(0) ?: 0
         val initEnd = info?.initialSelEnd?.coerceAtLeast(0) ?: initStart
+        rawHostSelEnd = initEnd
         cursorTracker.resetTo(initStart, initEnd)
         val view = inputView ?: return
 
@@ -184,27 +201,24 @@ class NonaInputMethodService : LifecycleInputMethodService() {
         candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        // Sync text-editing selection state with host editor
+        rawHostSelEnd = newSelEnd.coerceAtLeast(0)
+        // Sync text-editing selection state with host editor while preserving manual Shift-toggle across anchor crossings
         val hasSelection = newSelStart != newSelEnd
-        if (!hasSelection && isSelecting && oldSelStart != oldSelEnd) {
+        if (!hasSelection && isSelecting && oldSelStart != oldSelEnd && !manualSelecting) {
             setTextSelecting(false)
         } else if (hasSelection && !isSelecting) {
             setTextSelecting(true)
         }
         if (!NonaPrefs.getInstance().advanced.ignoreSystemCursor.getValue()) {
-            var matchedOwn = cursorTracker.consume(newSelStart, newSelEnd)
-            if (!matchedOwn && newSelStart == newSelEnd && lastOwnCommitLen > 0) {
-                val elapsed = SystemClock.uptimeMillis() - lastOwnCommitTimeMs
-                val deltaStart = newSelStart - oldSelStart
-                val deltaEnd = newSelStart - oldSelEnd
-                if (elapsed in 0..350L && (deltaStart == lastOwnCommitLen || deltaEnd == lastOwnCommitLen || oldSelStart < 0)) {
-                    matchedOwn = true
-                    lastOwnCommitLen = 0
-                    cursorTracker.resetTo(newSelStart, newSelEnd)
-                }
-            } else if (matchedOwn) {
-                lastOwnCommitLen = 0
-            }
+            val matchedOwn = cursorTracker.onHostSelectionUpdate(
+                oldSelStart = oldSelStart,
+                oldSelEnd = oldSelEnd,
+                newSelStart = newSelStart,
+                newSelEnd = newSelEnd,
+                candidatesStart = candidatesStart,
+                candidatesEnd = candidatesEnd,
+                nowMs = SystemClock.uptimeMillis()
+            )
             if (oldSelStart != newSelStart || oldSelEnd != newSelEnd) {
                 inputView?.onExternalCursorJump(fromOwnCommit = matchedOwn)
             }
@@ -212,24 +226,27 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK && inputView?.handleBackKey() == true) {
-            backHandledOnDown = true
+        if (keyCode == KeyEvent.KEYCODE_BACK && event != null && event.repeatCount == 0 &&
+            inputView?.canHandleBackKey() == true
+        ) {
+            event.startTracking()
             return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK && backHandledOnDown) {
-            backHandledOnDown = false
-            return true
+        if (keyCode == KeyEvent.KEYCODE_BACK && event != null && event.isTracking && !event.isCanceled) {
+            if (inputView?.handleBackKey() == true) {
+                return true
+            }
         }
         return super.onKeyUp(keyCode, event)
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        manualSelecting = false
         setTextSelecting(false)
-        backHandledOnDown = false
         inputView?.onFinishInput()
         lifecycleScope.launch(Dispatchers.IO) {
             NonaEngineManager.flushUserStore()
@@ -238,8 +255,8 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     }
 
     override fun onFinishInput() {
+        manualSelecting = false
         setTextSelecting(false)
-        backHandledOnDown = false
         inputView?.onFinishInput()
         super.onFinishInput()
     }
@@ -297,28 +314,23 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     }
 
     fun commitText(text: String) {
-        val start = minOf(cursorTracker.latest.start, cursorTracker.latest.end)
-        val endPos = start + text.length
-        cursorTracker.predict(endPos, endPos)
-        lastOwnCommitTimeMs = SystemClock.uptimeMillis()
-        lastOwnCommitLen = text.length
+        cursorTracker.onCommitText(text.length, SystemClock.uptimeMillis())
         currentInputConnection?.commitText(text, 1)
     }
 
     fun setComposingText(text: String) {
-        val start = minOf(cursorTracker.latest.start, cursorTracker.latest.end)
-        val endPos = start + text.length
-        cursorTracker.predict(endPos, endPos)
+        cursorTracker.onSetComposingText(text.length, SystemClock.uptimeMillis())
         currentInputConnection?.setComposingText(text, 1)
     }
 
     fun finishComposingText() {
-        cursorTracker.predict(cursorTracker.latest.end, cursorTracker.latest.end)
+        cursorTracker.onFinishComposingText(SystemClock.uptimeMillis())
         currentInputConnection?.finishComposingText()
     }
 
     fun sendBackspaceKey() {
         val ic = currentInputConnection ?: return
+        manualSelecting = false
         setTextSelecting(false)
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
@@ -326,7 +338,12 @@ class NonaInputMethodService : LifecycleInputMethodService() {
             cursorTracker.predict(pos, pos)
             ic.commitText("", 1)
         } else {
-            val next = (cursorTracker.latest.start - 1).coerceAtLeast(0)
+            val before = runCatching { ic.getTextBeforeCursor(2, 0) }.getOrNull()
+            val delLen = if (before != null && before.length >= 2 &&
+                Character.isLowSurrogate(before[before.length - 1]) &&
+                Character.isHighSurrogate(before[before.length - 2])
+            ) 2 else 1
+            val next = (cursorTracker.latest.start - delLen).coerceAtLeast(0)
             cursorTracker.predict(next, next)
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
@@ -397,28 +414,34 @@ class NonaInputMethodService : LifecycleInputMethodService() {
             TextEditingPanelView.EditAction.END -> sendNav(KeyEvent.KEYCODE_MOVE_END)
             TextEditingPanelView.EditAction.SELECT_TOGGLE -> {
                 if (isSelecting) {
-                    // Collapse active selection back to cursor end (matching v0.1 cancelSelection)
-                    val end = cursorTracker.current.end.coerceAtLeast(0)
+                    // Collapse active selection back to raw host cursor end (works even when ignoreSystemCursor=true)
+                    val end = rawHostSelEnd.coerceAtLeast(0)
                     ic.setSelection(end, end)
+                    manualSelecting = false
                     setTextSelecting(false)
                 } else {
+                    manualSelecting = true
                     setTextSelecting(true)
                 }
             }
             TextEditingPanelView.EditAction.SELECT_ALL -> {
                 ic.performContextMenuAction(android.R.id.selectAll)
+                manualSelecting = false
                 setTextSelecting(true)
             }
             TextEditingPanelView.EditAction.COPY -> {
                 ic.performContextMenuAction(android.R.id.copy)
+                manualSelecting = false
                 setTextSelecting(false)
             }
             TextEditingPanelView.EditAction.CUT -> {
                 ic.performContextMenuAction(android.R.id.cut)
+                manualSelecting = false
                 setTextSelecting(false)
             }
             TextEditingPanelView.EditAction.PASTE -> {
                 ic.performContextMenuAction(android.R.id.paste)
+                manualSelecting = false
                 setTextSelecting(false)
             }
             TextEditingPanelView.EditAction.BACKSPACE -> sendBackspaceKey()

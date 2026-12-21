@@ -75,7 +75,13 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
     fun rebuildGrid() {
         removeAllViews()
         val prefs = NonaPrefs.getInstance()
-        val layoutMode = prefs.keyboard.chineseLayoutMode.getValue()
+        val shuangpinEnabled = prefs.engine.enableShuangpin.getValue()
+        val rawLayoutMode = prefs.keyboard.chineseLayoutMode.getValue()
+        val layoutMode = if (!shuangpinEnabled && rawLayoutMode == ChineseLayoutMode.Shuangpin) {
+            ChineseLayoutMode.T9
+        } else {
+            rawLayoutMode
+        }
         val layoutLabel = when (layoutMode) {
             ChineseLayoutMode.T9 -> "九键"
             ChineseLayoutMode.Qwerty -> "26键"

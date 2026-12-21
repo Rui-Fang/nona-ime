@@ -8,32 +8,78 @@
 
 Android 壳层与设置框架衍生自 [fcitx5-android](https://github.com/fcitx5-android/fcitx5-android)（`0.1.3`），原 C++ `fcitx5` / `libime` 后端已全面替换为 [`rust/`](rust/) 下的独立 Rust 工作区（`nona-pinyin`、`nona-dict`、`nona-lm`、`nona-text`、`nona-user`、`nona-engine`、`nona-jni`、`nona-cli`）。九键、26 键与双拼共用同一份零拷贝二进制词典（`.ndict`）、量化 Kneser-Ney 语言模型（`.nlm`）、OpenCC / 英文 / 拆字查找表（`.ntab`）与本地追加写入词频日志（WAL）。
 
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/media/nona_demo.gif" alt="Nona 输入法交互演示" width="270" /><br />
+      <sub>实机交互演示：九键输入、两行长按弹窗、展开单字网格、快捷设置</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/media/t9_light.png" alt="九键中文输入（Nona Light）" width="270" /><br />
+      <sub>九键拼音输入（浅色主题）</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/media/t9_popup.png" alt="两行长按方向选字弹窗与下滑切大小写" width="270" /><br />
+      <sub>两行长按方向选字与下滑切大小写</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/media/t9_dark.png" alt="九键中文输入（Nona Dark）" width="270" /><br />
+      <sub>九键拼音输入（深色主题）</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/media/expanded_candidates.png" alt="三栏展开候选窗与单字筛选" width="270" /><br />
+      <sub>三栏展开候选窗与无上限单字筛选</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/media/quick_settings.png" alt="5x3 快捷设置面板" width="270" /><br />
+      <sub>5×3 快捷设置网格</sub>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/media/settings_home.png" alt="Material 3 设置首页" width="250" /><br />
+      <sub>Material 3 原生设置首页</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/media/theme_gallery.png" alt="主题外观与实时键盘预览" width="250" /><br />
+      <sub>主题外观与实时九键预览</sub>
+    </td>
+  </tr>
+</table>
+
 ## 主要特性
 
 - **纯 Rust 零拷贝 `mmap` 引擎（`rust/`）**
-  - 直接 `mmap` 加载词典与语言模型（冷启动约 0.1 ms，匿名内存 RSS 约 2.1 MB），结合 O(1) popcount T9 数字 Trie 与音节 CSR Trie，实现低延迟增量解码与严格的前向/退格一致性。
-  - 支持九键 T9（含单键 `zh/ch/sh` 简拼、全拼+简拼混输、尾段前缀补全与左栏滚动音节锁定）、26 键全拼、双拼（小鹤、自然码、微软、智能 ABC、紫光、拼音加加）、14 组模糊音、`u` 模式拆字反查以及 26 键英文补全与拼写纠错。
-  - 内置 OpenCC 简繁转换（`S2T` / `S2TW` / `S2TWP` / `S2HK` / `T2S`），顶栏与快捷设置一键切换简/繁，具体简繁变体在设置中独立指定。
+  - 直接 `mmap` 加载词典与语言模型（冷启动约 0.1–0.2 ms，匿名内存 RSS 约 3.2 MB），将完整 `libime` 3-gram Kneser-Ney 语言模型（`base.nlm`，42 万词表 / 479 万 2-gram / 219 万 3-gram）与分位校准后的雾凇拼音词库（`base.ndict`，约 93.3 万词条）深度融合，结合 O(1) popcount T9 数字 Trie 与音节 CSR Trie，实现低延迟增量解码与严格的前向/退格一致性。
+  - 支持九键 T9（含单键 `zh/ch/sh` 简拼、全拼+简拼混输、尾段前缀补全与左栏滚动音节锁定）、26 键全拼、可选双拼（小鹤、自然码、微软、智能 ABC、紫光、拼音加加；支持在设置中关闭以仅保留九键/26 键切换）、14 组模糊音、无上限全量单字候选、`u` 模式拆字反查以及 26 键英文补全与拼写纠错。
+  - 内置 OpenCC 简繁转换（`S2T` / `S2TW` / `S2TWP` / `S2HK` / `T2S`），顶栏与快捷设置一键切换简/繁，具体简繁变体在设置中独立指定；切换至台湾（`S2TW`/`S2TWP`）或香港（`S2HK`）模式时自动零拷贝挂载对应的区域增量词库（`tw_extra.ndict` 基于 `libchewing-data` 与 OpenCC 构建、`hk_extra.ndict`），切回简体时立即卸载，不干扰简体排序。
   - 支持非抢占式九键中英混输（约 1,600 条规范大小写高频英文与缩写）与纯内存前文下词联想（密码框、邮箱、网址及禁止个性化学习字段自动关闭）。
 - **端侧外挂词库编译与个人词库管理**
   - 应用内直接导入 Rime `.dict.yaml` / `.zip`、搜狗 `.scel`、`.dict` 或 TSV 词表并在端侧即时编译为 `.ndict`。
   - 个人词库管理（个人词条 + 自定义短语双标签页），支持按来源筛选（全部 / 自造词 / 提权词）、按权重/频次/最近排序、词条编辑、单条词频重置及按时间窗口（1 小时 / 24 小时 / 7 天）清除学习记录。
 - **单画布键盘与原生 Material 3 界面**
-  - 基于单画布 `KeyboardCanvasView` 渲染，支持自定义一级工具栏、5×3 快捷设置网格、九键长按 `abc2ABC` 弹出选择、自定义九键/数字左栏快捷符号、三栏展开候选窗（左栏音节与单字筛选 + 中间自适应网格 + 右侧翻页/退格/换行）、剪贴板敏感项遮罩与 Emoji/符号/颜文字面板。
+  - 基于单画布 `KeyboardCanvasView` 渲染，支持自定义一级工具栏、5×3 快捷设置网格、Gboard 风格两行九键长按方向弹出选字（支持下滑切大小写）、自定义九键/数字左栏快捷符号、三栏展开候选窗（左栏音节与单字筛选 + 中间自适应网格 + 右侧翻页/退格/换行）、剪贴板敏感项遮罩与 Emoji/符号/颜文字面板。
   - 内置 36 套浅/深主题与 Material You 动态取色，支持自定义字体导入与实时键盘预览。
-- **可选端侧离线语音输入（`sherpa-onnx`，Full 变体）**
+- **可选端侧离线语音输入（`sherpa-onnx`）**
   - 顶栏内联听写交互（不遮挡键盘），支持长按空格松手精修或点击工具栏开关连续听写。
-  - 两段式本地识别：流式 Zipformer 实时上字 + 松手后可选 SenseVoiceSmall 精修，自动注入个人词库与自定义短语热词。
-  - 提供 **Full**（含离线语音运行时）与 **Lite**（不含语音运行时、体积更小）两种构建变体；语音模型通过系统文件选择器（SAF）离线导入，无需存储或网络权限。
+  - 两段式本地识别：流式 Zipformer 实时上字 + 松手后可选 SenseVoiceSmall 精修，自动注入个人词库与自定义短语热词，并随当前键盘简繁/地区变体模式自动转换语音输出。
+  - 语音模型通过系统文件选择器（SAF）离线导入（支持 `.zip` / `.tar.bz2` / `.tar.gz` / `.tar`），无需存储或网络权限。
 
 ## 隐私边界与验证
 
 每次本地打包或 CI 构建均强制执行 [`scripts/check_apk_privacy.sh`](scripts/check_apk_privacy.sh) 白名单门禁：
 
 - **无任何联网权限**：不声明 `INTERNET`、`ACCESS_NETWORK_STATE` 等网络权限。
-- **严格权限白名单**：仅允许 `VIBRATE`、`POST_NOTIFICATIONS`、`RECORD_AUDIO`（仅用于端侧离线语音识别）以及应用自有签名权限。
+- **严格权限与导出组件白名单**：仅允许 `VIBRATE`、`POST_NOTIFICATIONS`、`RECORD_AUDIO`（仅用于端侧离线语音识别）三项权限及 2 个导出组件（`MainActivity`、`NonaInputMethodService`）。
 - **禁用云端自动备份**：编译后清单强制校验 `android:allowBackup="false"`。
-- **敏感输入框保护**：密码框、邮箱、网址及 `IME_FLAG_NO_PERSONALIZED_LEARNING` 场景自动关闭词频学习、剪贴板监听与前文上下文提取。
+- **敏感输入框保护**：密码框、邮箱、网址及 `IME_FLAG_NO_PERSONALIZED_LEARNING` 场景自动关闭词频学习与前文上下文提取；密码框同时禁用语音输入与剪贴板建议。
 
 ## 从源码构建
 
@@ -54,36 +100,36 @@ cd nona-ime
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108"
 bash scripts/build_v2_rust_and_assets.sh --abis arm64-v8a
 
-# 2. 下载并校验 sherpa-onnx AAR（2.0.4，Full 变体需要）
+# 2. 下载并校验 sherpa-onnx AAR（2.0.4）
 mkdir -p app/libs
 curl -fL -o app/libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar \
   https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar
 echo "0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087  app/libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar" | sha256sum -c -
 
-# 3. 编译 Full 与 Lite APK
-./gradlew :app:assembleFullDebug :app:assembleFullRelease :app:assembleLiteRelease -PbuildABI=arm64-v8a
+# 3. 编译 APK
+./gradlew :app:assembleDebug :app:assembleRelease -PbuildABI=arm64-v8a
 
 # 4. 执行隐私与包名门禁检查
-bash scripts/check_apk_privacy.sh app/build/outputs/apk/full/release/*arm64-v8a-release*.apk online.rayf.nonaime
+bash scripts/check_apk_privacy.sh app/build/outputs/apk/release/*arm64-v8a-release*.apk online.rayf.nonaime
 ```
 
-### 离线语音模型导入（可选，Full 变体）
+### 离线语音模型导入（可选）
 
 为控制安装包体积，APK 内不预置大模型权重。如需启用离线语音：
 
 1. 获取对应的 `sherpa-onnx` INT8 流式模型（Zipformer 中英）和/或精修模型（SenseVoiceSmall）压缩包。
-2. 在 **Nona 输入法 → 虚拟键盘 → 导入本地语音模型包 (.zip)**（或「一键部署默认双语音模型」）中通过系统文件选择器导入即可，也可用 `scripts/push_voice_models.ps1` / `scripts/push_voice_models_wsl.sh` 通过 ADB 推送。
+2. 在 **Nona 输入法 → 键盘与候选 → 导入离线语音模型包**（支持 `.zip` / `.tar.bz2` / `.tar.gz`，或「一键部署默认双语音模型」）中通过系统文件选择器导入即可，也可用 `scripts/push_voice_models.ps1` / `scripts/push_voice_models_wsl.sh` 通过 ADB 推送。
 
 ## 自动编译与发布（GitHub Actions）
 
-- **持续集成与 `nightly` 滚动预发布（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）**：每次推送到 `main` 自动执行 Rust 与 JVM 单元测试、编译已签名 `arm64-v8a` Full & Lite APK、校验隐私门禁与签名，并同步更新 [GitHub Releases](https://github.com/Rui-Fang/nona-ime/releases) 上的 `nightly` Pre-release。
-- **正式版本发布（[`.github/workflows/release.yml`](.github/workflows/release.yml)）**：推送 `v*` 标签时运行全部测试、隐私门禁与 `apksigner` 验签，编译已签名的 `arm64-v8a` 与 `armeabi-v7a` Full & Lite APK，自动发布至 GitHub Releases 并附带 `SHA256SUMS.txt`。
+- **持续集成与 `nightly` 滚动预发布（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）**：每次推送到 `main` 自动执行 Rust 与 JVM 单元测试、编译已签名 `arm64-v8a` APK、校验隐私门禁与签名，并同步更新 [GitHub Releases](https://github.com/Rui-Fang/nona-ime/releases) 上的 `nightly` Pre-release。
+- **正式版本发布（[`.github/workflows/release.yml`](.github/workflows/release.yml)）**：推送 `v*` 标签时运行全部测试、隐私门禁与 `apksigner` 验签，编译已签名的 `arm64-v8a` 与 `armeabi-v7a` APK，自动发布至 GitHub Releases 并附带 `SHA256SUMS.txt`。
 - **正式发布签名证书 SHA-256 指纹**：`30:C3:5B:A1:6D:2D:63:51:31:5B:49:15:24:BE:1A:BA:9C:4D:C9:CA:59:EF:D0:41:42:2B:53:12:A4:38:27:8C`。
 
 ## 测试与压测
 
 - **Rust 工作区单元测试**：`(cd rust && cargo test --workspace)`
-- **JVM 单元测试**：`./gradlew :app:testFullDebugUnitTest -PbuildABI=arm64-v8a`
+- **JVM 单元测试**：`./gradlew :app:testDebugUnitTest -PbuildABI=arm64-v8a`
 - **Rust T9 冒烟与延迟/准确率基准**：
   ```bash
   (cd rust && cargo run --release -p nona-cli -- smoke ../app/src/main/assets/nona)
@@ -92,10 +138,10 @@ bash scripts/check_apk_privacy.sh app/build/outputs/apk/full/release/*arm64-v8a-
 
 ## 上游致谢与开源协议
 
-Nona 输入法遵循 **LGPL-2.1-or-later** 协议开源（见 [`LICENSE`](LICENSE)）。
+Nona 输入法遵循 **GPL-3.0-or-later** 协议开源（见 [`LICENSE`](LICENSE)）。
 
 - Android 输入法壳层、主题系统与 Gradle 构建约定衍生自 [fcitx5-android](https://github.com/fcitx5-android/fcitx5-android)（`0.1.3`，**LGPL-2.1-or-later**）。
-- 基础词典与语言模型编译自 [libime](https://github.com/fcitx/libime) 公开语料及 [OpenCC](https://github.com/BYVoid/OpenCC)（`1.4.2`，**Apache-2.0**）转换词表。
+- 基础词典、区域增量词库与语言模型编译自 [libime](https://github.com/fcitx/libime) 公开语料（**LGPL-2.1-or-later**）、[雾凇拼音 rime-ice](https://github.com/iDvel/rime-ice)（**GPL-3.0-or-later**）、[新酷音词库 libchewing-data](https://github.com/chewing/libchewing-data)（**LGPL-2.1-or-later**）及 [OpenCC](https://github.com/BYVoid/OpenCC)（`1.4.2`，**Apache-2.0**）转换词表。
 - 端侧离线语音运行时使用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（`2.0.4`，**Apache-2.0**）。
 
 完整第三方组件与许可证信息见 [`NOTICE.md`](NOTICE.md) 及应用内「关于 → 开源许可证」。

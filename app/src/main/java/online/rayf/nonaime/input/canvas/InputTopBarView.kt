@@ -44,6 +44,7 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         fun onBackToKeyboard()
         fun onCandidateClick(engineIndex: Int, candidate: EngineCandidate)
         fun onCandidateLongPress(engineIndex: Int, candidate: EngineCandidate)
+        fun onCandidateLayoutChanged(visibleFitCount: Int) {}
         fun onVoiceCancelClick() {}
         fun onVoiceDoneClick() {}
         fun onVoiceFallbackSystemClick() {}
@@ -241,6 +242,9 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
                     idleRow.visibility = VISIBLE
                 } else {
                     expandButton.visibility = if (isExpanded || hasOverflow) VISIBLE else INVISIBLE
+                    if (isExpanded) {
+                        listener?.onCandidateLayoutChanged(candidateStrip.visibleFullyFitCount())
+                    }
                 }
             }
         }
@@ -548,6 +552,11 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
             postDelayed(clipDismissRunnable, timeoutSeconds * 1000L)
         }
         rebuildIdleButtons()
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(clipDismissRunnable)
+        super.onDetachedFromWindow()
     }
 
     fun clearClipboardSuggestion() {

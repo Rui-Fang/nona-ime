@@ -44,7 +44,10 @@ fun Timber.Forest.setupForest(verbose: Boolean) {
 
 class Logcat(val pid: Int? = Process.myPid()) : CoroutineScope by CoroutineScope(Dispatchers.IO) {
 
+    @Volatile
     private var process: java.lang.Process? = null
+    @Volatile
+    private var shutdownRequested: Boolean = false
     private var emittingJob: Job? = null
     private val flow = MutableSharedFlow<String>()
 
@@ -54,12 +57,22 @@ class Logcat(val pid: Int? = Process.myPid()) : CoroutineScope by CoroutineScope
         if (process != null) {
             errorState(R.string.exception_logcat_created)
         } else {
+            shutdownRequested = false
             launch {
                 runCatching {
-                    Runtime.getRuntime()
-                        .exec(arrayOf("logcat", pid?.let { "--pid=$it" } ?: "", "-v", "brief"))
-                        .also { process = it }
-                        .inputStream
+                    val cmd = buildList {
+                        add("logcat")
+                        if (pid != null && pid > 0) add("--pid=$pid")
+                        add("-v")
+                        add("brief")
+                    }.toTypedArray()
+                    val proc = Runtime.getRuntime().exec(cmd)
+                    process = proc
+                    if (shutdownRequested) {
+                        proc.destroy()
+                        return@runCatching
+                    }
+                    proc.inputStream
                         .bufferedReader()
                         .lineSequence()
                         .asFlow()
@@ -71,7 +84,9 @@ class Logcat(val pid: Int? = Process.myPid()) : CoroutineScope by CoroutineScope
         }
 
     fun shutdownLogFlow() {
+        shutdownRequested = true
         process?.destroy()
+        process = null
         emittingJob?.cancel()
     }
 }

@@ -1,3 +1,9 @@
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.process.CommandLineArgumentProvider
+import java.io.File
+
 plugins {
     id("online.rayf.nonaime.app-convention")
     id("online.rayf.nonaime.build-metadata")
@@ -6,24 +12,20 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+class RoomSchemaArgProvider(
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    val schemaDir: File
+) : CommandLineArgumentProvider {
+    override fun asArguments(): Iterable<String> = listOf("room.schemaLocation=${schemaDir.path}")
+}
+
 android {
     namespace = "online.rayf.nonaime"
 
     defaultConfig {
         applicationId = "online.rayf.nonaime"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    }
-
-    flavorDimensions += "voice"
-    productFlavors {
-        create("full") {
-            dimension = "voice"
-            buildConfigField("boolean", "VOICE_FEATURE_ENABLED", "true")
-        }
-        create("lite") {
-            dimension = "voice"
-            buildConfigField("boolean", "VOICE_FEATURE_ENABLED", "false")
-        }
     }
 
     buildFeatures {
@@ -51,14 +53,18 @@ android {
         generateLocaleConfig = true
         noCompress += listOf("ndict", "nlm", "ntab")
     }
+
+    lint {
+        disable += "MissingTranslation"
+    }
 }
 
 ksp {
-    arg("room.schemaLocation", "$projectDir/schemas")
+    arg(RoomSchemaArgProvider(File(projectDir, "schemas")))
 }
 
 dependencies {
-    "fullImplementation"(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"))
+    implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"))
     implementation(libs.kotlinx.coroutines)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.activity)
@@ -69,15 +75,15 @@ dependencies {
     implementation(libs.androidx.lifecycle.viewmodel)
     implementation(libs.androidx.lifecycle.livedata)
     implementation(libs.androidx.lifecycle.runtime)
-    implementation(libs.androidx.lifecycle.common)
-    implementation(libs.androidx.lifecycle.service)
     implementation(libs.androidx.navigation.fragment)
     implementation(libs.androidx.navigation.ui)
+    implementation(libs.androidx.profileinstaller)
     implementation(libs.androidx.recyclerview)
     ksp(libs.androidx.room.compiler)
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
     implementation(libs.androidx.viewpager2)
+    implementation(libs.commons.compress)
     implementation(libs.material)
     implementation(libs.imagecropper)
     implementation(libs.timber)
@@ -87,10 +93,4 @@ dependencies {
     androidTestImplementation(libs.androidx.test.rules)
     androidTestImplementation(libs.androidx.lifecycle.testing)
     androidTestImplementation(libs.junit)
-}
-
-configurations {
-    all {
-        exclude(group = "androidx.profileinstaller", module = "profileinstaller")
-    }
 }

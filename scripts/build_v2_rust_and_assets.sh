@@ -24,7 +24,7 @@ ASSETS_OUT="$ROOT/app/src/main/assets/nona"
 JNILIBS_OUT="$ROOT/app/src/main/jniLibs"
 
 if [[ "$SKIP_ASSETS" -eq 0 ]]; then
-  if [[ ! -f "$RAW_DIR/extracted/lm_sc.arpa" ]]; then
+  if [[ ! -f "$RAW_DIR/extracted/lm_sc.arpa" || ! -f "$RAW_DIR/rime-ice/cn_dicts/base.dict.yaml" || ! -f "$RAW_DIR/chewing-data/dict/chewing/tsi.csv" ]]; then
     bash "$ROOT/scripts/fetch_v2_data.sh" "$RAW_DIR"
   fi
   mkdir -p "$ASSETS_OUT"

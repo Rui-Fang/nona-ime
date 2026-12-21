@@ -4,10 +4,12 @@
  */
 package online.rayf.nonaime.ui.setup
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -73,7 +75,10 @@ class SetupActivity : AppCompatActivity() {
             skipButton.visibility = if (allDone) View.GONE else View.VISIBLE
             nextButton.visibility = if (allDone || !viewPager.currentItem.isLastPage()) View.VISIBLE else View.GONE
         }
-        firstUndonePage()?.let { viewPager.currentItem = it.ordinal }
+        if (savedInstanceState == null) {
+            firstUndonePage()?.let { viewPager.currentItem = it.ordinal }
+        }
+        viewModel.isAllDone.value = !SetupPage.hasUndonePage()
         shown = true
         createNotificationChannel()
     }
@@ -97,7 +102,9 @@ class SetupActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        if (SetupPage.hasUndonePage()) {
+        val canNotify = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (!isChangingConfigurations && canNotify && SetupPage.hasUndonePage()) {
             NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_baseline_keyboard_24)
                 .setContentTitle(getText(R.string.app_name))
@@ -108,7 +115,7 @@ class SetupActivity : AppCompatActivity() {
                 )
                 .setAutoCancel(true)
                 .build()
-                .let { notificationManager.notify(NOTIFY_ID, it) }
+                .let { runCatching { notificationManager.notify(NOTIFY_ID, it) } }
         }
         super.onPause()
     }

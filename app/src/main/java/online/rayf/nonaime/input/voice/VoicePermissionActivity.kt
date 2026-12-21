@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
+import androidx.core.os.UserManagerCompat
 import online.rayf.nonaime.R
 
 class VoicePermissionActivity : Activity() {
@@ -47,10 +48,18 @@ class VoicePermissionActivity : Activity() {
         private const val REQ_RECORD_AUDIO = 9401
 
         fun launch(context: Context) {
+            if (!UserManagerCompat.isUserUnlocked(context)) {
+                Toast.makeText(context, "请先解锁屏幕后再授予麦克风权限", Toast.LENGTH_SHORT).show()
+                return
+            }
             val intent = Intent(context, VoicePermissionActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
             }
-            context.startActivity(intent)
+            runCatching {
+                context.startActivity(intent)
+            }.onFailure {
+                Toast.makeText(context, R.string.voice_permission_denied, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 }

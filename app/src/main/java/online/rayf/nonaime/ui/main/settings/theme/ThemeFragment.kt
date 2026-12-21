@@ -48,12 +48,19 @@ class ThemeFragment : Fragment() {
     private var tabMediator: TabLayoutMediator? = null
 
     private var previewedTheme: Theme = ThemeManager.activeTheme
+    private var lastObservedActiveName: String = ThemeManager.activeTheme.name
     private var currentPreviewScale: Float = 0.70f
 
     private val onThemeChangeListener = ThemeManager.OnThemeChangeListener { active ->
         lifecycleScope.launch {
             if (!isAdded) return@launch
-            val latest = ThemeManager.getTheme(previewedTheme.name) ?: active
+            val activeChanged = active.name != lastObservedActiveName
+            lastObservedActiveName = active.name
+            val latest = if (activeChanged) {
+                active
+            } else {
+                ThemeManager.getTheme(previewedTheme.name) ?: active
+            }
             applyPreviewTheme(latest)
         }
     }
@@ -194,6 +201,7 @@ class ThemeFragment : Fragment() {
         }
 
         viewPager = ViewPager2(ctx).apply {
+            id = R.id.theme_view_pager
             setBackgroundColor(surfaceColor)
             adapter = object : FragmentStateAdapter(this@ThemeFragment) {
                 override fun getItemCount() = 2
@@ -236,7 +244,7 @@ class ThemeFragment : Fragment() {
     }
 
     override fun onStop() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !NonaPrefs.isRestoringAndExiting) {
             NonaPrefs.getInstance().syncToDeviceProtectedStorage(requireContext().applicationContext)
         }
         super.onStop()

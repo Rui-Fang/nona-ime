@@ -34,9 +34,49 @@ class CandidateStripView(context: Context) : View(context) {
     private data class DisplayItem(
         val engineIndex: Int,
         val candidate: EngineCandidate,
+        val displayLabel: String,
         var left: Float = 0f,
         var right: Float = 0f
     )
+
+    companion object {
+        fun isEmojiCandidate(s: String): Boolean {
+            var i = 0
+            while (i < s.length) {
+                val cp = s.codePointAt(i)
+                if (cp in 0x1F000..0x1FAFF ||
+                    cp in 0x2300..0x23FF ||
+                    cp in 0x2600..0x27BF ||
+                    cp in 0x2B50..0x2B55 ||
+                    cp == 0x20E3
+                ) {
+                    return true
+                }
+                i += Character.charCount(cp)
+            }
+            return false
+        }
+
+        fun sanitizeDisplay(raw: String, maxCodePoints: Int = 36): String {
+            var needsClean = false
+            for (ch in raw) {
+                if (ch == '\n' || ch == '\r' || ch == '\t') {
+                    needsClean = true
+                    break
+                }
+            }
+            val cleaned = if (needsClean) {
+                raw.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ').replace('\t', ' ')
+            } else {
+                raw
+            }
+            if (cleaned.length <= maxCodePoints) return cleaned
+            val cpCount = cleaned.codePointCount(0, cleaned.length)
+            if (cpCount <= maxCodePoints) return cleaned
+            val endIdx = cleaned.offsetByCodePoints(0, maxCodePoints - 1)
+            return cleaned.substring(0, endIdx) + "…"
+        }
+    }
 
     private val density = resources.displayMetrics.density
     private val scaledDensity = resources.displayMetrics.scaledDensity
@@ -56,6 +96,8 @@ class CandidateStripView(context: Context) : View(context) {
     private var longPressFired = false
 
     var onOverflowChanged: ((hasOverflow: Boolean, displayedCount: Int) -> Unit)? = null
+    var onScrollNearEnd: (() -> Unit)? = null
+    private var nearEndNotified = false
 
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val commentPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -97,7 +139,7 @@ class CandidateStripView(context: Context) : View(context) {
         }
     }
 
-    fun updateCandidates(raw: List<EngineCandidate>) {
+    fun updateCandidates(raw: List<EngineCandidate>, preserveScroll: Boolean = false) {
         rawCandidates = raw
         val emojiMode = NonaPrefs.getInstance().keyboard.candidateEmojiMode.getValue()
         val fontSp = NonaPrefs.getInstance().keyboard.candidateFontSize.getValue().toFloat()
@@ -110,22 +152,40 @@ class CandidateStripView(context: Context) : View(context) {
             val c = raw[i]
             val hasEmoji = isEmojiCandidate(c.display)
             if (hasEmoji && emojiMode == CandidateEmojiMode.Off) continue
+            val item = DisplayItem(i, c, sanitizeDisplay(c.display))
             if (hasEmoji && emojiMode == CandidateEmojiMode.Demoted) {
-                demoted.add(DisplayItem(i, c))
+                demoted.add(item)
             } else {
-                items.add(DisplayItem(i, c))
+                items.add(item)
             }
         }
         items.addAll(demoted)
-        scroller.abortAnimation()
-        scrollXPos = 0f
-        pressedIdx = -1
         recomputeLayout()
+        if (preserveScroll) {
+            scrollXPos = scrollXPos.coerceIn(0f, maxScroll())
+        } else {
+            scroller.abortAnimation()
+            scrollXPos = 0f
+            pressedIdx = -1
+        }
+        nearEndNotified = false
         notifyOverflow()
         invalidate()
     }
 
     fun displayedItemCount(): Int = items.size
+
+    fun firstEngineIndexOrZero(): Int = items.firstOrNull()?.engineIndex ?: 0
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(longPressRunnable)
+        scroller.abortAnimation()
+        velocityTracker?.recycle()
+        velocityTracker = null
+        pressedIdx = -1
+        dragging = false
+        super.onDetachedFromWindow()
+    }
 
     /** Number of fully visible candidates from index 0 in the current bar width (used as expanded dedup offset). */
     fun visibleFullyFitCount(): Int {
@@ -156,22 +216,12 @@ class CandidateStripView(context: Context) : View(context) {
         onOverflowChanged?.invoke(hasOverflow(), items.size)
     }
 
-    private fun isEmojiCandidate(s: String): Boolean {
-        var i = 0
-        while (i < s.length) {
-            val cp = s.codePointAt(i)
-            if (cp in 0x1F300..0x1FAFF || cp in 0x2600..0x27BF) return true
-            i += Character.charCount(cp)
-        }
-        return false
-    }
-
     private fun recomputeLayout() {
         val padH = 12f * density
         val minW = 42f * density
         var x = 4f * density
         for (item in items) {
-            val tw = textPaint.measureText(item.candidate.display)
+            val tw = textPaint.measureText(item.displayLabel)
             val cw = if (item.candidate.comment.isNotEmpty()) {
                 commentPaint.measureText(item.candidate.comment) + 4f * density
             } else {
@@ -188,7 +238,16 @@ class CandidateStripView(context: Context) : View(context) {
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
             scrollXPos = scroller.currX.toFloat().coerceIn(0f, maxScroll())
+            maybeNotifyNearEnd()
             postInvalidateOnAnimation()
+        }
+    }
+
+    private fun maybeNotifyNearEnd() {
+        val maxS = maxScroll()
+        if (!nearEndNotified && maxS > 0f && scrollXPos >= maxS - 240f * density) {
+            nearEndNotified = true
+            onScrollNearEnd?.invoke()
         }
     }
 
@@ -218,7 +277,7 @@ class CandidateStripView(context: Context) : View(context) {
                 canvas.drawRoundRect(pressRect, radius, radius, pressPaint)
             }
 
-            val disp = item.candidate.display
+            val disp = item.displayLabel
             val comm = item.candidate.comment
             val tw = textPaint.measureText(disp)
             val cw = if (comm.isNotEmpty()) commentPaint.measureText(comm) + 4f * density else 0f
@@ -283,6 +342,7 @@ class CandidateStripView(context: Context) : View(context) {
                 if (dragging) {
                     val delta = lastX - event.x
                     scrollXPos = (scrollXPos + delta).coerceIn(0f, maxScroll())
+                    maybeNotifyNearEnd()
                     invalidate()
                 }
                 lastX = event.x

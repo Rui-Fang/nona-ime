@@ -1,6 +1,6 @@
 /*
  * SPDX-License-Identifier: LGPL-2.1-or-later
- * SPDX-FileCopyrightText: Copyright 2021-2023 Fcitx5 for Android Contributors
+ * SPDX-FileCopyrightText: Copyright 2021-2026 Nona IME Contributors
  */
 import kotlinx.serialization.json.Json
 import org.gradle.api.Project
@@ -23,10 +23,6 @@ internal inline fun Project.ep(env: String, prop: String, block: () -> String) =
 fun Project.epn(env: String, prop: String) =
     System.getenv(env)?.takeIf { it.isNotBlank() }
         ?: runCatching { property(prop)!!.toString() }.getOrNull()
-
-fun Project.epr(env: String, prop: String) = ep(env, prop) {
-    error("Neither environment variable $env nor project property $prop is set")
-}
 
 fun String.capitalized(): String =
     if (get(0).isUpperCase()) this else replaceFirstChar { get(0).uppercaseChar() }

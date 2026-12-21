@@ -19,11 +19,14 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.TextView
+import android.widget.Toast
+import androidx.core.os.UserManagerCompat
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.StaggeredGridLayoutManager
 import androidx.viewpager2.widget.ViewPager2
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import online.rayf.nonaime.data.InputFeedbacks
@@ -76,6 +79,7 @@ class ClipboardPanelView(
     private var theme: Theme? = null
     private var showingPhrases = false
     private var items: List<PanelItem> = emptyList()
+    private var refreshJob: Job? = null
 
     private val tabClip = TextView(context).apply {
         text = "剪贴板"
@@ -156,9 +160,17 @@ class ClipboardPanelView(
     }
 
     private fun launchEditActivity(intent: Intent) {
+        if (!UserManagerCompat.isUserUnlocked(context)) {
+            Toast.makeText(context, "请先解锁屏幕后再编辑", Toast.LENGTH_SHORT).show()
+            return
+        }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
-        onHideForActivity()
+        runCatching {
+            context.startActivity(intent)
+            onHideForActivity()
+        }.onFailure {
+            Toast.makeText(context, "无法打开编辑界面", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private val listAdapter = object : RecyclerView.Adapter<RowHolder>() {
@@ -320,22 +332,31 @@ class ClipboardPanelView(
         actionBtn.background = makeRippleDrawable(0, t.keyPressHighlightColor, dp(6).toFloat())
     }
 
+    override fun onDetachedFromWindow() {
+        refreshJob?.cancel()
+        refreshJob = null
+        super.onDetachedFromWindow()
+    }
+
     fun refresh() {
         updateTabStyles()
-        scope.launch {
+        val targetPhrases = showingPhrases
+        refreshJob?.cancel()
+        refreshJob = scope.launch {
             val loaded: List<PanelItem> = withContext(Dispatchers.IO) {
-                if (showingPhrases) {
+                if (targetPhrases) {
                     CommonPhraseManager.phrases.value.map { PanelItem.Phrase(it) }
                 } else {
                     ClipboardManager.getAllEntriesList().map { PanelItem.Clip(it) }
                 }
             }
+            if (targetPhrases != showingPhrases) return@launch
             items = loaded
             if (loaded.isEmpty()) {
                 rv.visibility = GONE
                 emptyView.visibility = VISIBLE
                 emptyView.text = when {
-                    showingPhrases -> "暂无常用语，点击此处或右上角新增"
+                    targetPhrases -> "暂无常用语，点击此处或右上角新增"
                     !NonaPrefs.getInstance().clipboard.clipboardListening.getValue() -> "剪贴板监听已关闭，点击开启"
                     else -> "暂无剪贴板记录"
                 }
@@ -358,7 +379,8 @@ class SymbolPickerPanelView(
     private val onCommitSymbol: (symbol: String, isSymbolMode: Boolean) -> Unit,
     private val onBackspace: () -> Unit,
     private val onClose: () -> Unit,
-    private val onModeChanged: ((PickerKind) -> Unit)? = null
+    private val onModeChanged: ((PickerKind) -> Unit)? = null,
+    private val isIncognito: () -> Boolean = { false }
 ) : LinearLayout(context) {
 
     enum class PickerKind(val title: String) {
@@ -472,8 +494,10 @@ class SymbolPickerPanelView(
                             }
                             setOnClickListener {
                                 InputFeedbacks.hapticFeedback(this)
-                                activeRecent()?.insert(sym)
-                                refreshRecentPageLive()
+                                if (!isIncognito()) {
+                                    activeRecent()?.insert(sym)
+                                    refreshRecentPageLive()
+                                }
                                 onCommitSymbol(sym, currentKind == PickerKind.SYMBOL)
                             }
                         } else {
@@ -560,15 +584,17 @@ class SymbolPickerPanelView(
     private fun refreshRecentPageLive() {
         val curPage = viewPager.currentItem
         val curSpec = pages.getOrNull(curPage)
-        // Rebuild pages only when not actively viewing recent page 0 to avoid jarring shift, or refresh in place
+        // Rebuild Category 0 cleanly while viewing another category so multi-page recents never truncate
         if (curSpec != null && curSpec.catIndex != 0) {
-            val recent = activeRecent()?.items.orEmpty()
-            val p0 = pages.firstOrNull() ?: return
-            val perPage = p0.cols * p0.rows
-            val updated = pages.toMutableList()
-            updated[0] = p0.copy(items = recent.take(perPage))
-            pages = updated
-            pagerAdapter.notifyItemChanged(0)
+            val savedCat = curSpec.catIndex
+            val savedPageInCat = curSpec.pageIndexInCat
+            buildPages()
+            val newTarget = (catFirstPage.getOrElse(savedCat) { 0 } + savedPageInCat)
+                .coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+            suppressPageCallback = true
+            viewPager.setCurrentItem(newTarget, false)
+            suppressPageCallback = false
+            pages.getOrNull(newTarget)?.let { updatePageDots(it.pageIndexInCat, it.totalPagesInCat) }
         }
     }
 

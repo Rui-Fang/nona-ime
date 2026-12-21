@@ -132,7 +132,7 @@ const SPEC_SOGOU: SchemeSpec = SchemeSpec {
         (Final::IU, b'q'), (Final::ONG, b's'), (Final::OU, b'b'), (Final::UA, b'w'),
         (Final::UAI, b'y'), (Final::UAN, b'r'), (Final::UANG, b'd'), (Final::UE, b't'),
         (Final::UI, b'v'), (Final::UN, b'p'), (Final::UO, b'o'), (Final::VE, b't'),
-        (Final::V, b'v'),
+        (Final::V, b'y'),
     ],
 };
 

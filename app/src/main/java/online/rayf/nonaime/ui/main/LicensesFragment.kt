@@ -7,10 +7,15 @@ package online.rayf.nonaime.ui.main
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.view.View
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.mikepenz.aboutlibraries.Libs
 import com.mikepenz.aboutlibraries.entity.Library
 import com.mikepenz.aboutlibraries.entity.License
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import online.rayf.nonaime.R
 import online.rayf.nonaime.ui.common.SettingsScreenFragment
 
@@ -18,14 +23,25 @@ class LicensesFragment : SettingsScreenFragment() {
 
     private var libraries: List<Library> = emptyList()
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        val jsonString = resources.openRawResource(R.raw.aboutlibraries).bufferedReader().use { it.readText() }
-        libraries = Libs.Builder()
-            .withJson(jsonString)
-            .build()
-            .libraries
-            .sortedBy { if (it.tag == "native") it.uniqueId.uppercase() else it.uniqueId.lowercase() }
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        if (libraries.isEmpty()) {
+            val res = resources
+            viewLifecycleOwner.lifecycleScope.launch {
+                val loaded = withContext(Dispatchers.IO) {
+                    val jsonString = res.openRawResource(R.raw.aboutlibraries).bufferedReader().use { it.readText() }
+                    Libs.Builder()
+                        .withJson(jsonString)
+                        .build()
+                        .libraries
+                        .sortedBy { if (it.tag == "native") it.uniqueId.uppercase() else it.uniqueId.lowercase() }
+                }
+                if (isAdded) {
+                    libraries = loaded
+                    refreshScreen()
+                }
+            }
+        }
     }
 
     override fun SettingsBuilder.buildScreen() {

@@ -20,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -282,6 +283,7 @@ abstract class SettingsScreenFragment : Fragment() {
     private lateinit var recyclerView: RecyclerView
     private val adapter = SettingsAdapter()
     private val displayedItems = ArrayList<SettingEntry>()
+    private var activeDialog: AlertDialog? = null
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -306,7 +308,6 @@ abstract class SettingsScreenFragment : Fragment() {
             v.updatePadding(bottom = navBottom + baseBottomPad)
             insets
         }
-        refreshScreen()
         return recyclerView
     }
 
@@ -316,10 +317,25 @@ abstract class SettingsScreenFragment : Fragment() {
     }
 
     override fun onStop() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !NonaPrefs.isRestoringAndExiting) {
             NonaPrefs.getInstance().syncToDeviceProtectedStorage(requireContext().applicationContext)
         }
         super.onStop()
+    }
+
+    override fun onDestroyView() {
+        activeDialog?.dismiss()
+        activeDialog = null
+        super.onDestroyView()
+    }
+
+    private fun trackDialog(dialog: AlertDialog): AlertDialog {
+        activeDialog?.dismiss()
+        activeDialog = dialog
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+        }
+        return dialog
     }
 
     protected fun refreshScreen() {
@@ -340,17 +356,19 @@ abstract class SettingsScreenFragment : Fragment() {
 
     private fun showChoiceDialog(item: SettingEntry.Choice) {
         val ctx = requireContext()
-        MaterialAlertDialogBuilder(ctx)
-            .setTitle(item.title)
-            .setSingleChoiceItems(item.labels.toTypedArray(), item.selectedIndex) { dialog, which ->
-                dialog.dismiss()
-                if (which != item.selectedIndex) {
-                    item.onSelect(which)
-                    refreshScreen()
+        trackDialog(
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle(item.title)
+                .setSingleChoiceItems(item.labels.toTypedArray(), item.selectedIndex) { dialog, which ->
+                    dialog.dismiss()
+                    if (which != item.selectedIndex) {
+                        item.onSelect(which)
+                        refreshScreen()
+                    }
                 }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        )
     }
 
     private fun showSliderDialog(item: SettingEntry.SliderPref) {
@@ -384,19 +402,21 @@ abstract class SettingsScreenFragment : Fragment() {
                 topMargin = ctx.dp(8)
             })
         }
-        MaterialAlertDialogBuilder(ctx)
-            .setTitle(item.title)
-            .setView(container)
-            .setNeutralButton(R.string.default_) { _, _ ->
-                pref.setValue(pref.defaultValue)
-                refreshScreen()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                pref.setValue(current)
-                refreshScreen()
-            }
-            .show()
+        trackDialog(
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle(item.title)
+                .setView(container)
+                .setNeutralButton(R.string.default_) { _, _ ->
+                    pref.setValue(pref.defaultValue)
+                    refreshScreen()
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    pref.setValue(current)
+                    refreshScreen()
+                }
+                .show()
+        )
     }
 
     private fun showTwinSliderDialog(item: SettingEntry.TwinSliderPref) {
@@ -459,21 +479,23 @@ abstract class SettingsScreenFragment : Fragment() {
                 }
             )
         }
-        MaterialAlertDialogBuilder(ctx)
-            .setTitle(item.title)
-            .setView(container)
-            .setNeutralButton(R.string.default_) { _, _ ->
-                p1.setValue(p1.defaultValue)
-                p2.setValue(p2.defaultValue)
-                refreshScreen()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                p1.setValue(v1)
-                p2.setValue(v2)
-                refreshScreen()
-            }
-            .show()
+        trackDialog(
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle(item.title)
+                .setView(container)
+                .setNeutralButton(R.string.default_) { _, _ ->
+                    p1.setValue(p1.defaultValue)
+                    p2.setValue(p2.defaultValue)
+                    refreshScreen()
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    p1.setValue(v1)
+                    p2.setValue(v2)
+                    refreshScreen()
+                }
+                .show()
+        )
     }
 
     private fun showIntInputDialog(item: SettingEntry.IntInputPref) {
@@ -494,17 +516,18 @@ abstract class SettingsScreenFragment : Fragment() {
             setPadding(ctx.dp(24), ctx.dp(12), ctx.dp(24), ctx.dp(4))
             addView(inputLayout, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         }
-        MaterialAlertDialogBuilder(ctx)
-            .setTitle(item.title)
-            .setView(container)
-            .setNeutralButton(R.string.default_) { _, _ ->
-                item.pref.setValue(item.pref.defaultValue)
-                refreshScreen()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(android.R.string.ok, null)
-            .show()
-            .onPositiveButtonClick {
+        trackDialog(
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle(item.title)
+                .setView(container)
+                .setNeutralButton(R.string.default_) { _, _ ->
+                    item.pref.setValue(item.pref.defaultValue)
+                    refreshScreen()
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+        ).onPositiveButtonClick {
                 val parsed = editText.str.trim().toIntOrNull()
                 if (parsed == null || parsed < item.min || parsed > item.max) {
                     inputLayout.error = ctx.getString(R.string.invalid_value)
@@ -530,17 +553,19 @@ abstract class SettingsScreenFragment : Fragment() {
             minCardWidth = ctx.dp(136)
             adapter = listAdapter
         }
-        MaterialAlertDialogBuilder(ctx)
-            .setTitle(item.title)
-            .setView(listView)
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                listAdapter.selectedTheme?.let {
-                    item.pref.setValue(it)
-                    refreshScreen()
+        trackDialog(
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle(item.title)
+                .setView(listView)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    listAdapter.selectedTheme?.let {
+                        item.pref.setValue(it)
+                        refreshScreen()
+                    }
                 }
-            }
-            .show()
+                .show()
+        )
     }
 
     private inner class SettingsAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
@@ -605,15 +630,12 @@ abstract class SettingsScreenFragment : Fragment() {
                         setOnCheckedChangeListener { _, isChecked ->
                             entry.pref.setValue(isChecked)
                             entry.onChanged?.invoke(isChecked)
-                            refreshScreen()
+                            post { if (isAdded) refreshScreen() }
                         }
                     }
                     holder.itemView.setOnClickListener {
                         if (!entry.enabled) return@setOnClickListener
-                        val next = !entry.pref.getValue()
-                        entry.pref.setValue(next)
-                        entry.onChanged?.invoke(next)
-                        refreshScreen()
+                        holder.switchWidget?.toggle()
                     }
                     holder.itemView.isClickable = entry.enabled
                 }

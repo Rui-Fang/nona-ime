@@ -35,8 +35,6 @@
         <item name="colorLogVerbose">@color/grey_400</item>
     </style>
 
-    <style name="Theme.InputViewTheme" parent="@android:style/Theme.DeviceDefault" />
-
     <style name="Theme.DialogTheme" parent="Theme.Material3.DayNight.Dialog">
         <item name="windowNoTitle">true</item>
         <item name="colorPrimary">@color/settings_primary</item>
@@ -51,6 +49,4 @@
         <item name="textInputStyle">@style/Widget.Material3.TextInputLayout.OutlinedBox</item>
         <item name="android:windowBackground">@android:color/transparent</item>
     </style>
-
-    <style name="InputViewSnackbarTheme" parent="Theme.Material3.DayNight.NoActionBar" />
 </resources>

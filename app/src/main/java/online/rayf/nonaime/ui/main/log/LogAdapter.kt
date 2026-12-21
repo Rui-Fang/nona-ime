@@ -19,9 +19,18 @@ class LogAdapter(private val entries: ArrayList<CharSequence> = ArrayList()) :
     inner class Holder(val textView: TextView) : RecyclerView.ViewHolder(textView)
 
     fun append(line: CharSequence) {
+        if (entries.size >= MAX_ENTRIES) {
+            val drop = MAX_ENTRIES / 10
+            entries.subList(0, drop).clear()
+            notifyItemRangeRemoved(0, drop)
+        }
         val size = entries.size
         entries.add(line)
         notifyItemInserted(size)
+    }
+
+    companion object {
+        private const val MAX_ENTRIES = 10_000
     }
 
     fun clear() {

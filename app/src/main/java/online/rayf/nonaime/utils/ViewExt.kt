@@ -263,7 +263,7 @@ fun iso8601UTCDateTime(timeMillis: Long = System.currentTimeMillis()): String =
 
 fun android.content.ClipData.timestamp(): Long =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        description.timestamp
+        description.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis()
     } else {
         System.currentTimeMillis()
     }

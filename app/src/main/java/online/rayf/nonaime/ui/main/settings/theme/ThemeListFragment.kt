@@ -45,9 +45,9 @@ import online.rayf.nonaime.utils.dp
 import online.rayf.nonaime.utils.importErrorDialog
 import online.rayf.nonaime.utils.isDarkMode
 import online.rayf.nonaime.utils.m3Color
+import online.rayf.nonaime.utils.parcelable
 import online.rayf.nonaime.utils.queryFileName
 import online.rayf.nonaime.utils.toast
-import java.util.UUID
 
 class ThemeListFragment : Fragment() {
 
@@ -88,9 +88,24 @@ class ThemeListFragment : Fragment() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_FILTER, currentFilter.ordinal)
+        outState.putInt(STATE_SLOT, editingSlot.ordinal)
+        beingExported?.let { outState.putParcelable(STATE_EXPORTING, it) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        editingSlot = if (resources.configuration.isDarkMode()) EditSlot.Dark else EditSlot.Light
+        if (savedInstanceState != null) {
+            currentFilter = Filter.entries.getOrElse(savedInstanceState.getInt(STATE_FILTER, 0)) { Filter.All }
+            editingSlot = EditSlot.entries.getOrElse(savedInstanceState.getInt(STATE_SLOT, 0)) {
+                if (resources.configuration.isDarkMode()) EditSlot.Dark else EditSlot.Light
+            }
+            beingExported = savedInstanceState.parcelable(STATE_EXPORTING)
+        } else {
+            editingSlot = if (resources.configuration.isDarkMode()) EditSlot.Dark else EditSlot.Light
+        }
 
         imageLauncher = registerForActivityResult(CustomThemeActivity.Contract()) { result ->
             when (result) {
@@ -115,16 +130,18 @@ class ThemeListFragment : Fragment() {
             val ctx = requireContext()
             val cr = ctx.contentResolver
             lifecycleScope.withLoadingDialog(ctx) {
-                val name = cr.queryFileName(uri) ?: return@withLoadingDialog
-                val ext = name.substringAfterLast('.')
-                if (ext != "zip") {
+                val name = cr.queryFileName(uri)
+                    ?: uri.lastPathSegment?.substringAfterLast('/')
+                val ext = name?.substringAfterLast('.', "")?.lowercase()
+                if (!ext.isNullOrEmpty() && ext != "zip") {
                     ctx.importErrorDialog(R.string.exception_theme_filename, ext)
                     return@withLoadingDialog
                 }
                 try {
                     val (_, theme, migrated) = withContext(Dispatchers.IO) {
-                        val inputStream = cr.openInputStream(uri)!!
-                        ThemeFilesManager.importTheme(inputStream).getOrThrow()
+                        val inputStream = cr.openInputStream(uri)
+                            ?: throw IllegalStateException("Cannot open theme archive")
+                        inputStream.use { ThemeFilesManager.importTheme(it).getOrThrow() }
                     }
                     ThemeManager.refreshThemes()
                     assignThemeToCurrentTarget(theme)
@@ -143,8 +160,9 @@ class ThemeListFragment : Fragment() {
             lifecycleScope.withLoadingDialog(ctx) {
                 try {
                     withContext(Dispatchers.IO) {
-                        val outputStream = ctx.contentResolver.openOutputStream(uri)!!
-                        ThemeFilesManager.exportTheme(exported, outputStream).getOrThrow()
+                        val outputStream = ctx.contentResolver.openOutputStream(uri)
+                            ?: throw IllegalStateException("Cannot open export stream")
+                        outputStream.use { ThemeFilesManager.exportTheme(exported, it).getOrThrow() }
                     }
                 } catch (e: Exception) {
                     ctx.toast(e)
@@ -442,8 +460,7 @@ class ThemeListFragment : Fragment() {
         val ctx = requireContext()
         val actions = arrayOf(
             getString(R.string.choose_image),
-            getString(R.string.import_from_file),
-            getString(R.string.duplicate_builtin_theme)
+            getString(R.string.import_from_file)
         )
         MaterialAlertDialogBuilder(ctx)
             .setTitle(R.string.new_theme)
@@ -452,26 +469,6 @@ class ThemeListFragment : Fragment() {
                 when (i) {
                     0 -> imageLauncher.launch(null)
                     1 -> importLauncher.launch("application/zip")
-                    2 -> {
-                        val listView = ResponsiveThemeListView(ctx)
-                        val maxHeight = (ctx.resources.displayMetrics.heightPixels * 0.58f).toInt().coerceAtLeast(ctx.dp(260))
-                        val container = FrameLayout(ctx).apply {
-                            addView(listView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight))
-                        }
-                        val dialog = MaterialAlertDialogBuilder(ctx)
-                            .setTitle(getString(R.string.duplicate_builtin_theme).removeSuffix("…"))
-                            .setNegativeButton(android.R.string.cancel, null)
-                            .setView(container)
-                            .create()
-                        listView.adapter = object : SimpleThemeListAdapter<Theme.Builtin>(ThemeManager.BuiltinThemes) {
-                            override fun onClick(theme: Theme.Builtin) {
-                                ThemeManager.saveTheme(theme.deriveCustomNoBackground(UUID.randomUUID().toString()))
-                                refreshUiState()
-                                dialog.dismiss()
-                            }
-                        }
-                        dialog.show()
-                    }
                 }
             }
             .show()
@@ -481,5 +478,11 @@ class ThemeListFragment : Fragment() {
         ThemeManager.removeOnChangedListener(onThemeChangeListener)
         followSystemPref.unregisterOnChangeListener(onFollowSystemChanged)
         super.onDestroyView()
+    }
+
+    companion object {
+        private const val STATE_FILTER = "state_filter"
+        private const val STATE_SLOT = "state_slot"
+        private const val STATE_EXPORTING = "state_exporting"
     }
 }

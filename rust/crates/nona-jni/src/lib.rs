@@ -1,7 +1,7 @@
 //! Android JNI cdylib (`libnona_engine.so`):
 //! - Zero-copy mmap loading directly from uncompressed APK asset FDs (offset + length) or files
 //! - Single-call `DirectByteBuffer` flat snapshot event bridge
-//! - On-device `.ndict` compiler (`.dict.yaml`, `.scel`, `.dict`, TSV) + dynamic mount/unmount
+//! - On-device LM-ranked `.ndict` compiler (`.dict.yaml`, `.scel`, `.dict`, TSV) + dynamic mount/unmount
 //! - Personal dictionary snapshot, WAL compaction, custom phrases, and voice hotword export
 
 use std::fs::File;
@@ -14,8 +14,8 @@ use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring, JNI_FALSE, JNI_TRUE
 use jni::JNIEnv;
 
 use nona_dict::{
-    compile_entries_to_file, load_libime_binary_dict, load_libime_text_dict, load_rime_yaml_dict,
-    load_scel_dict, NdictView,
+    compile_entries_to_file, compile_entries_to_file_ranked, load_libime_binary_dict,
+    load_libime_text_dict, load_rime_yaml_dict, load_scel_dict, NdictView,
 };
 use nona_engine::{
     encode_snapshot_to_buf, EngineConfig, EngineResources, InputMode, NonaSession,
@@ -23,7 +23,7 @@ use nona_engine::{
 use nona_lm::NlmView;
 use nona_pinyin::{FuzzyFlags, ShuangpinScheme, SyllableId};
 use nona_text::{ChaiziTable, EnglishTable, OpenCcMode, OpenCcTable, StrokeTable};
-use nona_user::{CustomPhrase, UserStore};
+use nona_user::{escape_tsv_field, unescape_tsv_field, CustomPhrase, UserStore};
 
 #[cfg(unix)]
 use std::os::unix::io::FromRawFd;
@@ -32,11 +32,23 @@ pub struct EngineHandle {
     session: Mutex<NonaSession>,
 }
 
+fn clear_exc(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 fn jstr(env: &mut JNIEnv, s: &JString) -> String {
     if s.is_null() {
         return String::new();
     }
-    env.get_string(s).map(|v| v.into()).unwrap_or_default()
+    match env.get_string(s) {
+        Ok(v) => v.into(),
+        Err(_) => {
+            clear_exc(env);
+            String::new()
+        }
+    }
 }
 
 fn handle_ref<'a>(ptr: jlong) -> Option<&'a EngineHandle> {
@@ -46,6 +58,15 @@ fn handle_ref<'a>(ptr: jlong) -> Option<&'a EngineHandle> {
         // SAFETY: Handle pointer was created via `Box::into_raw` in `nativeCreate*` and freed in `nativeDestroy`.
         Some(unsafe { &*(ptr as *const EngineHandle) })
     }
+}
+
+fn checked_slice_args(off: jlong, len: jlong) -> Option<(u64, usize)> {
+    if off < 0 || len <= 0 {
+        return None;
+    }
+    let u_off = u64::try_from(off).ok()?;
+    let u_len = usize::try_from(len).ok()?;
+    Some((u_off, u_len))
 }
 
 /// Create engine from file paths (used for unit tests or extracted assets).
@@ -61,39 +82,44 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
     english_path: JString,
     user_dir: JString,
 ) -> jlong {
-    let bd_p = jstr(&mut env, &base_dict_path);
-    let lm_p = jstr(&mut env, &lm_path);
-    let occ_p = jstr(&mut env, &opencc_path);
-    let cz_p = jstr(&mut env, &chaizi_path);
-    let st_p = jstr(&mut env, &stroke_path);
-    let en_p = jstr(&mut env, &english_path);
-    let ud_p = jstr(&mut env, &user_dir);
+    catch_unwind(AssertUnwindSafe(move || {
+        let bd_p = jstr(&mut env, &base_dict_path);
+        let lm_p = jstr(&mut env, &lm_path);
+        let occ_p = jstr(&mut env, &opencc_path);
+        let cz_p = jstr(&mut env, &chaizi_path);
+        let st_p = jstr(&mut env, &stroke_path);
+        let en_p = jstr(&mut env, &english_path);
+        let ud_p = jstr(&mut env, &user_dir);
 
-    let Ok(base_dict) = NdictView::from_file(&bd_p) else { return 0 };
-    let Ok(lm) = NlmView::from_file(&lm_p) else { return 0 };
-    let opencc = if !occ_p.is_empty() { OpenCcTable::from_file(&occ_p).ok().map(Arc::new) } else { None };
-    let chaizi = if !cz_p.is_empty() { ChaiziTable::from_file(&cz_p).ok().map(Arc::new) } else { None };
-    let stroke = if !st_p.is_empty() { StrokeTable::from_file(&st_p).ok().map(Arc::new) } else { None };
-    let english = if !en_p.is_empty() { EnglishTable::from_file(&en_p).ok().map(Arc::new) } else { None };
-    let user = if !ud_p.is_empty() {
-        UserStore::open(&ud_p).unwrap_or_else(|_| UserStore::new_in_memory())
-    } else {
-        UserStore::new_in_memory()
-    };
+        let Ok(base_dict) = NdictView::from_file(&bd_p) else { return 0 };
+        let Ok(lm) = NlmView::from_file(&lm_p) else { return 0 };
+        let opencc = if !occ_p.is_empty() { OpenCcTable::from_file(&occ_p).ok().map(Arc::new) } else { None };
+        let chaizi = if !cz_p.is_empty() { ChaiziTable::from_file(&cz_p).ok().map(Arc::new) } else { None };
+        let stroke = if !st_p.is_empty() { StrokeTable::from_file(&st_p).ok().map(Arc::new) } else { None };
+        let english = if !en_p.is_empty() { EnglishTable::from_file(&en_p).ok().map(Arc::new) } else { None };
+        let user = if !ud_p.is_empty() {
+            UserStore::open(&ud_p).unwrap_or_else(|_| UserStore::new_in_memory())
+        } else {
+            UserStore::new_in_memory()
+        };
 
-    let res = EngineResources {
-        base_dict: Arc::new(base_dict),
-        extra_dicts: Vec::new(),
-        lm: Arc::new(lm),
-        opencc,
-        chaizi,
-        stroke,
-        english,
-    };
-    let session = NonaSession::new(res, user, EngineConfig::default());
-    Box::into_raw(Box::new(EngineHandle {
-        session: Mutex::new(session),
-    })) as jlong
+        let res = EngineResources {
+            base_dict: Arc::new(base_dict),
+            tw_dict: None,
+            hk_dict: None,
+            extra_dicts: Vec::new(),
+            lm: Arc::new(lm),
+            opencc,
+            chaizi,
+            stroke,
+            english,
+        };
+        let session = NonaSession::new(res, user, EngineConfig::default());
+        Box::into_raw(Box::new(EngineHandle {
+            session: Mutex::new(session),
+        })) as jlong
+    }))
+    .unwrap_or(0)
 }
 
 /// Zero-extraction APK asset mmap creator!
@@ -109,6 +135,8 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
     cz_fd: jint, cz_off: jlong, cz_len: jlong,
     st_fd: jint, st_off: jlong, st_len: jlong,
     en_fd: jint, en_off: jlong, en_len: jlong,
+    tw_fd: jint, tw_off: jlong, tw_len: jlong,
+    hk_fd: jint, hk_off: jlong, hk_len: jlong,
     user_dir: JString,
 ) -> jlong {
     let map_fd = |fd: jint| -> Option<File> {
@@ -120,35 +148,51 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
         }
     };
 
-    // Take ownership of all 6 FDs immediately so early returns never leak any FD.
+    // Take ownership of all 8 FDs immediately so early returns never leak any FD.
     let bd_f = map_fd(bd_fd);
     let lm_f = map_fd(lm_fd);
     let occ_f = map_fd(occ_fd);
     let cz_f = map_fd(cz_fd);
     let st_f = map_fd(st_fd);
     let en_f = map_fd(en_fd);
+    let tw_f = map_fd(tw_fd);
+    let hk_f = map_fd(hk_fd);
 
     catch_unwind(AssertUnwindSafe(move || {
         let Some(bd_f) = bd_f else { return 0 };
         let Some(lm_f) = lm_f else { return 0 };
-        let Ok(base_dict) = (unsafe { NdictView::from_file_slice(&bd_f, bd_off as u64, bd_len as usize) }) else {
+        let Some((bd_o, bd_l)) = checked_slice_args(bd_off, bd_len) else { return 0 };
+        let Some((lm_o, lm_l)) = checked_slice_args(lm_off, lm_len) else { return 0 };
+        let Ok(base_dict) = (unsafe { NdictView::from_file_slice(&bd_f, bd_o, bd_l) }) else {
             return 0;
         };
-        let Ok(lm) = (unsafe { NlmView::from_file_slice(&lm_f, lm_off as u64, lm_len as usize) }) else {
+        let Ok(lm) = (unsafe { NlmView::from_file_slice(&lm_f, lm_o, lm_l) }) else {
             return 0;
         };
 
         let opencc = occ_f.and_then(|f| {
-            unsafe { OpenCcTable::from_file_slice(&f, occ_off as u64, occ_len as usize) }.ok().map(Arc::new)
+            let (o, l) = checked_slice_args(occ_off, occ_len)?;
+            unsafe { OpenCcTable::from_file_slice(&f, o, l) }.ok().map(Arc::new)
         });
         let chaizi = cz_f.and_then(|f| {
-            unsafe { ChaiziTable::from_file_slice(&f, cz_off as u64, cz_len as usize) }.ok().map(Arc::new)
+            let (o, l) = checked_slice_args(cz_off, cz_len)?;
+            unsafe { ChaiziTable::from_file_slice(&f, o, l) }.ok().map(Arc::new)
         });
         let stroke = st_f.and_then(|f| {
-            unsafe { StrokeTable::from_file_slice(&f, st_off as u64, st_len as usize) }.ok().map(Arc::new)
+            let (o, l) = checked_slice_args(st_off, st_len)?;
+            unsafe { StrokeTable::from_file_slice(&f, o, l) }.ok().map(Arc::new)
         });
         let english = en_f.and_then(|f| {
-            unsafe { EnglishTable::from_file_slice(&f, en_off as u64, en_len as usize) }.ok().map(Arc::new)
+            let (o, l) = checked_slice_args(en_off, en_len)?;
+            unsafe { EnglishTable::from_file_slice(&f, o, l) }.ok().map(Arc::new)
+        });
+        let tw_dict = tw_f.and_then(|f| {
+            let (o, l) = checked_slice_args(tw_off, tw_len)?;
+            unsafe { NdictView::from_file_slice(&f, o, l) }.ok().map(Arc::new)
+        });
+        let hk_dict = hk_f.and_then(|f| {
+            let (o, l) = checked_slice_args(hk_off, hk_len)?;
+            unsafe { NdictView::from_file_slice(&f, o, l) }.ok().map(Arc::new)
         });
 
         let ud_p = jstr(&mut env, &user_dir);
@@ -160,6 +204,8 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
 
         let res = EngineResources {
             base_dict: Arc::new(base_dict),
+            tw_dict,
+            hk_dict,
             extra_dicts: Vec::new(),
             lm: Arc::new(lm),
             opencc,
@@ -180,31 +226,23 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeDe
     _env: JNIEnv,
     _cls: JClass,
     handle: jlong,
+    flush_before_destroy: jboolean,
 ) {
-    if handle != 0 {
-        let boxed = unsafe { Box::from_raw(handle as *mut EngineHandle) };
-        if let Ok(mut s) = boxed.session.lock() {
-            let _ = s.user.compact_snapshot();
-        };
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle != 0 {
+            let boxed = unsafe { Box::from_raw(handle as *mut EngineHandle) };
+            if flush_before_destroy != 0 {
+                if let Ok(mut s) = boxed.session.lock() {
+                    let _ = s.user.compact_snapshot();
+                }
+            }
+        }
+    }));
 }
 
-/// Single-call event transaction writing compact binary snapshot directly into `out_buf` (`DirectByteBuffer`).
-/// Event codes:
-/// - `1`: push_char (`arg0 = unicode codepoint`)
-/// - `2`: backspace
-/// - `3`: select_candidate (`arg0 = candidate index`, `arg1 = now_epoch_ms`)
-/// - `4`: reset
-/// - `5`: commit_raw_input
-/// - `6`: lock_t9_syllable (`arg0 = (begin << 16) | end`, `arg1 = (expected_rev << 16) | syl_id`)
-/// - `7`: unlock_last_t9_syllable
-/// - `8`: push_stroke_filter (`arg0 = ascii '1'..='5'`)
-/// - `9`: clear_stroke_filter
-/// - `10`: refresh_snapshot (no state change, e.g. fetch expanded candidates with higher `max_cands`)
-/// - `11`: forget_candidate (`arg0 = candidate index`)
 #[no_mangle]
 pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeProcessEvent(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _cls: JClass,
     handle: jlong,
     event_code: jint,
@@ -213,7 +251,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativePr
     max_cands: jint,
     out_buf: JByteBuffer,
 ) -> jint {
-    catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(move || {
         let Some(h) = handle_ref(handle) else { return 0 };
         let Ok(mut s) = h.session.lock() else { return 0 };
 
@@ -258,8 +296,20 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativePr
             _ => return 0,
         }
 
-        let Ok(ptr) = env.get_direct_buffer_address(&out_buf) else { return 0 };
-        let Ok(cap) = env.get_direct_buffer_capacity(&out_buf) else { return 0 };
+        let ptr = match env.get_direct_buffer_address(&out_buf) {
+            Ok(p) => p,
+            Err(_) => {
+                clear_exc(&mut env);
+                return 0;
+            }
+        };
+        let cap = match env.get_direct_buffer_capacity(&out_buf) {
+            Ok(c) => c,
+            Err(_) => {
+                clear_exc(&mut env);
+                return 0;
+            }
+        };
         if ptr.is_null() || cap < 32 {
             return 0;
         }
@@ -284,18 +334,20 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeUp
     enable_en_comp: jboolean,
     enable_learning: jboolean,
 ) {
-    let Some(h) = handle_ref(handle) else { return };
-    let Ok(mut s) = h.session.lock() else { return };
-    let mut cfg = s.config.clone();
-    cfg.input_mode = InputMode::from_u8(input_mode as u8);
-    cfg.shuangpin_scheme = ShuangpinScheme::from_u8(shuangpin_scheme as u8);
-    cfg.opencc_mode = OpenCcMode::from_u8(opencc_mode as u8);
-    cfg.fuzzy = FuzzyFlags::from_bits_truncate(fuzzy_bits as u32);
-    cfg.enable_prediction = enable_prediction != 0;
-    cfg.enable_t9_mixed_english = enable_t9_mixed != 0;
-    cfg.enable_english_completion = enable_en_comp != 0;
-    cfg.enable_learning = enable_learning != 0;
-    s.set_config(cfg);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle_ref(handle) else { return };
+        let Ok(mut s) = h.session.lock() else { return };
+        let mut cfg = s.config.clone();
+        cfg.input_mode = InputMode::from_u8(input_mode as u8);
+        cfg.shuangpin_scheme = ShuangpinScheme::from_u8(shuangpin_scheme as u8);
+        cfg.opencc_mode = OpenCcMode::from_u8(opencc_mode as u8);
+        cfg.fuzzy = FuzzyFlags::from_bits_truncate(fuzzy_bits as u32);
+        cfg.enable_prediction = enable_prediction != 0;
+        cfg.enable_t9_mixed_english = enable_t9_mixed != 0;
+        cfg.enable_english_completion = enable_en_comp != 0;
+        cfg.enable_learning = enable_learning != 0;
+        s.set_config(cfg);
+    }));
 }
 
 #[no_mangle]
@@ -305,11 +357,39 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeSe
     handle: jlong,
     text_before: JString,
 ) {
-    let Some(h) = handle_ref(handle) else { return };
-    let text = jstr(&mut env, &text_before);
-    if let Ok(mut s) = h.session.lock() {
-        s.set_surrounding_context(&text);
-    }
+    let _ = catch_unwind(AssertUnwindSafe(move || {
+        let Some(h) = handle_ref(handle) else { return };
+        let text = jstr(&mut env, &text_before);
+        if let Ok(mut s) = h.session.lock() {
+            s.set_surrounding_context(&text);
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeConvertOpenCc(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    text: JString,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(move || {
+        let Some(h) = handle_ref(handle) else { return std::ptr::null_mut() };
+        let raw = jstr(&mut env, &text);
+        let converted = if let Ok(s) = h.session.lock() {
+            s.convert_opencc(&raw)
+        } else {
+            raw
+        };
+        match env.new_string(&converted) {
+            Ok(js) => js.into_raw(),
+            Err(_) => {
+                clear_exc(&mut env);
+                std::ptr::null_mut()
+            }
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -318,23 +398,29 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeFl
     _cls: JClass,
     handle: jlong,
 ) {
-    let Some(h) = handle_ref(handle) else { return };
-    if let Ok(mut s) = h.session.lock() {
-        let _ = s.user.compact_snapshot();
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle_ref(handle) else { return };
+        if let Ok(mut s) = h.session.lock() {
+            let _ = s.user.compact_snapshot();
+        }
+    }));
 }
 
-/// On-device dictionary compiler (`.dict.yaml`, `.scel`, `.dict`, TSV -> `.ndict`).
+/// On-device dictionary compiler (`.dict.yaml`, `.scel`, `.dict`, TSV -> LM-presorted `.ndict`).
 #[no_mangle]
 pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCompileDict(
     mut env: JNIEnv,
     _cls: JClass,
+    handle: jlong,
     input_path: JString,
     output_path: JString,
 ) -> jint {
-    let inp = jstr(&mut env, &input_path);
-    let out = jstr(&mut env, &output_path);
     catch_unwind(AssertUnwindSafe(move || {
+        let inp = jstr(&mut env, &input_path);
+        let out = jstr(&mut env, &output_path);
+        let lm_arc: Option<Arc<NlmView>> = handle_ref(handle).and_then(|h| {
+            h.session.lock().ok().map(|s| Arc::clone(&s.resources.lm))
+        });
         let p = Path::new(&inp);
         let lower = inp.to_ascii_lowercase();
         let res = if lower.ends_with(".yaml") || lower.ends_with(".yml") {
@@ -348,7 +434,16 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCo
         };
         match res.and_then(|e| {
             let count = e.len() as jint;
-            compile_entries_to_file(&e, Path::new(&out)).map(|_| count)
+            if let Some(ref lm) = lm_arc {
+                let rank_fn = |w: &str| -> i32 {
+                    lm.word_id(w)
+                        .map(|id| lm.unigram_score(id))
+                        .unwrap_or(-6200)
+                };
+                compile_entries_to_file_ranked(&e, Path::new(&out), rank_fn).map(|_| count)
+            } else {
+                compile_entries_to_file(&e, Path::new(&out)).map(|_| count)
+            }
         }) {
             Ok(n) => n,
             Err(_) => -1,
@@ -364,8 +459,8 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeIn
     _cls: JClass,
     path: JString,
 ) -> jint {
-    let p = jstr(&mut env, &path);
     catch_unwind(AssertUnwindSafe(move || {
+        let p = jstr(&mut env, &path);
         NdictView::from_file_verified(&p)
             .map(|v| v.entry_count() as jint)
             .unwrap_or(-1)
@@ -382,23 +477,53 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeMo
     ids: JObjectArray,
     paths: JObjectArray,
 ) -> jint {
-    let Some(h) = handle_ref(handle) else { return 0 };
-    let Ok(len) = env.get_array_length(&paths) else { return 0 };
-    let mut pairs = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        let id_s = env
-            .get_object_array_element(&ids, i)
-            .ok()
-            .map(|o| jstr(&mut env, &JString::from(o)))
-            .unwrap_or_default();
-        let path_s = env
-            .get_object_array_element(&paths, i)
-            .ok()
-            .map(|o| jstr(&mut env, &JString::from(o)))
-            .unwrap_or_default();
-        pairs.push((id_s, path_s));
-    }
     catch_unwind(AssertUnwindSafe(move || {
+        let Some(h) = handle_ref(handle) else { return 0 };
+        let paths_len = match env.get_array_length(&paths) {
+            Ok(n) => n,
+            Err(_) => {
+                clear_exc(&mut env);
+                return 0;
+            }
+        };
+        let ids_len = match env.get_array_length(&ids) {
+            Ok(n) => n,
+            Err(_) => {
+                clear_exc(&mut env);
+                return 0;
+            }
+        };
+        let len = paths_len.min(ids_len).max(0);
+        let mut pairs = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let id_s = match env.get_object_array_element(&ids, i) {
+                Ok(o) => {
+                    let js = JString::from(o);
+                    let s = jstr(&mut env, &js);
+                    let _ = env.delete_local_ref(js);
+                    s
+                }
+                Err(_) => {
+                    clear_exc(&mut env);
+                    String::new()
+                }
+            };
+            let path_s = match env.get_object_array_element(&paths, i) {
+                Ok(o) => {
+                    let js = JString::from(o);
+                    let s = jstr(&mut env, &js);
+                    let _ = env.delete_local_ref(js);
+                    s
+                }
+                Err(_) => {
+                    clear_exc(&mut env);
+                    String::new()
+                }
+            };
+            pairs.push((id_s, path_s));
+        }
+
+        // Open and CRC32-verify `.ndict` files BEFORE acquiring session mutex
         let mut mounted = Vec::with_capacity(pairs.len());
         for (id_s, path_s) in pairs {
             if let Ok(view) = NdictView::from_file_verified(&path_s) {
@@ -425,66 +550,78 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeUs
     arg_b: JString,
     ts_ms: jlong,
 ) -> jint {
-    let Some(h) = handle_ref(handle) else { return -1 };
-    let a = jstr(&mut env, &arg_a);
-    let b = jstr(&mut env, &arg_b);
-    let Ok(mut s) = h.session.lock() else { return -1 };
-    match op {
-        // 1: add_user_word(pinyin, word, now_ms)
-        1 => if s.user.add_user_word(&a, &b, ts_ms).is_ok() { 1 } else { 0 },
-        // 2: remove_user_word(pinyin, word)
-        2 => if s.user.remove_user_word(&a, &b) { 1 } else { 0 },
-        // 3: forget_history_word(word)
-        3 => if s.user.forget_history_word(&b) { 1 } else { 0 },
-        // 4: clear_recent_learning(cutoff_ms)
-        4 => s.user.clear_recent_learning(ts_ms) as jint,
-        // 5: clear_user_dict
-        5 => {
-            let lm = s.resources.lm.clone();
-            s.user.clear_user_dict(|w| lm.word_id(w).is_some());
-            1
+    catch_unwind(AssertUnwindSafe(move || {
+        let Some(h) = handle_ref(handle) else { return -1 };
+        let a = jstr(&mut env, &arg_a);
+        let b = jstr(&mut env, &arg_b);
+        let Ok(mut s) = h.session.lock() else { return -1 };
+        match op {
+            // 1: add_user_word(pinyin, word, now_ms)
+            1 => if s.user.add_user_word(&a, &b, ts_ms).is_ok() { 1 } else { 0 },
+            // 2: remove_user_word(pinyin, word)
+            2 => if s.user.remove_user_word(&a, &b) { 1 } else { 0 },
+            // 3: forget_history_word(word)
+            3 => if s.user.forget_history_word(&b) { 1 } else { 0 },
+            // 4: clear_recent_learning(cutoff_ms)
+            4 => s.user.clear_recent_learning(ts_ms) as jint,
+            // 5: clear_user_dict
+            5 => {
+                let lm = s.resources.lm.clone();
+                s.user.clear_user_dict(|w| lm.word_id(w).is_some());
+                1
+            }
+            // 6: clear_user_history
+            6 => {
+                s.user.clear_user_history();
+                1
+            }
+            _ => -1,
         }
-        // 6: clear_user_history
-        6 => {
-            s.user.clear_user_history();
-            1
-        }
-        _ => -1,
-    }
+    }))
+    .unwrap_or(-1)
 }
 
 /// Export personal dictionary snapshot as compact TSV string (`STATS\t...` followed by `E\t...` lines).
 #[no_mangle]
 pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeGetUserDictSnapshotTsv(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _cls: JClass,
     handle: jlong,
     now_ms: jlong,
 ) -> jstring {
-    let Some(h) = handle_ref(handle) else { return std::ptr::null_mut() };
-    let Ok(s) = h.session.lock() else { return std::ptr::null_mut() };
-    let snap = s.user.snapshot(&s.resources.lm, now_ms);
-    let mut out = String::with_capacity(snap.entries.len() * 48 + 64);
-    out.push_str(&format!(
-        "STATS\t{}\t{}\t{}\t{}\t{}\n",
-        snap.stats.total_user_words,
-        snap.stats.total_boosted_words,
-        snap.stats.count_1h,
-        snap.stats.count_24h,
-        snap.stats.count_7d
-    ));
-    for e in &snap.entries {
+    catch_unwind(AssertUnwindSafe(move || {
+        let Some(h) = handle_ref(handle) else { return std::ptr::null_mut() };
+        let Ok(s) = h.session.lock() else { return std::ptr::null_mut() };
+        let snap = s.user.snapshot(&s.resources.lm, now_ms);
+        let mut out = String::with_capacity(snap.entries.len() * 48 + 64);
         out.push_str(&format!(
-            "E\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            e.word,
-            e.pinyin,
-            e.frequency,
-            if e.is_user_word { 1 } else { 0 },
-            e.score_boost_q1000,
-            e.last_used_ms
+            "STATS\t{}\t{}\t{}\t{}\t{}\n",
+            snap.stats.total_user_words,
+            snap.stats.total_boosted_words,
+            snap.stats.count_1h,
+            snap.stats.count_24h,
+            snap.stats.count_7d
         ));
-    }
-    env.new_string(&out).map(|js| js.into_raw()).unwrap_or(std::ptr::null_mut())
+        for e in &snap.entries {
+            out.push_str(&format!(
+                "E\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                e.word,
+                e.pinyin,
+                e.frequency,
+                if e.is_user_word { 1 } else { 0 },
+                e.score_boost_q1000,
+                e.last_used_ms
+            ));
+        }
+        match env.new_string(&out) {
+            Ok(js) => js.into_raw(),
+            Err(_) => {
+                clear_exc(&mut env);
+                std::ptr::null_mut()
+            }
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -494,52 +631,64 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeSe
     handle: jlong,
     tsv: JString,
 ) -> jboolean {
-    let Some(h) = handle_ref(handle) else { return JNI_FALSE };
-    let raw = jstr(&mut env, &tsv);
-    let mut phrases = Vec::new();
-    for line in raw.lines() {
-        let mut cols = line.split('\t');
-        if let (Some(key), Some(ord), Some(en), Some(val)) =
-            (cols.next(), cols.next(), cols.next(), cols.next())
-        {
-            if !key.is_empty() && !val.is_empty() {
-                phrases.push(CustomPhrase {
-                    key: key.to_string(),
-                    order: ord.parse().unwrap_or(1),
-                    enabled: en != "0",
-                    value: val.replace("\\n", "\n"),
-                });
+    catch_unwind(AssertUnwindSafe(move || {
+        let Some(h) = handle_ref(handle) else { return JNI_FALSE };
+        let raw = jstr(&mut env, &tsv);
+        let mut phrases = Vec::new();
+        for line in raw.lines() {
+            let mut cols = line.split('\t');
+            if let (Some(key), Some(ord), Some(en), Some(val)) =
+                (cols.next(), cols.next(), cols.next(), cols.next())
+            {
+                if !key.is_empty() && !val.is_empty() {
+                    phrases.push(CustomPhrase {
+                        key: key.to_string(),
+                        order: ord.parse().unwrap_or(1),
+                        enabled: en != "0",
+                        value: unescape_tsv_field(val),
+                    });
+                }
             }
         }
-    }
-    if let Ok(mut s) = h.session.lock() {
-        s.user.set_custom_phrases(phrases);
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+        if let Ok(mut s) = h.session.lock() {
+            s.user.set_custom_phrases(phrases);
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }))
+    .unwrap_or(JNI_FALSE)
 }
 
 #[no_mangle]
 pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeGetCustomPhrasesTsv(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _cls: JClass,
     handle: jlong,
 ) -> jstring {
-    let Some(h) = handle_ref(handle) else { return std::ptr::null_mut() };
-    let Ok(s) = h.session.lock() else { return std::ptr::null_mut() };
-    let mut out = String::new();
-    for p in s.user.custom_phrases() {
-        let val = p.value.replace('\n', "\\n").replace('\t', " ");
-        out.push_str(&format!(
-            "{}\t{}\t{}\t{}\n",
-            p.key,
-            p.order,
-            if p.enabled { 1 } else { 0 },
-            val
-        ));
-    }
-    env.new_string(&out).map(|js| js.into_raw()).unwrap_or(std::ptr::null_mut())
+    catch_unwind(AssertUnwindSafe(move || {
+        let Some(h) = handle_ref(handle) else { return std::ptr::null_mut() };
+        let Ok(s) = h.session.lock() else { return std::ptr::null_mut() };
+        let mut out = String::new();
+        for p in s.user.custom_phrases() {
+            let val = escape_tsv_field(&p.value);
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                p.key,
+                p.order,
+                if p.enabled { 1 } else { 0 },
+                val
+            ));
+        }
+        match env.new_string(&out) {
+            Ok(js) => js.into_raw(),
+            Err(_) => {
+                clear_exc(&mut env);
+                std::ptr::null_mut()
+            }
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -549,17 +698,36 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeEx
     handle: jlong,
     max_count: jint,
 ) -> jobjectArray {
-    let Some(h) = handle_ref(handle) else { return std::ptr::null_mut() };
-    let Ok(mut s) = h.session.lock() else { return std::ptr::null_mut() };
-    let words: Vec<String> = s.user.export_voice_hotwords(max_count.max(0) as usize).to_vec();
-    let Ok(str_cls) = env.find_class("java/lang/String") else { return std::ptr::null_mut() };
-    let Ok(arr) = env.new_object_array(words.len() as i32, str_cls, JString::default()) else {
-        return std::ptr::null_mut();
-    };
-    for (i, w) in words.iter().enumerate() {
-        if let Ok(js) = env.new_string(w) {
-            let _ = env.set_object_array_element(&arr, i as i32, js);
+    catch_unwind(AssertUnwindSafe(move || {
+        let Some(h) = handle_ref(handle) else { return std::ptr::null_mut() };
+        let Ok(mut s) = h.session.lock() else { return std::ptr::null_mut() };
+        let words: Vec<String> = s.user.export_voice_hotwords(max_count.max(0) as usize).to_vec();
+        let str_cls = match env.find_class("java/lang/String") {
+            Ok(c) => c,
+            Err(_) => {
+                clear_exc(&mut env);
+                return std::ptr::null_mut();
+            }
+        };
+        let arr = match env.new_object_array(words.len() as i32, str_cls, JString::default()) {
+            Ok(a) => a,
+            Err(_) => {
+                clear_exc(&mut env);
+                return std::ptr::null_mut();
+            }
+        };
+        for (i, w) in words.iter().enumerate() {
+            match env.new_string(w) {
+                Ok(js) => {
+                    if env.set_object_array_element(&arr, i as i32, &js).is_err() {
+                        clear_exc(&mut env);
+                    }
+                    let _ = env.delete_local_ref(js);
+                }
+                Err(_) => clear_exc(&mut env),
+            }
         }
-    }
-    arr.into_raw()
+        arr.into_raw()
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }

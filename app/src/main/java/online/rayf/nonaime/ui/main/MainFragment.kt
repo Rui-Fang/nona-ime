@@ -72,12 +72,25 @@ class MainFragment : SettingsScreenFragment() {
         val kb = prefs.keyboard
         val eng = prefs.engine
 
-        val layoutLabel = context.getString(kb.chineseLayoutMode.getValue().stringRes)
+        val shuangpinOn = eng.enableShuangpin.getValue()
+        val effectiveLayout = kb.chineseLayoutMode.getValue().let {
+            if (!shuangpinOn && it == online.rayf.nonaime.input.keyboard.ChineseLayoutMode.Shuangpin) {
+                online.rayf.nonaime.input.keyboard.ChineseLayoutMode.T9
+            } else {
+                it
+            }
+        }
+        val layoutLabel = context.getString(effectiveLayout.stringRes)
         val fontSize = "${kb.candidateFontSize.getValue()}sp"
         val voiceLabel = LocalVoiceEngine.formatHomeSummary(context, voiceInventory ?: LocalVoiceEngine.cachedModels())
         val keyboardSummary = context.getString(R.string.settings_summary_keyboard_fmt, layoutLabel, fontSize, voiceLabel)
 
-        val engineSummary = "${context.getString(eng.resolveOpenCcMode().stringRes)} · ${context.getString(eng.shuangpinScheme.getValue().stringRes)}"
+        val openCcLabel = context.getString(eng.resolveOpenCcMode().stringRes)
+        val engineSummary = if (shuangpinOn) {
+            "$openCcLabel · ${context.getString(eng.shuangpinScheme.getValue().stringRes)}"
+        } else {
+            openCcLabel
+        }
 
         val tbItems = kb.toolbarItems.getValue()
         val toolbarSummary = when {

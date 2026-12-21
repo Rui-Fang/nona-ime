@@ -45,6 +45,11 @@ impl EnglishTable {
     /// # Safety
     /// Underlying file region must remain immutable.
     pub unsafe fn from_file_slice(file: &File, offset: u64, len: usize) -> Result<Self, TextError> {
+        let file_len = file.metadata()?.len();
+        let end = offset.checked_add(len as u64).ok_or(TextError::InvalidHeader)?;
+        if len == 0 || end > file_len {
+            return Err(TextError::Corrupted("file slice out of bounds"));
+        }
         let mmap = memmap2::MmapOptions::new().offset(offset).len(len).map(file)?;
         Self::from_backing(Backing::Mmap(mmap))
     }
@@ -95,7 +100,7 @@ impl EnglishTable {
             let o = HEADER_SIZE + mid * 12;
             let w_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
             let w_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
-            let w = &r[str_base + w_off..str_base + w_off + w_len];
+            let w = r.get(str_base + w_off..str_base + w_off + w_len).unwrap_or(&[]);
             if cmp_ascii_lower(w, q).is_lt() {
                 lo = mid + 1;
             } else {
@@ -110,7 +115,7 @@ impl EnglishTable {
             let o = HEADER_SIZE + idx * 12;
             let w_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
             let w_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
-            let w = &r[str_base + w_off..str_base + w_off + w_len];
+            let w = r.get(str_base + w_off..str_base + w_off + w_len).unwrap_or(&[]);
             if !starts_with_ascii_lower(w, q) {
                 break;
             }
@@ -127,6 +132,7 @@ impl EnglishTable {
         // Fast Damerau-Levenshtein-1 typo correction when input >= 3 chars and not an exact known word
         // (or when prefix matches are sparse), prioritizing QWERTY-adjacent substitutions & transpositions.
         if q.len() >= 3 && (!has_exact || matches.len() < 4) {
+            let max_prefix_freq = matches.iter().map(|m| m.1).max().unwrap_or(0);
             let qlen = q.len();
             let mut fuzzy_hits: Vec<(&str, u16, u8)> = Vec::new();
             for idx in 0..self.en_count {
@@ -136,7 +142,9 @@ impl EnglishTable {
                     continue;
                 }
                 let w_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
-                let w = &r[str_base + w_off..str_base + w_off + w_len];
+                let Some(w) = r.get(str_base + w_off..str_base + w_off + w_len) else {
+                    continue;
+                };
                 if let Some(kind) = damerau_levenshtein_1_lower(w, q) {
                     if kind == 0 {
                         continue; // exact match already handled above
@@ -146,9 +154,9 @@ impl EnglishTable {
                         continue;
                     }
                     if let Ok(s) = std::str::from_utf8(w) {
-                        // Promote high-frequency transposition/QWERTY-adjacent corrections (e.g. "teh" -> "the")
-                        // above rare prefix words when the input itself is not an exact dictionary word.
-                        let tier = if !has_exact && kind == 2 && freq >= 2000 {
+                        // Only promote high-frequency transposition/QWERTY-adjacent corrections (e.g. "teh" -> "the")
+                        // when no common prefix completion already matches the typed prefix.
+                        let tier = if !has_exact && max_prefix_freq < 500 && kind == 2 && freq >= 2000 {
                             3
                         } else if kind == 2 {
                             1
@@ -211,7 +219,7 @@ impl EnglishTable {
             let o = self.t9_off + mid * 12;
             let k_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
             let k_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
-            let k = &r[str_base + k_off..str_base + k_off + k_len];
+            let k = r.get(str_base + k_off..str_base + k_off + k_len).unwrap_or(&[]);
             if k < q {
                 lo = mid + 1;
             } else {
@@ -224,14 +232,16 @@ impl EnglishTable {
             let o = self.t9_off + idx * 12;
             let k_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
             let k_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
-            let k = &r[str_base + k_off..str_base + k_off + k_len];
+            let k = r.get(str_base + k_off..str_base + k_off + k_len).unwrap_or(&[]);
             if k != q {
                 break;
             }
             let w_off = u32::from_le_bytes([r[o + 6], r[o + 7], r[o + 8], r[o + 9]]) as usize;
             let w_len = u16::from_le_bytes([r[o + 10], r[o + 11]]) as usize;
-            if let Ok(s) = std::str::from_utf8(&r[str_base + w_off..str_base + w_off + w_len]) {
-                out.push(s);
+            if let Some(slice) = r.get(str_base + w_off..str_base + w_off + w_len) {
+                if let Ok(s) = std::str::from_utf8(slice) {
+                    out.push(s);
+                }
             }
             if out.len() >= limit {
                 break;
@@ -490,7 +500,7 @@ mod tests {
         for i in 0..300 {
             lines.push_str(&format!("10 ta{:03}\n", i));
         }
-        lines.push_str("60000 the\n50000 to\n45000 that\n40000 hello\n30000 world\n25000 thanks\n20000 i'm\n");
+        lines.push_str("60000 the\n50000 to\n45000 that\n40000 hello\n30000 world\n25000 thanks\n20000 i'm\n55000 she\n30000 when\n28000 where\n58000 for\n35000 from\n");
         std::fs::write(&en_txt, &lines).unwrap();
         std::fs::write(&t9_txt, "PPT\n").unwrap();
         EnglishTable::compile(&en_txt, &t9_txt, &out, 1000).unwrap();
@@ -510,6 +520,13 @@ mod tests {
 
         let hellp_hits = tbl.complete_prefix("hellp", 5);
         assert!(hellp_hits.iter().any(|w| w == "hello"), "expected 'hello' for 'hellp', got {:?}", hellp_hits);
+
+        // Common prefixes must not be beaten by DL-1 typo corrections
+        let whe_hits = tbl.complete_prefix("whe", 5);
+        assert_eq!(whe_hits.first().map(|s| s.as_str()), Some("when"), "whe -> {:?}", whe_hits);
+
+        let fro_hits = tbl.complete_prefix("fro", 5);
+        assert_eq!(fro_hits.first().map(|s| s.as_str()), Some("from"), "fro -> {:?}", fro_hits);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

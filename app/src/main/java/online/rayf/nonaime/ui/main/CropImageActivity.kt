@@ -15,6 +15,7 @@ import android.os.Parcelable
 import android.view.Menu
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import android.webkit.MimeTypeMap
 import androidx.activity.addCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContract
@@ -25,12 +26,17 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updateLayoutParams
 import androidx.core.view.updatePadding
+import androidx.lifecycle.lifecycleScope
 import com.canhub.cropper.CropImageOptions
 import com.canhub.cropper.CropImageView
 import com.google.android.material.appbar.MaterialToolbar
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.parcelize.IgnoredOnParcel
 import kotlinx.parcelize.Parcelize
 import online.rayf.nonaime.R
+import online.rayf.nonaime.ui.common.withLoadingDialog
 import online.rayf.nonaime.utils.dp
 import online.rayf.nonaime.utils.item
 import online.rayf.nonaime.utils.m3Color
@@ -73,17 +79,19 @@ class CropImageActivity : AppCompatActivity() {
             val rect: Rect,
             val rotation: Int,
             val file: File,
-            val srcUri: Uri
+            val srcUri: Uri,
+            val srcTempFile: File? = null,
+            val srcExtension: String? = null
         ) : CropResult() {
             @IgnoredOnParcel
             private var _bitmap: Bitmap? = null
-            val bitmap: Bitmap
+            val bitmap: Bitmap?
                 get() {
                     _bitmap?.let { return it }
-                    return BitmapFactory.decodeFile(file.path).also {
-                        _bitmap = it
-                        file.delete()
-                    }
+                    val decoded = BitmapFactory.decodeFile(file.path)
+                    _bitmap = decoded
+                    file.delete()
+                    return decoded
                 }
         }
     }
@@ -102,7 +110,7 @@ class CropImageActivity : AppCompatActivity() {
     private lateinit var root: LinearLayout
     private lateinit var toolbar: MaterialToolbar
     private lateinit var cropView: CropImageView
-    private lateinit var sourceImageUri: Uri
+    private var sourceImageUri: Uri? = null
 
     private val launcher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) {
@@ -114,13 +122,19 @@ class CropImageActivity : AppCompatActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        sourceImageUri?.let { outState.putParcelable(STATE_SOURCE_URI, it) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         cropOption = intent.parcelable<CropOption>(CROP_OPTIONS) ?: CropOption.New(1, 1)
+        sourceImageUri = savedInstanceState?.parcelable(STATE_SOURCE_URI)
         enableEdgeToEdge()
         setupRootView()
         setContentView(root)
-        setupCropView(cropOption)
+        setupCropView(cropOption, restored = savedInstanceState != null)
         onBackPressedDispatcher.addCallback {
             setResult(RESULT_CANCELED)
             finish()
@@ -170,7 +184,7 @@ class CropImageActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupCropView(option: CropOption) {
+    private fun setupCropView(option: CropOption, restored: Boolean) {
         cropView.setImageCropOptions(
             CropImageOptions(
                 snapRadius = 0f,
@@ -182,6 +196,11 @@ class CropImageActivity : AppCompatActivity() {
             )
         )
         cropView.setAspectRatio(option.width, option.height)
+        val savedUri = sourceImageUri
+        if (restored && savedUri != null) {
+            cropView.setImageUriAsync(savedUri)
+            return
+        }
         when (option) {
             is CropOption.New -> launcher.launch("image/*")
             is CropOption.Edit -> {
@@ -197,27 +216,62 @@ class CropImageActivity : AppCompatActivity() {
     }
 
     private fun onCropImage() {
-        val tempOutFile = File.createTempFile("cropped", ".png", cacheDir)
-        try {
-            val bitmap = cropView.getCroppedImage(
-                reqWidth = cropOption.width,
-                reqHeight = cropOption.height,
-                options = CropImageView.RequestSizeOptions.RESIZE_INSIDE
-            )
-            tempOutFile.outputStream().use { bitmap!!.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            val success = CropResult.Success(
-                rect = cropView.cropRect!!,
-                rotation = cropView.rotatedDegrees,
-                file = tempOutFile,
-                srcUri = sourceImageUri
-            )
-            setResult(RESULT_OK, Intent().putExtra(CROP_RESULT, success))
-        } catch (e: Exception) {
-            tempOutFile.delete()
-            Timber.e(e, "Exception when cropping image")
-            toast(e)
+        val srcUri = sourceImageUri ?: run {
             setResult(RESULT_CANCELED)
+            finish()
+            return
         }
-        finish()
+        val cropRect = cropView.cropRect ?: run {
+            setResult(RESULT_CANCELED)
+            finish()
+            return
+        }
+        val rotation = cropView.rotatedDegrees
+        val bitmap = cropView.getCroppedImage(
+            reqWidth = cropOption.width,
+            reqHeight = cropOption.height,
+            options = CropImageView.RequestSizeOptions.RESIZE_INSIDE
+        ) ?: run {
+            setResult(RESULT_CANCELED)
+            finish()
+            return
+        }
+        lifecycleScope.withLoadingDialog(this) {
+            val tempOutFile = File.createTempFile("cropped", ".png", cacheDir)
+            var tempSrcFile: File? = null
+            try {
+                val srcExt = MimeTypeMap.getSingleton()
+                    .getExtensionFromMimeType(contentResolver.getType(srcUri))
+                withContext(Dispatchers.IO) {
+                    tempOutFile.outputStream().buffered().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                    // Copy original image into app cache while temporary SAF/gallery URI read grant is still active
+                    if (cropOption is CropOption.New) {
+                        val copy = File.createTempFile("crop_src_", ".tmp", cacheDir)
+                        tempSrcFile = copy
+                        contentResolver.openInputStream(srcUri)?.use { inp ->
+                            copy.outputStream().buffered().use { out -> inp.copyTo(out) }
+                        } ?: throw IllegalStateException("Cannot read source image URI")
+                    }
+                }
+                val success = CropResult.Success(
+                    rect = cropRect,
+                    rotation = rotation,
+                    file = tempOutFile,
+                    srcUri = srcUri,
+                    srcTempFile = tempSrcFile,
+                    srcExtension = srcExt
+                )
+                setResult(RESULT_OK, Intent().putExtra(CROP_RESULT, success))
+            } catch (e: Exception) {
+                tempOutFile.delete()
+                tempSrcFile?.delete()
+                Timber.e(e, "Exception when cropping image")
+                toast(e)
+                setResult(RESULT_CANCELED)
+            }
+            finish()
+        }
     }
+
+    private val STATE_SOURCE_URI = "state_source_uri"
 }

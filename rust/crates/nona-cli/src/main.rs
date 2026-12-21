@@ -8,20 +8,54 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nona_dict::{
-    compile_entries_to_file, compile_entries_to_file_ranked, load_libime_binary_dict,
-    load_libime_text_dict, load_rime_yaml_dict, load_scel_dict, NdictView,
+    compile_entries_to_file, compile_entries_to_file_ranked, load_chewing_csv_raw,
+    load_libime_binary_dict, load_libime_text_dict, load_rime_yaml_dict, load_rime_yaml_single_raw,
+    load_scel_dict, DictEntryInput, NdictView,
 };
 use nona_engine::{EngineConfig, EngineResources, InputMode, NonaSession};
-use nona_lm::{compile_arpa_to_file, ArpaCompileOptions, NlmView};
-use nona_pinyin::ShuangpinScheme;
+use nona_lm::{compile_arpa_to_file_calibrated, ArpaCompileOptions, NlmView};
+use nona_pinyin::syllable::encode_pinyin_sequence;
+use nona_pinyin::{ShuangpinScheme, SyllableId};
 use nona_text::{ChaiziTable, EnglishTable, OpenCcMode, OpenCcTable, StrokeTable};
 use nona_user::UserStore;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+#[derive(Clone, Debug)]
+struct BuildAssetsConfig {
+    alpha: f32,
+    oov_lm_cap: usize,
+    prune_bi: Option<f32>,
+    prune_tri: Option<f32>,
+    with_rime_ice: bool,
+    with_ext: bool,
+    with_tencent: bool,
+    ext_base_pen: f32,
+    oov_len_slope: f32,
+    tencent_extra_pen: f32,
+}
+
+impl Default for BuildAssetsConfig {
+    fn default() -> Self {
+        Self {
+            alpha: 0.25,
+            oov_lm_cap: 150_000,
+            prune_bi: None,
+            prune_tri: None,
+            with_rime_ice: true,
+            with_ext: true,
+            with_tencent: false,
+            ext_base_pen: -1.4,
+            oov_len_slope: -0.75,
+            tencent_extra_pen: -1.0,
+        }
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("Usage:");
-        eprintln!("  nona-cli build-assets <raw_dir> <repo_data_dir> <out_dir>");
+        eprintln!("  nona-cli build-assets <raw_dir> <repo_data_dir> <out_dir> [options]");
         eprintln!("  nona-cli compile-dict <input.(yaml|scel|dict|txt)> <out.ndict>");
         eprintln!("  nona-cli bench <assets_dir> <zh_t9_bench_v1.tsv> [--mode t9|qwerty] [--extra <extra.ndict>]");
         eprintln!("  nona-cli smoke <assets_dir>");
@@ -30,17 +64,87 @@ fn main() {
 
     match args[1].as_str() {
         "build-assets" => {
+            if args.len() < 5 {
+                eprintln!("Usage: nona-cli build-assets <raw_dir> <repo_data_dir> <out_dir> [options]");
+                std::process::exit(2);
+            }
             let raw_dir = PathBuf::from(&args[2]);
             let data_dir = PathBuf::from(&args[3]);
             let out_dir = PathBuf::from(&args[4]);
-            cmd_build_assets(&raw_dir, &data_dir, &out_dir);
+            let mut cfg = BuildAssetsConfig::default();
+            let mut i = 5;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--alpha" if i + 1 < args.len() => {
+                        cfg.alpha = args[i + 1].parse().expect("parse --alpha");
+                        i += 2;
+                    }
+                    "--oov-lm-cap" if i + 1 < args.len() => {
+                        cfg.oov_lm_cap = args[i + 1].parse().expect("parse --oov-lm-cap");
+                        i += 2;
+                    }
+                    "--prune-bi" if i + 1 < args.len() => {
+                        cfg.prune_bi = if args[i + 1] == "none" {
+                            None
+                        } else {
+                            Some(args[i + 1].parse().expect("parse --prune-bi"))
+                        };
+                        i += 2;
+                    }
+                    "--prune-tri" if i + 1 < args.len() => {
+                        cfg.prune_tri = if args[i + 1] == "none" {
+                            None
+                        } else {
+                            Some(args[i + 1].parse().expect("parse --prune-tri"))
+                        };
+                        i += 2;
+                    }
+                    "--no-rime-ice" => {
+                        cfg.with_rime_ice = false;
+                        i += 1;
+                    }
+                    "--no-ext" => {
+                        cfg.with_ext = false;
+                        i += 1;
+                    }
+                    "--with-tencent" => {
+                        cfg.with_tencent = true;
+                        i += 1;
+                    }
+                    "--ext-base-pen" if i + 1 < args.len() => {
+                        cfg.ext_base_pen = args[i + 1].parse().expect("parse --ext-base-pen");
+                        i += 2;
+                    }
+                    "--oov-len-slope" if i + 1 < args.len() => {
+                        cfg.oov_len_slope = args[i + 1].parse().expect("parse --oov-len-slope");
+                        i += 2;
+                    }
+                    "--tencent-extra-pen" if i + 1 < args.len() => {
+                        cfg.tencent_extra_pen = args[i + 1].parse().expect("parse --tencent-extra-pen");
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("Unknown build-assets flag: {other}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            cmd_build_assets(&raw_dir, &data_dir, &out_dir, &cfg);
         }
         "compile-dict" => {
+            if args.len() < 4 {
+                eprintln!("Usage: nona-cli compile-dict <input.(yaml|scel|dict|txt)> <out.ndict>");
+                std::process::exit(2);
+            }
             let input = PathBuf::from(&args[2]);
             let out = PathBuf::from(&args[3]);
             cmd_compile_dict(&input, &out);
         }
         "bench" => {
+            if args.len() < 4 {
+                eprintln!("Usage: nona-cli bench <assets_dir> <zh_t9_bench_v1.tsv> [--mode t9|qwerty] [--extra <extra.ndict>]");
+                std::process::exit(2);
+            }
             let assets_dir = PathBuf::from(&args[2]);
             let tsv = PathBuf::from(&args[3]);
             let mut mode = "t9".to_string();
@@ -60,6 +164,10 @@ fn main() {
             cmd_bench(&assets_dir, &tsv, &mode, extra.as_deref());
         }
         "smoke" => {
+            if args.len() < 3 {
+                eprintln!("Usage: nona-cli smoke <assets_dir>");
+                std::process::exit(2);
+            }
             let assets_dir = PathBuf::from(&args[2]);
             cmd_smoke(&assets_dir);
         }
@@ -70,44 +178,553 @@ fn main() {
     }
 }
 
-fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path) {
-    std::fs::create_dir_all(out_dir).expect("create out_dir");
+#[inline]
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2EBEF
+    )
+}
 
-    // 1. base.nlm FIRST (from lm_sc.arpa) so base.ndict can be LM-unigram presorted!
-    // Mild tail pruning keeps Sent@1/Sent@5 well above v0.1.0 while halving .nlm footprint.
-    let t1 = Instant::now();
+#[inline]
+fn is_pure_cjk(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(is_cjk_char)
+}
+
+#[inline]
+fn len_bucket(char_len: usize) -> usize {
+    char_len.clamp(1, 4) - 1
+}
+
+/// Per-length monotone empirical quantile mapper from external corpus weights (`f64`)
+/// onto `lm_sc.arpa` log10 unigram probabilities (`f32`).
+struct QuantileMapper {
+    sorted_wt: [Vec<f64>; 4],
+    sorted_lm: [Vec<f32>; 4],
+}
+
+impl QuantileMapper {
+    fn build(ext_weights: &FxHashMap<String, f64>, lm_unis: &FxHashMap<String, f32>) -> Self {
+        let mut sorted_wt: [Vec<f64>; 4] = Default::default();
+        let mut sorted_lm: [Vec<f32>; 4] = Default::default();
+        for (w, &wt) in ext_weights {
+            if wt <= 0.0 || !wt.is_finite() {
+                continue;
+            }
+            if let Some(&lm_p) = lm_unis.get(w) {
+                let b = len_bucket(w.chars().count());
+                sorted_wt[b].push(wt);
+                sorted_lm[b].push(lm_p);
+            }
+        }
+        for b in 0..4 {
+            sorted_wt[b].sort_by(|a, b| a.total_cmp(b));
+            sorted_lm[b].sort_by(|a, b| a.total_cmp(b));
+        }
+        Self {
+            sorted_wt,
+            sorted_lm,
+        }
+    }
+
+    fn map(&self, char_len: usize, wt: f64, max_quantile_permille: usize) -> f32 {
+        let b = len_bucket(char_len);
+        let wts = &self.sorted_wt[b];
+        let lms = &self.sorted_lm[b];
+        if wts.is_empty() || lms.is_empty() {
+            return -6.27;
+        }
+        let idx = wts.partition_point(|&v| v < wt);
+        let cap_idx = ((lms.len().saturating_sub(1)) * max_quantile_permille) / 1000;
+        lms[idx.min(cap_idx)]
+    }
+}
+
+fn scan_arpa_unigrams(arpa_path: &Path) -> (FxHashMap<String, f32>, f32) {
+    let f = File::open(arpa_path).expect("open lm_sc.arpa for unigram scan");
+    let reader = BufReader::with_capacity(1 << 20, f);
+    let mut map = FxHashMap::default();
+    let mut in_uni = false;
+    for line_res in reader.lines() {
+        let line = line_res.expect("read arpa line");
+        let s = line.trim();
+        if s == "\\1-grams:" {
+            in_uni = true;
+            continue;
+        }
+        if s.starts_with("\\2-grams:") || s == "\\end\\" {
+            break;
+        }
+        if !in_uni || s.is_empty() {
+            continue;
+        }
+        let mut cols = s.split('\t');
+        let (Some(p_s), Some(word)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        if let Ok(p) = p_s.parse::<f32>() {
+            map.insert(word.to_string(), p);
+        }
+    }
+    let unk_prob = map.get("<unk>").copied().unwrap_or(-6.272);
+    (map, unk_prob)
+}
+
+fn load_curated_regional_phrases(path: &Path) -> Vec<DictEntryInput> {
+    let Ok(f) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let s = line.trim_start_matches('\u{FEFF}').trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let mut cols = s.split('\t');
+        let (Some(word), Some(py)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        let boost = cols
+            .next()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(2.0);
+        if let Some(syllables) = encode_pinyin_sequence(py.trim()) {
+            out.push(DictEntryInput {
+                word: word.trim().to_string(),
+                syllables,
+                log10_prob: boost,
+            });
+        }
+    }
+    out
+}
+
+fn load_opencc_rev_phrases(path: &Path) -> Vec<String> {
+    let Ok(f) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let s = line.trim_start_matches('\u{FEFF}').trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        if let Some((k, _)) = s.split_once('\t') {
+            let w = k.trim();
+            let clen = w.chars().count();
+            if (2..=6).contains(&clen) && is_pure_cjk(w) {
+                out.push(w.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn load_rime_word_only_yaml(path: &Path) -> Vec<String> {
+    let Ok(f) = File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::with_capacity(1 << 20, f);
+    let mut in_hdr = true;
+    let mut out = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        let s = line.trim_start_matches('\u{FEFF}').trim();
+        if in_hdr {
+            if s == "..." {
+                in_hdr = false;
+            }
+            continue;
+        }
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let word = s.split('\t').next().unwrap_or("").trim();
+        let clen = word.chars().count();
+        if (3..=8).contains(&clen) && is_pure_cjk(word) {
+            out.push(word.to_string());
+        }
+    }
+    out
+}
+
+fn auto_phoneticize(word: &str, char_syl: &FxHashMap<char, SyllableId>) -> Option<Vec<SyllableId>> {
+    let mut syls = Vec::with_capacity(word.chars().count());
+    for ch in word.chars() {
+        syls.push(*char_syl.get(&ch)?);
+    }
+    if syls.is_empty() {
+        None
+    } else {
+        Some(syls)
+    }
+}
+
+fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path, cfg: &BuildAssetsConfig) {
+    std::fs::create_dir_all(out_dir).expect("create out_dir");
+    println!("BuildAssetsConfig: {:?}", cfg);
+
+    // 1. opencc.ntab FIRST (needed for T2S/S2TW/S2HK round-trips when compiling regional overlays)
+    let t_occ = Instant::now();
+    let occ_path = out_dir.join("opencc.ntab");
+    let occ_sz = OpenCcTable::compile_from_opencc_dir(raw_dir.join("opencc"), &occ_path)
+        .expect("compile opencc.ntab");
+    let occ_table = OpenCcTable::from_file(&occ_path).expect("verify opencc.ntab");
+    println!(
+        "Built opencc.ntab: {:.1} KB in {:.2}s",
+        occ_sz as f64 / 1024.0,
+        t_occ.elapsed().as_secs_f64()
+    );
+
+    // 2. Load rime-ice core tables (8105 + base) and build per-length empirical quantile map
+    let arpa_path = raw_dir.join("extracted/lm_sc.arpa");
+    let rime_cn = raw_dir.join("rime-ice/cn_dicts");
+    let (lm_unis, unk_prob) = scan_arpa_unigrams(&arpa_path);
+
+    let rime_8105 = if cfg.with_rime_ice && rime_cn.join("8105.dict.yaml").is_file() {
+        load_rime_yaml_single_raw(rime_cn.join("8105.dict.yaml")).expect("load 8105.dict.yaml")
+    } else {
+        Vec::new()
+    };
+    let rime_base = if cfg.with_rime_ice && rime_cn.join("base.dict.yaml").is_file() {
+        load_rime_yaml_single_raw(rime_cn.join("base.dict.yaml")).expect("load base.dict.yaml")
+    } else {
+        Vec::new()
+    };
+
+    let mut rime_word_max_wt: FxHashMap<String, f64> = FxHashMap::default();
+    for (w, _, wt_opt) in rime_8105.iter().chain(rime_base.iter()) {
+        if let Some(wt) = *wt_opt {
+            if wt > 0.0 {
+                rime_word_max_wt
+                    .entry(w.clone())
+                    .and_modify(|old| {
+                        if wt > *old {
+                            *old = wt;
+                        }
+                    })
+                    .or_insert(wt);
+            }
+        }
+    }
+
+    let qmap = QuantileMapper::build(&rime_word_max_wt, &lm_unis);
+    let mut unigram_blend: FxHashMap<String, f32> = FxHashMap::default();
+    let mut oov_candidates: Vec<(String, f64, usize)> = Vec::new();
+
+    if cfg.with_rime_ice {
+        for (w, &wt) in &rime_word_max_wt {
+            let clen = w.chars().count();
+            if clen == 0 || clen > 8 || !is_pure_cjk(w) {
+                continue;
+            }
+            if let Some(&lm_p) = lm_unis.get(w) {
+                // Keep common 1-char ARPA unigrams untouched so Kneser-Ney backoff stays
+                // calibrated with 2-gram/3-gram transitions (and prevents `嗯/ng` -> T9 `64`
+                // inflation); only calibrate depressed 1-char entries (e.g. `彦 = -6.08`) and
+                // multi-char words (e.g. `你好 = -6.21`, `人工智能 = -6.20`).
+                if clen == 1 && lm_p >= -5.2 {
+                    continue;
+                }
+                // Cap 2+/3+/4+ quantile at P99.5 so meme/placeholder weights in base.dict.yaml
+                // never override core grammatical unigrams.
+                let cap = if clen == 1 { 980 } else { 995 };
+                let target = qmap.map(clen, wt, cap);
+                if target > lm_p {
+                    unigram_blend.insert(w.clone(), target);
+                }
+            } else {
+                oov_candidates.push((w.clone(), wt, clen));
+            }
+        }
+    }
+
+    // Prioritize higher-frequency modern OOV words from 8105/base for base.nlm unigram slots
+    oov_candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let max_free_slots = (524_287usize.saturating_sub(lm_unis.len() + 64)).min(cfg.oov_lm_cap);
+    let mut extra_oov_unigrams: Vec<(String, f32)> = Vec::with_capacity(max_free_slots);
+    for (w, wt, clen) in oov_candidates.into_iter().take(max_free_slots) {
+        let q = qmap.map(clen, wt, 990);
+        let calibrated = match clen {
+            1 => q.clamp(-7.5, -4.8),
+            2 => q.clamp(-7.5, -5.2),
+            3 => (q - 0.55).clamp(-8.2, -6.0),
+            _ => {
+                let extra_len = (clen - 3) as f32;
+                let ceil = -6.7 + cfg.oov_len_slope * extra_len;
+                (q - 0.90 + cfg.oov_len_slope * extra_len).clamp(-12.5, ceil)
+            }
+        };
+        extra_oov_unigrams.push((w, calibrated));
+    }
+
+    // 3. Compile base.nlm (unpruned by default, quantile-blended + calibrated OOV unigrams)
+    let t_lm = Instant::now();
     let lm_opts = ArpaCompileOptions {
-        min_bigram_prob: Some(-3.8),
-        min_trigram_prob: Some(-2.6),
-        predict_top_k: 6,
+        min_bigram_prob: cfg.prune_bi,
+        min_trigram_prob: cfg.prune_tri,
+        predict_top_k: 12,
     };
     let nlm_path = out_dir.join("base.nlm");
-    let nlm_sz = compile_arpa_to_file(
-        raw_dir.join("extracted/lm_sc.arpa"),
+    let nlm_sz = compile_arpa_to_file_calibrated(
+        &arpa_path,
         &nlm_path,
         &lm_opts,
+        if cfg.with_rime_ice && cfg.alpha > 0.0 {
+            Some(&unigram_blend)
+        } else {
+            None
+        },
+        cfg.alpha,
+        &extra_oov_unigrams,
     )
     .expect("compile base.nlm");
     let lm_view = NlmView::from_file(&nlm_path).expect("verify base.nlm");
     println!(
-        "Built base.nlm: vocab={} bos={} eos={} unk={} -> {:.2} MB in {:.2}s",
+        "Built base.nlm: vocab={} (blended={}, oov_injected={}) bos={} eos={} unk={} -> {:.2} MB in {:.2}s",
         lm_view.vocab_count(),
+        unigram_blend.len(),
+        extra_oov_unigrams.len(),
         lm_view.bos_id(),
         lm_view.eos_id(),
         lm_view.unk_id(),
         nlm_sz as f64 / 1_048_576.0,
-        t1.elapsed().as_secs_f64()
+        t_lm.elapsed().as_secs_f64()
     );
 
-    // 2. base.ndict (dict_sc.txt + dict_extb.txt), pre-sorted by `(dict_cost + lm_unigram)`
-    let t0 = Instant::now();
+    // 4. Build base.ndict (libime dict_sc + dict_extb + rime-ice 8105/base/ext/others/41448[/tencent])
+    let t_dict = Instant::now();
     let mut entries = load_libime_text_dict(raw_dir.join("extracted/dict_sc.txt"))
         .expect("load dict_sc.txt");
     let extb_path = raw_dir.join("extracted/dict_extb.txt");
     if extb_path.is_file() {
-        let extb = load_libime_text_dict(&extb_path).expect("load dict_extb.txt");
-        entries.extend(extb);
+        entries.extend(load_libime_text_dict(&extb_path).expect("load dict_extb.txt"));
     }
+
+    // Preserve exact libime pronunciation probabilities (`的/de=0` vs `的/di=-3.48`)
+    let mut seen_base_keys: FxHashSet<(Vec<SyllableId>, String)> =
+        FxHashSet::with_capacity_and_hasher(entries.len() * 2, Default::default());
+    let mut char_primary_syl: FxHashMap<char, (f64, SyllableId)> = FxHashMap::default();
+    for e in &entries {
+        seen_base_keys.insert((e.syllables.clone(), e.word.clone()));
+        let mut chars = e.word.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if e.syllables.len() == 1 {
+                // Use low baseline priority so 8105 real counts take precedence
+                let score = (e.log10_prob as f64) - 10.0;
+                char_primary_syl
+                    .entry(ch)
+                    .and_modify(|cur| {
+                        if score > cur.0 {
+                            *cur = (score, e.syllables[0]);
+                        }
+                    })
+                    .or_insert((score, e.syllables[0]));
+            }
+        }
+    }
+
+    if cfg.with_rime_ice {
+        // Populate primary single-char reading map from 8105.dict.yaml
+        for (word, syls, wt_opt) in &rime_8105 {
+            let mut chars = word.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if syls.len() == 1 {
+                    let wt = wt_opt.unwrap_or(1.0).max(0.1);
+                    char_primary_syl
+                        .entry(ch)
+                        .and_modify(|cur| {
+                            if wt > cur.0 {
+                                *cur = (wt, syls[0]);
+                            }
+                        })
+                        .or_insert((wt, syls[0]));
+                }
+            }
+        }
+
+        // 4a. 8105.dict.yaml (new readings / missing common chars)
+        let mut added_8105 = 0usize;
+        for (word, syls, wt_opt) in &rime_8105 {
+            if seen_base_keys.contains(&(syls.clone(), word.clone())) {
+                continue;
+            }
+            let wt = wt_opt.unwrap_or(0.0);
+            let max_wt = rime_word_max_wt.get(word).copied().unwrap_or(wt);
+            let pron_pen = if wt > 0.0 && max_wt > 0.0 {
+                (wt / max_wt).log10().clamp(-4.0, 0.0) as f32
+            } else {
+                -1.5
+            };
+            let oov_pen = if lm_view.word_id(word).is_none() { -1.2 } else { 0.0 };
+            seen_base_keys.insert((syls.clone(), word.clone()));
+            entries.push(DictEntryInput {
+                word: word.clone(),
+                syllables: syls.clone(),
+                log10_prob: pron_pen + oov_pen,
+            });
+            added_8105 += 1;
+        }
+
+        // 4b. base.dict.yaml (modern multi-char phrases with calibrated LM unigrams or length-scaled OOV cost)
+        let mut added_base = 0usize;
+        for (word, syls, wt_opt) in &rime_base {
+            let clen = word.chars().count();
+            if clen == 0 || clen > 10 || !is_pure_cjk(word) {
+                continue;
+            }
+            if seen_base_keys.contains(&(syls.clone(), word.clone())) {
+                continue;
+            }
+            let wt = wt_opt.unwrap_or(0.0);
+            let max_wt = rime_word_max_wt.get(word).copied().unwrap_or(wt);
+            let pron_pen = if wt > 0.0 && max_wt > 0.0 {
+                (wt / max_wt).log10().clamp(-3.5, 0.0) as f32
+            } else {
+                -0.6
+            };
+            let oov_pen = if lm_view.word_id(word).is_some() {
+                0.0
+            } else if clen <= 2 {
+                -1.0
+            } else {
+                -1.0 + cfg.oov_len_slope * ((clen - 2) as f32)
+            };
+            seen_base_keys.insert((syls.clone(), word.clone()));
+            entries.push(DictEntryInput {
+                word: word.clone(),
+                syllables: syls.clone(),
+                log10_prob: pron_pen + oov_pen,
+            });
+            added_base += 1;
+        }
+
+        // 4c. ext.dict.yaml (modern curated 3+ char phrases: 你好世界, 大模型, 拼多多, 新能源汽车, ...)
+        let mut added_ext = 0usize;
+        if cfg.with_ext && rime_cn.join("ext.dict.yaml").is_file() {
+            let ext_rows = load_rime_yaml_single_raw(rime_cn.join("ext.dict.yaml"))
+                .expect("load ext.dict.yaml");
+            for (word, syls, _) in ext_rows {
+                let clen = word.chars().count();
+                if clen == 0 || clen > 10 || !is_pure_cjk(&word) {
+                    continue;
+                }
+                if seen_base_keys.contains(&(syls.clone(), word.clone())) {
+                    continue;
+                }
+                let cost = if lm_view.word_id(&word).is_some() {
+                    -0.5
+                } else if clen <= 2 {
+                    -0.8
+                } else {
+                    cfg.ext_base_pen + cfg.oov_len_slope * ((clen - 3) as f32)
+                };
+                seen_base_keys.insert((syls.clone(), word.clone()));
+                entries.push(DictEntryInput {
+                    word,
+                    syllables: syls,
+                    log10_prob: cost,
+                });
+                added_ext += 1;
+            }
+        }
+
+        // 4d. others.dict.yaml (colloquial/tolerance readings with explicit pinyin)
+        let mut added_others = 0usize;
+        if rime_cn.join("others.dict.yaml").is_file() {
+            let other_rows = load_rime_yaml_single_raw(rime_cn.join("others.dict.yaml"))
+                .expect("load others.dict.yaml");
+            for (word, syls, _) in other_rows {
+                let clen = word.chars().count();
+                if clen == 0 || clen > 10 || !is_pure_cjk(&word) {
+                    continue;
+                }
+                if seen_base_keys.contains(&(syls.clone(), word.clone())) {
+                    continue;
+                }
+                let cost = if lm_view.word_id(&word).is_some() {
+                    -0.8
+                } else if clen <= 2 {
+                    -1.1
+                } else {
+                    (cfg.ext_base_pen - 0.3) + cfg.oov_len_slope * ((clen - 3) as f32)
+                };
+                seen_base_keys.insert((syls.clone(), word.clone()));
+                entries.push(DictEntryInput {
+                    word,
+                    syllables: syls,
+                    log10_prob: cost,
+                });
+                added_others += 1;
+            }
+        }
+
+        // 4e. 41448.dict.yaml (Unihan 16.0.0 + zdic rare single characters, ranked after common 8105 chars)
+        let mut added_41448 = 0usize;
+        if rime_cn.join("41448.dict.yaml").is_file() {
+            let big_chars = load_rime_yaml_single_raw(rime_cn.join("41448.dict.yaml"))
+                .expect("load 41448.dict.yaml");
+            for (word, syls, _) in big_chars {
+                let mut chars = word.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    if syls.len() == 1 {
+                        char_primary_syl.entry(ch).or_insert((-100.0, syls[0]));
+                    }
+                }
+                if seen_base_keys.contains(&(syls.clone(), word.clone())) {
+                    continue;
+                }
+                let cost = if lm_view.word_id(&word).is_some() {
+                    -1.5
+                } else {
+                    -2.2
+                };
+                seen_base_keys.insert((syls.clone(), word.clone()));
+                entries.push(DictEntryInput {
+                    word,
+                    syllables: syls,
+                    log10_prob: cost,
+                });
+                added_41448 += 1;
+            }
+        }
+
+        // 4f. Optional tencent.dict.yaml (~981k auto-phoneticized 3+ char phrases with stricter OOV penalty)
+        let mut added_tencent = 0usize;
+        if cfg.with_tencent && rime_cn.join("tencent.dict.yaml").is_file() {
+            let char_syl_flat: FxHashMap<char, SyllableId> =
+                char_primary_syl.iter().map(|(&c, &(_, s))| (c, s)).collect();
+            let tc_words = load_rime_word_only_yaml(&rime_cn.join("tencent.dict.yaml"));
+            for word in tc_words {
+                let Some(syls) = auto_phoneticize(&word, &char_syl_flat) else {
+                    continue;
+                };
+                if seen_base_keys.contains(&(syls.clone(), word.clone())) {
+                    continue;
+                }
+                let clen = word.chars().count();
+                let cost = if lm_view.word_id(&word).is_some() {
+                    -1.5
+                } else {
+                    cfg.ext_base_pen
+                        + cfg.tencent_extra_pen
+                        + cfg.oov_len_slope * ((clen.saturating_sub(3)) as f32)
+                };
+                seen_base_keys.insert((syls.clone(), word.clone()));
+                entries.push(DictEntryInput {
+                    word,
+                    syllables: syls,
+                    log10_prob: cost,
+                });
+                added_tencent += 1;
+            }
+        }
+
+        println!(
+            "Merged rime-ice into base.ndict: +8105={} +base={} +ext={} +others={} +41448={} +tencent={}",
+            added_8105, added_base, added_ext, added_others, added_41448, added_tencent
+        );
+    }
+
     let ndict_sz = compile_entries_to_file_ranked(
         &entries,
         out_dir.join("base.ndict"),
@@ -118,23 +735,61 @@ fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path) {
         "Built base.ndict (LM-presorted): {} entries -> {:.2} MB in {:.2}s",
         entries.len(),
         ndict_sz as f64 / 1_048_576.0,
-        t0.elapsed().as_secs_f64()
+        t_dict.elapsed().as_secs_f64()
     );
 
-    // 3. opencc.ntab
-    let t2 = Instant::now();
-    let occ_sz = OpenCcTable::compile_from_opencc_dir(
-        raw_dir.join("opencc"),
-        out_dir.join("opencc.ntab"),
+    // Flatten primary char -> syllable map (including Traditional -> Simplified fallback via OpenCC T2S)
+    let char_syl_flat: FxHashMap<char, SyllableId> =
+        char_primary_syl.iter().map(|(&c, &(_, s))| (c, s)).collect();
+
+    // 5. Build tw_extra.ndict (auto-mounted ONLY in OpenCcMode::S2TW / S2TWP)
+    let t_tw = Instant::now();
+    let tw_entries = build_tw_overlay(
+        raw_dir,
+        data_dir,
+        &occ_table,
+        &lm_view,
+        &lm_unis,
+        unk_prob,
+        &seen_base_keys,
+        &char_syl_flat,
+    );
+    let tw_sz = compile_entries_to_file_ranked(
+        &tw_entries,
+        out_dir.join("tw_extra.ndict"),
+        |word| lm_view.unigram_score(lm_view.word_id_or_unk(word)),
     )
-    .expect("compile opencc.ntab");
+    .expect("compile tw_extra.ndict");
     println!(
-        "Built opencc.ntab: {:.1} KB in {:.2}s",
-        occ_sz as f64 / 1024.0,
-        t2.elapsed().as_secs_f64()
+        "Built tw_extra.ndict: {} entries -> {:.2} MB in {:.2}s",
+        tw_entries.len(),
+        tw_sz as f64 / 1_048_576.0,
+        t_tw.elapsed().as_secs_f64()
     );
 
-    // 4. chaizi.ntab
+    // 6. Build hk_extra.ndict (auto-mounted ONLY in OpenCcMode::S2HK)
+    let t_hk = Instant::now();
+    let hk_entries = build_hk_overlay(
+        raw_dir,
+        data_dir,
+        &occ_table,
+        &lm_view,
+        &char_syl_flat,
+    );
+    let hk_sz = compile_entries_to_file_ranked(
+        &hk_entries,
+        out_dir.join("hk_extra.ndict"),
+        |word| lm_view.unigram_score(lm_view.word_id_or_unk(word)),
+    )
+    .expect("compile hk_extra.ndict");
+    println!(
+        "Built hk_extra.ndict: {} entries -> {:.1} KB in {:.2}s",
+        hk_entries.len(),
+        hk_sz as f64 / 1024.0,
+        t_hk.elapsed().as_secs_f64()
+    );
+
+    // 7. chaizi.ntab
     let cz_sz = ChaiziTable::compile_from_text(
         data_dir.join("chaizi.txt"),
         out_dir.join("chaizi.ntab"),
@@ -142,7 +797,7 @@ fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path) {
     .expect("compile chaizi.ntab");
     println!("Built chaizi.ntab: {:.1} KB", cz_sz as f64 / 1024.0);
 
-    // 5. stroke.ntab
+    // 8. stroke.ntab
     let st_sz = StrokeTable::compile_from_mb(
         raw_dir.join("extracted/py_stroke.mb"),
         out_dir.join("stroke.ntab"),
@@ -150,7 +805,7 @@ fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path) {
     .expect("compile stroke.ntab");
     println!("Built stroke.ntab: {:.1} KB", st_sz as f64 / 1024.0);
 
-    // 6. en_words.ntab
+    // 9. en_words.ntab
     let en_sz = EnglishTable::compile(
         raw_dir.join("extracted/en_dict.txt"),
         data_dir.join("t9_english.txt"),
@@ -159,6 +814,165 @@ fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path) {
     )
     .expect("compile en_words.ntab");
     println!("Built en_words.ntab: {:.1} KB", en_sz as f64 / 1024.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tw_overlay(
+    raw_dir: &Path,
+    data_dir: &Path,
+    occ: &OpenCcTable,
+    lm_view: &NlmView,
+    lm_unis: &FxHashMap<String, f32>,
+    unk_prob: f32,
+    base_keys: &FxHashSet<(Vec<SyllableId>, String)>,
+    char_syl: &FxHashMap<char, SyllableId>,
+) -> Vec<DictEntryInput> {
+    let mut out: Vec<DictEntryInput> = Vec::new();
+    let chewing_csv = raw_dir.join("chewing-data/dict/chewing/tsi.csv");
+    if chewing_csv.is_file() {
+        let raw_rows = load_chewing_csv_raw(&chewing_csv).expect("load chewing tsi.csv");
+
+        // Build Taiwan empirical quantile mapper from chewing phrases overlapping lm_sc.arpa
+        let mut tw_max_freq: FxHashMap<String, f64> = FxHashMap::default();
+        let mut resolved_rows: Vec<(String, Vec<SyllableId>, u64, usize)> =
+            Vec::with_capacity(raw_rows.len());
+        for (trad_word, syls, freq) in raw_rows {
+            let clen = trad_word.chars().count();
+            if !(2..=8).contains(&clen) || !is_pure_cjk(&trad_word) {
+                continue;
+            }
+            let simp = occ.convert(&trad_word, OpenCcMode::T2S);
+            // Store Simplified internal key when round-trip to S2TW matches exact Traditional form;
+            // otherwise store Traditional form directly to preserve authentic TW glyph.
+            let key_word = if occ.convert(&simp, OpenCcMode::S2TW) == trad_word {
+                simp
+            } else {
+                trad_word
+            };
+            if freq > 0 {
+                tw_max_freq
+                    .entry(key_word.clone())
+                    .and_modify(|old| {
+                        if (freq as f64) > *old {
+                            *old = freq as f64;
+                        }
+                    })
+                    .or_insert(freq as f64);
+            }
+            resolved_rows.push((key_word, syls, freq, clen));
+        }
+        let tw_qmap = QuantileMapper::build(&tw_max_freq, lm_unis);
+
+        for (key_word, syls, freq, clen) in resolved_rows {
+            let in_base = base_keys.contains(&(syls.clone(), key_word.clone()));
+            let lm_id = lm_view.word_id(&key_word);
+            let lm_p = lm_id
+                .map(|id| lm_view.unigram_score(id) as f32 / 1000.0)
+                .unwrap_or(unk_prob);
+            let tw_q = if freq > 0 {
+                tw_qmap.map(clen, freq as f64, 995)
+            } else {
+                unk_prob
+            };
+
+            if !in_base {
+                // Missing Taiwan phrase OR Taiwan-specific pronunciation (e.g. `垃圾 = le'se`)
+                let cost = if lm_id.is_some() {
+                    if freq >= 500 {
+                        0.8
+                    } else if freq >= 50 {
+                        0.3
+                    } else {
+                        -0.4
+                    }
+                } else if freq >= 100 {
+                    let delta = (tw_q - unk_prob).max(0.0);
+                    match clen {
+                        2 => (delta * 0.85).clamp(0.5, 2.6),
+                        3 => (delta * 0.70).clamp(0.2, 2.0),
+                        _ => (delta * 0.60 - 0.35 * ((clen - 3) as f32)).clamp(-1.4, 1.6),
+                    }
+                } else {
+                    // Long tail of tsi.csv: keep typable without hijacking normal sentences
+                    -0.65 - 0.55 * ((clen.saturating_sub(2)) as f32)
+                };
+                out.push(DictEntryInput {
+                    word: key_word,
+                    syllables: syls,
+                    log10_prob: cost,
+                });
+            } else if freq >= 100 && tw_q > lm_p + 0.5 {
+                // Shared key whose Taiwan corpus frequency significantly exceeds mainland LM
+                // (e.g. `軟體`, `網路`, `資料庫`, `滑鼠`, `硬碟`, `專案`, `捷運`, `伺服器`)
+                let boost = ((tw_q - lm_p) * 0.75).clamp(0.35, 2.5);
+                out.push(DictEntryInput {
+                    word: key_word,
+                    syllables: syls,
+                    log10_prob: boost,
+                });
+            }
+        }
+    }
+
+    // Add pure-CJK phrases from OpenCC TWPhrasesRev.txt
+    for trad_word in load_opencc_rev_phrases(&raw_dir.join("opencc/TWPhrasesRev.txt")) {
+        let simp = occ.convert(&trad_word, OpenCcMode::T2S);
+        let Some(syls) = auto_phoneticize(&simp, char_syl) else {
+            continue;
+        };
+        let key_word = if occ.convert(&simp, OpenCcMode::S2TW) == trad_word {
+            simp
+        } else {
+            trad_word
+        };
+        let cost = if lm_view.word_id(&key_word).is_none() {
+            1.2
+        } else {
+            0.7
+        };
+        out.push(DictEntryInput {
+            word: key_word,
+            syllables: syls,
+            log10_prob: cost,
+        });
+    }
+
+    // Overlay curated modern Taiwan phrases (highest priority via dedup max-score)
+    out.extend(load_curated_regional_phrases(&data_dir.join("tw_phrases.txt")));
+    out
+}
+
+fn build_hk_overlay(
+    raw_dir: &Path,
+    data_dir: &Path,
+    occ: &OpenCcTable,
+    lm_view: &NlmView,
+    char_syl: &FxHashMap<char, SyllableId>,
+) -> Vec<DictEntryInput> {
+    let mut out: Vec<DictEntryInput> = Vec::new();
+    for trad_word in load_opencc_rev_phrases(&raw_dir.join("opencc/HKPhrasesRev.txt")) {
+        let simp = occ.convert(&trad_word, OpenCcMode::T2S);
+        let Some(syls) = auto_phoneticize(&simp, char_syl) else {
+            continue;
+        };
+        let key_word = if occ.convert(&simp, OpenCcMode::S2HK) == trad_word {
+            simp
+        } else {
+            trad_word
+        };
+        let cost = if lm_view.word_id(&key_word).is_none() {
+            1.4
+        } else {
+            0.9
+        };
+        out.push(DictEntryInput {
+            word: key_word,
+            syllables: syls,
+            log10_prob: cost,
+        });
+    }
+    out.extend(load_curated_regional_phrases(&data_dir.join("hk_phrases.txt")));
+    out
 }
 
 fn cmd_compile_dict(input: &Path, out: &Path) {
@@ -186,6 +1000,8 @@ fn cmd_compile_dict(input: &Path, out: &Path) {
 
 fn load_resources(assets_dir: &Path, extra_dict: Option<&Path>) -> EngineResources {
     let base_dict = Arc::new(NdictView::from_file(assets_dir.join("base.ndict")).expect("base.ndict"));
+    let tw_dict = NdictView::from_file(assets_dir.join("tw_extra.ndict")).ok().map(Arc::new);
+    let hk_dict = NdictView::from_file(assets_dir.join("hk_extra.ndict")).ok().map(Arc::new);
     let mut extra_dicts = Vec::new();
     if let Some(ep) = extra_dict {
         let ed = Arc::new(NdictView::from_file(ep).expect("extra.ndict"));
@@ -198,6 +1014,8 @@ fn load_resources(assets_dir: &Path, extra_dict: Option<&Path>) -> EngineResourc
     let english = EnglishTable::from_file(assets_dir.join("en_words.ntab")).ok().map(Arc::new);
     EngineResources {
         base_dict,
+        tw_dict,
+        hk_dict,
         extra_dicts,
         lm,
         opencc,
@@ -207,21 +1025,54 @@ fn load_resources(assets_dir: &Path, extra_dict: Option<&Path>) -> EngineResourc
     }
 }
 
+fn query_top5(session: &mut NonaSession, input: &str) -> Vec<String> {
+    session.reset();
+    for ch in input.chars() {
+        session.push_char(ch);
+    }
+    let out = session
+        .candidates()
+        .iter()
+        .take(5)
+        .map(|c| c.display.clone())
+        .collect();
+    session.reset();
+    out
+}
+
 fn cmd_smoke(assets_dir: &Path) {
     let t0 = Instant::now();
     let res = load_resources(assets_dir, None);
-    println!("mmap load time: {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    println!(
+        "mmap load time: {:.3} ms (tw_dict={}, hk_dict={})",
+        t0.elapsed().as_secs_f64() * 1000.0,
+        res.tw_dict.is_some(),
+        res.hk_dict.is_some()
+    );
     let mut session = NonaSession::new(res, UserStore::new_in_memory(), EngineConfig::default());
 
-    // 1. T9 Chinese + mixed English
-    for ch in "64426".chars() {
-        session.push_char(ch);
-    }
-    println!(
-        "T9 64426 top5: {:?}",
-        session.candidates().iter().take(5).map(|c| &c.display).collect::<Vec<_>>()
+    // 1. T9 Chinese + modern rime-ice phrases + mixed English
+    let nh = query_top5(&mut session, "64426");
+    println!("T9 64426 top5: {:?}", nh);
+    let nhsj = query_top5(&mut session, "64426744543");
+    println!("T9 64426744543 (你好世界) top5: {:?}", nhsj);
+    assert_eq!(
+        nhsj.first().map(|s| s.as_str()),
+        Some("你好世界"),
+        "T9 64426744543 top1 must be 你好世界"
     );
-    session.reset();
+
+    for (label, t9) in [
+        ("大模型", "32669464"),
+        ("拼多多", "746386386"),
+        ("微信支付", "93494694438"),
+        ("小红书", "94264664748"),
+        ("新能源汽车", "9466364982674243"),
+        ("奶茶", "624242"),
+    ] {
+        let top5 = query_top5(&mut session, t9);
+        println!("T9 {t9} ({label}) top5: {:?}", top5);
+    }
 
     for ch in "778".chars() {
         session.push_char(ch);
@@ -232,7 +1083,7 @@ fn cmd_smoke(assets_dir: &Path) {
     );
     session.reset();
 
-    // 2. OpenCC phrase disambiguation + TW variants
+    // 2. OpenCC phrase disambiguation + convert_opencc (voice output sync)
     if let Some(ref occ) = session.resources.opencc {
         println!("OpenCC S2T 头发发现: {}", occ.convert("头发发现", OpenCcMode::S2T));
         println!("OpenCC S2T 皇后后面: {}", occ.convert("皇后后面", OpenCcMode::S2T));
@@ -240,44 +1091,107 @@ fn cmd_smoke(assets_dir: &Path) {
         println!("OpenCC S2TWP 这里软件: {}", occ.convert("这里软件", OpenCcMode::S2TWP));
     }
 
-    // 3. Shuangpin (Xiaohe: ni hc -> 你好)
-    let mut sp_cfg = session.config.clone();
+    // 3. Regional auto-mount verification: Off vs S2TW vs S2TWP vs S2HK
+    let mut qw_cfg = EngineConfig::default();
+    qw_cfg.input_mode = InputMode::ChineseQwerty;
+    qw_cfg.opencc_mode = OpenCcMode::Off;
+    session.set_config(qw_cfg.clone());
+    let lese_off = query_top5(&mut session, "lese");
+    println!("QWERTY Off lese top5 (must NOT expose 垃圾): {:?}", lese_off);
+    assert!(
+        !lese_off.iter().any(|w| w == "垃圾"),
+        "Simplified mode must not expose TW reading lese -> 垃圾"
+    );
+
+    // Switch to S2TW -> tw_extra.ndict auto-mounts
+    qw_cfg.opencc_mode = OpenCcMode::S2TW;
+    session.set_config(qw_cfg.clone());
+    for (py, expect) in [
+        ("ruanti", "軟體"),
+        ("yingmu", "螢幕"),
+        ("lieyin", "列印"),
+        ("lese", "垃圾"),
+        ("youyouka", "悠遊卡"),
+        ("rengongzhihui", "人工智慧"),
+        ("zuoyexitong", "作業系統"),
+        ("suishendie", "隨身碟"),
+        ("huashu", "滑鼠"),
+        ("jiyiti", "記憶體"),
+        ("ziliaoku", "資料庫"),
+    ] {
+        let top5 = query_top5(&mut session, py);
+        println!("QWERTY S2TW {py} top5: {:?}", top5);
+        assert_eq!(
+            top5.first().map(|s| s.as_str()),
+            Some(expect),
+            "S2TW {py} expected top1={expect}, got {:?}",
+            top5
+        );
+    }
+    let voice_tw = session.convert_opencc("你好世界，今天测试离线语音软件");
+    println!("Voice convert_opencc S2TW: {voice_tw}");
+    assert_eq!(voice_tw, "你好世界，今天測試離線語音軟件");
+
+    qw_cfg.opencc_mode = OpenCcMode::S2TWP;
+    session.set_config(qw_cfg.clone());
+    let voice_twp = session.convert_opencc("这里软件和服务器");
+    println!("Voice convert_opencc S2TWP: {voice_twp}");
+    assert_eq!(voice_twp, "這裡軟體和伺服器");
+
+    // Switch to S2HK -> hk_extra.ndict auto-mounts
+    qw_cfg.opencc_mode = OpenCcMode::S2HK;
+    session.set_config(qw_cfg.clone());
+    for (py, expect) in [
+        ("badatong", "八達通"),
+        ("gangtie", "港鐵"),
+        ("chacanting", "茶餐廳"),
+        ("dishi", "的士"),
+        ("shenshuibu", "深水埗"),
+        ("wucun", "屋邨"),
+    ] {
+        let top5 = query_top5(&mut session, py);
+        println!("QWERTY S2HK {py} top5: {:?}", top5);
+        assert_eq!(
+            top5.first().map(|s| s.as_str()),
+            Some(expect),
+            "S2HK {py} expected top1={expect}, got {:?}",
+            top5
+        );
+    }
+    let voice_hk = session.convert_opencc("明天坐港铁去茶餐厅");
+    println!("Voice convert_opencc S2HK: {voice_hk}");
+    assert_eq!(voice_hk, "明天坐港鐵去茶餐廳");
+
+    // 4. Shuangpin (Xiaohe: ni hc -> 你好)
+    let mut sp_cfg = EngineConfig::default();
     sp_cfg.input_mode = InputMode::ChineseShuangpin;
     sp_cfg.shuangpin_scheme = ShuangpinScheme::Xiaohe;
     session.set_config(sp_cfg);
-    for ch in "nihc".chars() {
-        session.push_char(ch);
-    }
-    println!(
-        "Shuangpin(Xiaohe) nihc top5: {:?}",
-        session.candidates().iter().take(5).map(|c| &c.display).collect::<Vec<_>>()
-    );
-    session.reset();
+    println!("Shuangpin(Xiaohe) nihc top5: {:?}", query_top5(&mut session, "nihc"));
 
-    // 4. u-mode Chaizi (switch back to 26-key ChineseQwerty; uhuohuo -> 炏/焱)
-    let mut cz_cfg = session.config.clone();
+    // 5. Uncapped single-char yan -> 彦 + u-mode Chaizi
+    let mut cz_cfg = EngineConfig::default();
     cz_cfg.input_mode = InputMode::ChineseQwerty;
     session.set_config(cz_cfg);
-    for ch in "uhuohuo".chars() {
+    for ch in "yan".chars() {
         session.push_char(ch);
     }
+    let yan_pos = session.candidates().iter().position(|c| c.display == "彦");
     println!(
-        "Chaizi uhuohuo top5: {:?}",
-        session.candidates().iter().take(5).map(|c| &c.display).collect::<Vec<_>>()
+        "QWERTY yan total_cands={} 彦_rank={:?}",
+        session.candidates().len(),
+        yan_pos.map(|p| p + 1)
     );
+    assert!(yan_pos.is_some(), "QWERTY 'yan' must include '彦'");
     session.reset();
 
-    // 5. English 26-key completion
-    let mut en_cfg = session.config.clone();
+    println!("Chaizi uhuohuo top5: {:?}", query_top5(&mut session, "uhuohuo"));
+
+    // 6. English 26-key completion
+    let mut en_cfg = EngineConfig::default();
     en_cfg.input_mode = InputMode::EnglishQwerty;
     session.set_config(en_cfg);
-    for ch in "App".chars() {
-        session.push_char(ch);
-    }
-    println!(
-        "English App top5: {:?}",
-        session.candidates().iter().take(5).map(|c| &c.display).collect::<Vec<_>>()
-    );
+    println!("English App top5: {:?}", query_top5(&mut session, "App"));
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -419,7 +1333,6 @@ fn cmd_bench(assets_dir: &Path, tsv: &Path, mode: &str, extra_dict: Option<&Path
     let sent5_pct = sent5_hits as f64 * 100.0 / eval_count.max(1) as f64;
     let char_acc = (1.0 - total_ed as f64 / total_ref_chars.max(1) as f64) * 100.0;
 
-    // Read Linux VmRSS / RssAnon if available
     let rss_info = std::fs::read_to_string("/proc/self/status")
         .ok()
         .map(|s| {

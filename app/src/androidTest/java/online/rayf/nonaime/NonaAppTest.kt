@@ -1,150 +1,93 @@
 /*
  * SPDX-License-Identifier: LGPL-2.1-or-later
- * SPDX-FileCopyrightText: Copyright 2021-2023 Fcitx5 for Android Contributors
+ * SPDX-FileCopyrightText: Copyright 2021-2026 Nona IME Contributors
  */
 package online.rayf.nonaime
 
 import androidx.test.platform.app.InstrumentationRegistry
-import kotlinx.coroutines.MainScope
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.firstOrNull
-import kotlinx.coroutines.flow.launchIn
-import kotlinx.coroutines.flow.mapNotNull
-import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.coroutines.runBlocking
-import online.rayf.nonaime.core.Fcitx
-import online.rayf.nonaime.core.FcitxEvent
-import online.rayf.nonaime.core.RawConfig
-import org.junit.After
-import org.junit.AfterClass
-import org.junit.Assert
-import org.junit.Before
+import online.rayf.nonaime.engine.NonaEngineManager
+import online.rayf.nonaime.engine.NonaInputMode
+import online.rayf.nonaime.engine.OpenCcModeOption
+import online.rayf.nonaime.engine.ShuangpinSchemeOption
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
-import timber.log.Timber
 
 class NonaAppTest {
 
-    private companion object {
-
-        lateinit var fcitx: Fcitx
-        val fcitxEventChannel = Channel<FcitxEvent<*>>(capacity = Channel.CONFLATED)
-        val scope = MainScope()
-
+    companion object {
         @BeforeClass
         @JvmStatic
         fun setup() {
             val context = InstrumentationRegistry.getInstrumentation().targetContext
-            fcitx = Fcitx(context)
-
-            // forward to our channel for point to point consuming
-            fcitx.eventFlow
-                .onEach { fcitxEventChannel.send(it) }
-                .launchIn(scope)
-            fcitx.start()
-
-            // wait fcitx started
-            runBlocking {
-                receiveFirst<FcitxEvent.ReadyEvent>()
-                fcitx.setEnabledIme(arrayOf("pinyin"))
-                fcitx.setGlobalConfig(
-                    RawConfig(
-                        arrayOf(
-                            RawConfig(
-                                "Behavior", arrayOf(
-                                    RawConfig("ShowInputMethodInformation", false)
-                                )
-                            )
-                        )
-                    )
-                )
-            }
+            assertTrue(
+                "NonaEngineManager must initialize cleanly from APK mmap assets",
+                NonaEngineManager.ensureInitialized(context)
+            )
         }
-
-        @AfterClass
-        @JvmStatic
-        fun cleanup() {
-            fcitx.stop()
-        }
-
-        private suspend fun sendString(str: String) {
-            str.forEach { c ->
-                fcitx.sendKey(c)
-                delay(50)
-            }
-        }
-
-        private suspend inline fun <reified T : FcitxEvent<*>> receiveFirst(): T? =
-            fcitxEventChannel.receiveAsFlow().mapNotNull { it as? T }.firstOrNull()
-
-        private suspend fun receiveFirstCandidateList() =
-            receiveFirst<FcitxEvent.CandidateListEvent>()
-
-        private suspend fun receiveFirstCommitString() =
-            receiveFirst<FcitxEvent.CommitStringEvent>()
-
-        private suspend fun receiveFirstPreedit() = receiveFirst<FcitxEvent.ClientPreeditEvent>()
-
-        private suspend fun receiveFirstInputPanelAux() =
-            receiveFirst<FcitxEvent.InputPanelEvent>()
-
-    }
-
-    private var enabledIme: List<String> = listOf()
-
-    @Before
-    fun saveEnabledIME() = runBlocking {
-        enabledIme = fcitx.enabledIme().map { it.uniqueName }
-    }
-
-    @After
-    fun restoreEnabledIME() = runBlocking {
-        fcitx.setEnabledIme(enabledIme.toTypedArray())
     }
 
     @Test
-    fun testWbx(): Unit = runBlocking {
-        fcitx.setEnabledIme(arrayOf("wbx"))
-        sendString("wqvb")
-        val expected = "你好"
-        fcitx.select(0)
-        val commitString = receiveFirstCommitString()?.data
-        Timber.i("commitString is $commitString")
-        Assert.assertEquals(expected, commitString)
-        fcitx.reset()
+    fun testT9PinyinDecodeAndSelect() {
+        NonaEngineManager.updateConfig(
+            inputMode = NonaInputMode.T9,
+            openCcMode = OpenCcModeOption.Off,
+            enableLearning = false
+        )
+        NonaEngineManager.reset()
+        var snap = NonaEngineManager.reset()
+        for (ch in "64426") {
+            snap = NonaEngineManager.pushChar(ch)
+        }
+        assertTrue(snap.composing)
+        assertTrue(
+            "Expected 你好 in T9 64426 candidates, got ${snap.candidates.map { it.display }}",
+            snap.candidates.any { it.display == "你好" }
+        )
+        val idx = snap.candidates.indexOfFirst { it.display == "你好" }
+        val after = NonaEngineManager.selectCandidate(idx)
+        assertTrue(after.commitText.contains("你好"))
+        NonaEngineManager.reset()
     }
 
     @Test
-    fun testPinyin(): Unit = runBlocking {
-        fcitx.setEnabledIme(arrayOf("pinyin"))
-        sendString("nihaoshijie")
-        val expected = "你好世界"
-        fcitx.select(0)
-        val commitString = receiveFirstCommitString()?.data
-        Timber.i("commitString is $commitString")
-        Assert.assertEquals(expected, commitString)
-        fcitx.reset()
+    fun testQwertyPinyinSentence() {
+        NonaEngineManager.updateConfig(
+            inputMode = NonaInputMode.Qwerty,
+            openCcMode = OpenCcModeOption.Off,
+            enableLearning = false
+        )
+        NonaEngineManager.reset()
+        var snap = NonaEngineManager.reset()
+        for (ch in "nihaoshijie") {
+            snap = NonaEngineManager.pushChar(ch)
+        }
+        assertTrue(snap.composing)
+        assertTrue(
+            "Expected 你好世界 in QWERTY candidates, got ${snap.candidates.map { it.display }}",
+            snap.candidates.any { it.display == "你好世界" }
+        )
+        NonaEngineManager.reset()
     }
 
     @Test
-    fun testInputPanelStatus(): Unit = runBlocking {
-        fcitx.reset()
-        Timber.i("after first reset: ${fcitx.isEmpty()}")
-        Assert.assertEquals(true, fcitx.isEmpty())
-        fcitx.sendKey('a')
-        do {
-            val list = receiveFirstCandidateList()
-        } while (list!!.data.candidates.isNotEmpty())
-        Timber.i("after sending 'a': ${fcitx.isEmpty()}")
-        Assert.assertEquals(false, fcitx.isEmpty())
-        fcitx.reset()
-        do {
-            val list = receiveFirstCandidateList()
-        } while (list!!.data.candidates.isNotEmpty())
-        Timber.i("after second reset: ${fcitx.isEmpty()}")
-        Assert.assertEquals(true, fcitx.isEmpty())
+    fun testSogouShuangpinUmlautAndReset() {
+        NonaEngineManager.updateConfig(
+            inputMode = NonaInputMode.Shuangpin,
+            shuangpinScheme = ShuangpinSchemeOption.Sogou,
+            openCcMode = OpenCcModeOption.Off,
+            enableLearning = false
+        )
+        NonaEngineManager.reset()
+        NonaEngineManager.pushChar('n')
+        val snap = NonaEngineManager.pushChar('y')
+        assertTrue(snap.composing)
+        assertTrue(
+            "Expected 女 in Sogou Shuangpin 'ny' candidates, got ${snap.candidates.map { it.display }}",
+            snap.candidates.any { it.display == "女" }
+        )
+        val cleared = NonaEngineManager.reset()
+        assertFalse(cleared.composing)
     }
-
 }

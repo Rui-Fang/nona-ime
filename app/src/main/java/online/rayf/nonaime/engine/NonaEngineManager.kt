@@ -17,11 +17,15 @@ import java.util.zip.ZipInputStream
 
 object NonaEngineManager {
 
-    private const val SNAPSHOT_BUF_BYTES = 65536
+    private const val SNAPSHOT_BUF_BYTES = 131072
+    const val DEFAULT_STRIP_CANDS = 64
+    const val UNLIMITED_CANDS = 65535
+    private const val MAX_SINGLE_DICT_BYTES = 128L * 1024L * 1024L
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
 
     private val lock = Any()
     private var handle: Long = 0L
+    private var initializedUnlocked: Boolean = false
     private var appFilesDir: File? = null
     private val snapshotBuf: ByteBuffer =
         ByteBuffer.allocateDirect(SNAPSHOT_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN)
@@ -53,11 +57,20 @@ object NonaEngineManager {
     }
 
     fun ensureInitialized(context: Context): Boolean {
-        synchronized(lock) {
-            if (handle != 0L) return true
+        val unlocked = UserManagerCompat.isUserUnlocked(context)
+        val mountInfo: Triple<Long, Array<String>, Array<String>>? = synchronized(lock) {
+            if (handle != 0L) {
+                if (initializedUnlocked || !unlocked) {
+                    return true
+                }
+                // Transitioned from Direct Boot (in-memory) to unlocked credential-encrypted storage:
+                // drop temporary in-memory handle without compacting and reinitialize with real disk store.
+                NonaEngineBridge.nativeDestroy(handle, false)
+                handle = 0L
+                initializedUnlocked = false
+            }
             NonaEngineBridge.ensureLoaded()
             val t0 = System.nanoTime()
-            val unlocked = UserManagerCompat.isUserUnlocked(context)
             val userDirPath = if (unlocked) {
                 val filesDir = context.filesDir
                 appFilesDir = filesDir
@@ -72,6 +85,8 @@ object NonaEngineManager {
             val cz = openDetachedAssetFd(context, "nona/chaizi.ntab")
             val st = openDetachedAssetFd(context, "nona/stroke.ntab")
             val en = openDetachedAssetFd(context, "nona/en_words.ntab")
+            val tw = openDetachedAssetFd(context, "nona/tw_extra.ndict")
+            val hk = openDetachedAssetFd(context, "nona/hk_extra.ndict")
 
             handle = NonaEngineBridge.nativeCreateFromAssetFds(
                 bd.fd, bd.offset, bd.length,
@@ -80,18 +95,29 @@ object NonaEngineManager {
                 cz.fd, cz.offset, cz.length,
                 st.fd, st.offset, st.length,
                 en.fd, en.offset, en.length,
+                tw.fd, tw.offset, tw.length,
+                hk.fd, hk.offset, hk.length,
                 userDirPath
             )
             if (handle == 0L) {
                 Timber.e("Failed to initialize Nona Rust engine from APK asset FDs")
                 return false
             }
+            initializedUnlocked = unlocked
             applyCurrentConfigLocked()
-            remountExternalDictsLocked()
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
-            Timber.i("Nona Rust engine initialized via zero-copy APK mmap in %.2f ms", elapsedMs)
-            return true
+            Timber.i(
+                "Nona Rust engine initialized via zero-copy APK mmap in %.2f ms (unlocked=%s)",
+                elapsedMs,
+                unlocked
+            )
+            collectEnabledExternalDictsLocked(context)
         }
+        mountInfo?.let { (h, ids, paths) ->
+            val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
+            Timber.i("Mounted %d external .ndict slices", mounted)
+        }
+        return true
     }
 
     val isReady: Boolean
@@ -145,13 +171,13 @@ object NonaEngineManager {
         }
     }
 
-    fun pushChar(ch: Char, maxCands: Int = 48): EngineSnapshot =
+    fun pushChar(ch: Char, maxCands: Int = DEFAULT_STRIP_CANDS): EngineSnapshot =
         dispatchEvent(NonaEngineBridge.EVENT_PUSH_CHAR, ch.code.toLong(), 0L, maxCands)
 
-    fun backspace(maxCands: Int = 48): EngineSnapshot =
+    fun backspace(maxCands: Int = DEFAULT_STRIP_CANDS): EngineSnapshot =
         dispatchEvent(NonaEngineBridge.EVENT_BACKSPACE, 0L, 0L, maxCands)
 
-    fun selectCandidate(index: Int, maxCands: Int = 48): EngineSnapshot =
+    fun selectCandidate(index: Int, maxCands: Int = DEFAULT_STRIP_CANDS): EngineSnapshot =
         dispatchEvent(
             NonaEngineBridge.EVENT_SELECT_CANDIDATE,
             index.toLong(),
@@ -165,31 +191,42 @@ object NonaEngineManager {
     fun commitRawInput(): EngineSnapshot =
         dispatchEvent(NonaEngineBridge.EVENT_COMMIT_RAW, 0L, 0L, 16)
 
-    fun lockT9Syllable(expectedRevision: Long, opt: T9SyllableOption, maxCands: Int = 48): EngineSnapshot {
+    fun lockT9Syllable(expectedRevision: Long, opt: T9SyllableOption, maxCands: Int = DEFAULT_STRIP_CANDS): EngineSnapshot {
         val arg0 = ((opt.begin.toLong() and 0xFFFFL) shl 16) or (opt.end.toLong() and 0xFFFFL)
         val arg1 = ((expectedRevision and 0xFFFFFFFFFFFFL) shl 16) or (opt.sylId.toLong() and 0xFFFFL)
         return dispatchEvent(NonaEngineBridge.EVENT_LOCK_T9_SYLLABLE, arg0, arg1, maxCands)
     }
 
-    fun unlockLastT9Syllable(maxCands: Int = 48): EngineSnapshot =
+    fun unlockLastT9Syllable(maxCands: Int = DEFAULT_STRIP_CANDS): EngineSnapshot =
         dispatchEvent(NonaEngineBridge.EVENT_UNLOCK_LAST_T9, 0L, 0L, maxCands)
 
-    fun pushStrokeFilter(digitChar: Char, maxCands: Int = 120): EngineSnapshot =
+    fun pushStrokeFilter(digitChar: Char, maxCands: Int = UNLIMITED_CANDS): EngineSnapshot =
         dispatchEvent(NonaEngineBridge.EVENT_PUSH_STROKE, digitChar.code.toLong(), 0L, maxCands)
 
-    fun clearStrokeFilter(maxCands: Int = 120): EngineSnapshot =
+    fun clearStrokeFilter(maxCands: Int = UNLIMITED_CANDS): EngineSnapshot =
         dispatchEvent(NonaEngineBridge.EVENT_CLEAR_STROKE, 0L, 0L, maxCands)
 
-    fun refreshSnapshot(maxCands: Int = 120): EngineSnapshot =
+    fun refreshSnapshot(maxCands: Int = UNLIMITED_CANDS): EngineSnapshot =
         dispatchEvent(NonaEngineBridge.EVENT_REFRESH, 0L, 0L, maxCands)
 
-    fun forgetCandidate(index: Int, maxCands: Int = 48): EngineSnapshot =
+    fun forgetCandidate(index: Int, maxCands: Int = DEFAULT_STRIP_CANDS): EngineSnapshot =
         dispatchEvent(NonaEngineBridge.EVENT_FORGET_CANDIDATE, index.toLong(), 0L, maxCands)
 
     fun setSurroundingContext(textBefore: String) {
         synchronized(lock) {
             if (handle == 0L) return
             NonaEngineBridge.nativeSetSurroundingContext(handle, textBefore)
+        }
+    }
+
+    /**
+     * Converts text (such as offline ASR partial/final output) using the engine's active
+     * OpenCC Simplified/Traditional mode and regional variant (`S2T`, `S2TW`, `S2TWP`, `S2HK`, `T2S`, `Off`).
+     */
+    fun convertOpenCc(text: String): String {
+        if (text.isEmpty() || currentOpenCcMode == OpenCcModeOption.Off) return text
+        return synchronized(lock) {
+            if (handle == 0L) text else NonaEngineBridge.nativeConvertOpenCc(handle, text) ?: text
         }
     }
 
@@ -200,13 +237,28 @@ object NonaEngineManager {
         }
     }
 
-    fun shutdown() {
+    fun shutdown(flush: Boolean = true) {
         synchronized(lock) {
             if (handle != 0L) {
-                NonaEngineBridge.nativeDestroy(handle)
+                NonaEngineBridge.nativeDestroy(handle, flush)
                 handle = 0L
+                initializedUnlocked = false
             }
         }
+    }
+
+    /** Reload from disk after restoring a backup without flushing stale in-memory UserStore over restored files. */
+    fun reloadFromDisk(context: Context): Boolean {
+        shutdown(flush = false)
+        return ensureInitialized(context)
+    }
+
+    /** Run an export block while holding engine lock after flushing WAL to snapshot. */
+    fun <T> withFlushedUserStore(block: () -> T): T = synchronized(lock) {
+        if (handle != 0L) {
+            NonaEngineBridge.nativeFlushUserStore(handle)
+        }
+        block()
     }
 
     fun getUserDictSnapshot(): UserDictSnapshot {
@@ -283,6 +335,41 @@ object NonaEngineManager {
         NonaEngineBridge.nativeUserDictOp(handle, NonaEngineBridge.USER_OP_CLEAR_HISTORY, "", "", 0L) > 0
     }
 
+    internal fun escapeTsvField(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    internal fun unescapeTsvField(escaped: String): String {
+        val sb = StringBuilder(escaped.length)
+        var i = 0
+        while (i < escaped.length) {
+            val ch = escaped[i]
+            if (ch == '\\' && i + 1 < escaped.length) {
+                when (val next = escaped[i + 1]) {
+                    'n' -> { sb.append('\n'); i += 2 }
+                    'r' -> { sb.append('\r'); i += 2 }
+                    't' -> { sb.append('\t'); i += 2 }
+                    '\\' -> { sb.append('\\'); i += 2 }
+                    else -> { sb.append('\\').append(next); i += 2 }
+                }
+            } else {
+                sb.append(ch)
+                i += 1
+            }
+        }
+        return sb.toString()
+    }
+
     fun getCustomPhrases(): List<CustomPhraseItem> {
         val raw = synchronized(lock) {
             if (handle == 0L) return emptyList()
@@ -297,7 +384,7 @@ object NonaEngineManager {
                     key = cols[0],
                     order = cols[1].toIntOrNull() ?: 1,
                     enabled = cols[2] != "0",
-                    value = cols[3].replace("\\n", "\n")
+                    value = unescapeTsvField(cols[3])
                 )
             }
             .toList()
@@ -306,8 +393,10 @@ object NonaEngineManager {
     fun setCustomPhrases(items: List<CustomPhraseItem>): Boolean {
         val sb = StringBuilder()
         for (item in items) {
-            val cleanVal = item.value.replace("\n", "\\n").replace('\t', ' ')
-            sb.append(item.key).append('\t')
+            val cleanKey = item.key.filter { !it.isWhitespace() && it != '\t' && it != '\n' && it != '\r' }
+            if (cleanKey.isEmpty() || item.value.isEmpty()) continue
+            val cleanVal = escapeTsvField(item.value)
+            sb.append(cleanKey).append('\t')
                 .append(item.order).append('\t')
                 .append(if (item.enabled) '1' else '0').append('\t')
                 .append(cleanVal).append('\n')
@@ -331,7 +420,11 @@ object NonaEngineManager {
 
     private fun manifestFile(context: Context? = null): File = File(dictsDir(context), "dicts.json")
 
-    fun listExternalDicts(context: Context? = null): List<ExternalDictMeta> {
+    fun listExternalDicts(context: Context? = null): List<ExternalDictMeta> = synchronized(lock) {
+        listExternalDictsLocked(context)
+    }
+
+    private fun listExternalDictsLocked(context: Context? = null): List<ExternalDictMeta> {
         val mf = manifestFile(context)
         if (!mf.exists()) return emptyList()
         return runCatching {
@@ -339,30 +432,57 @@ object NonaEngineManager {
         }.getOrElse { emptyList() }
     }
 
-    private fun saveExternalDictsManifest(list: List<ExternalDictMeta>, context: Context? = null) {
+    private fun saveExternalDictsManifestLocked(list: List<ExternalDictMeta>, context: Context? = null) {
         val mf = manifestFile(context)
         val tmp = File(mf.parentFile, "dicts.json.tmp")
         tmp.writeText(json.encodeToString(list))
-        tmp.renameTo(mf)
+        if (!tmp.renameTo(mf)) {
+            tmp.copyTo(mf, overwrite = true)
+            tmp.delete()
+        }
     }
 
     fun setExternalDictEnabled(context: Context, id: String, enabled: Boolean) {
-        synchronized(lock) {
-            val updated = listExternalDicts(context).map {
+        val mountInfo = synchronized(lock) {
+            val updated = listExternalDictsLocked(context).map {
                 if (it.id == id) it.copy(enabled = enabled) else it
             }
-            saveExternalDictsManifest(updated, context)
-            remountExternalDictsLocked()
+            saveExternalDictsManifestLocked(updated, context)
+            collectEnabledExternalDictsLocked(context)
+        }
+        mountInfo?.let { (h, ids, paths) ->
+            val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
+            Timber.i("Mounted %d external .ndict slices", mounted)
         }
     }
 
     fun deleteExternalDict(context: Context, id: String) {
-        synchronized(lock) {
-            val current = listExternalDicts(context)
+        val mountInfo = synchronized(lock) {
+            val current = listExternalDictsLocked(context)
             val victim = current.find { it.id == id }
             if (victim != null) File(dictsDir(context), victim.fileName).delete()
-            saveExternalDictsManifest(current.filterNot { it.id == id }, context)
-            remountExternalDictsLocked()
+            saveExternalDictsManifestLocked(current.filterNot { it.id == id }, context)
+            collectEnabledExternalDictsLocked(context)
+        }
+        mountInfo?.let { (h, ids, paths) ->
+            val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
+            Timber.i("Mounted %d external .ndict slices", mounted)
+        }
+    }
+
+    private fun copyStreamBounded(src: InputStream, dest: File, maxBytes: Long) {
+        var total = 0L
+        val buf = ByteArray(16 * 1024)
+        dest.outputStream().use { out ->
+            while (true) {
+                val n = src.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("Dictionary file exceeds ${maxBytes / (1024 * 1024)} MB limit")
+                }
+                out.write(buf, 0, n)
+            }
         }
     }
 
@@ -378,15 +498,20 @@ object NonaEngineManager {
         val outFileName = "$id.ndict"
         val outFile = File(dir, outFileName)
         val entryCount: Int
+        val currentHandle = synchronized(lock) { handle }
 
         if (lower.endsWith(".ndict")) {
-            outFile.outputStream().use { inputStream.copyTo(it) }
-            val inspected = NonaEngineBridge.nativeInspectNdict(outFile.absolutePath)
-            if (inspected < 0) {
+            try {
+                copyStreamBounded(inputStream, outFile, MAX_SINGLE_DICT_BYTES)
+                val inspected = NonaEngineBridge.nativeInspectNdict(outFile.absolutePath)
+                if (inspected < 0) {
+                    throw IllegalArgumentException("Invalid or corrupted .ndict dictionary: $displayName")
+                }
+                entryCount = inspected
+            } catch (t: Throwable) {
                 outFile.delete()
-                throw IllegalArgumentException("Invalid or corrupted .ndict dictionary: $displayName")
+                throw t
             }
-            entryCount = inspected
         } else {
             val tmpDir = File(context.cacheDir, "nona_import_$id").apply { mkdirs() }
             try {
@@ -401,10 +526,11 @@ object NonaEngineManager {
                 } else {
                     val safeName = displayName.substringAfterLast('/').substringAfterLast('\\')
                         .ifBlank { "dict.txt" }
-                    File(tmpDir, safeName).also { f -> f.outputStream().use { inputStream.copyTo(it) } }
+                    File(tmpDir, safeName).also { f -> copyStreamBounded(inputStream, f, MAX_SINGLE_DICT_BYTES) }
                 }
-                entryCount = NonaEngineBridge.nativeCompileDict(compileInput.absolutePath, outFile.absolutePath)
+                entryCount = NonaEngineBridge.nativeCompileDict(currentHandle, compileInput.absolutePath, outFile.absolutePath)
                 if (entryCount <= 0 || !outFile.exists()) {
+                    outFile.delete()
                     throw IllegalStateException("Failed to compile dictionary: $displayName")
                 }
             } finally {
@@ -430,10 +556,14 @@ object NonaEngineManager {
             entryCount = entryCount,
             sizeBytes = outFile.length()
         )
-        synchronized(lock) {
-            val updated = listExternalDicts(context) + meta
-            saveExternalDictsManifest(updated, context)
-            remountExternalDictsLocked()
+        val mountInfo = synchronized(lock) {
+            val updated = listExternalDictsLocked(context) + meta
+            saveExternalDictsManifestLocked(updated, context)
+            collectEnabledExternalDictsLocked(context)
+        }
+        mountInfo?.let { (h, ids, paths) ->
+            val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
+            Timber.i("Mounted %d external .ndict slices", mounted)
         }
         meta
     }
@@ -452,13 +582,12 @@ object NonaEngineManager {
         }
     }.getOrDefault(false)
 
-    private fun remountExternalDictsLocked() {
-        if (handle == 0L || appFilesDir == null) return
-        val dir = dictsDir()
-        val enabled = listExternalDicts().filter { it.enabled && File(dir, it.fileName).exists() }
+    private fun collectEnabledExternalDictsLocked(context: Context? = null): Triple<Long, Array<String>, Array<String>>? {
+        if (handle == 0L || (appFilesDir == null && context == null)) return null
+        val dir = dictsDir(context)
+        val enabled = listExternalDictsLocked(context).filter { it.enabled && File(dir, it.fileName).exists() }
         val ids = enabled.map { it.id }.toTypedArray()
         val paths = enabled.map { File(dir, it.fileName).absolutePath }.toTypedArray()
-        val mounted = NonaEngineBridge.nativeMountExtraDicts(handle, ids, paths)
-        Timber.i("Mounted %d external .ndict slices", mounted)
+        return Triple(handle, ids, paths)
     }
 }

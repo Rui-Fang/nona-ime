@@ -109,6 +109,10 @@ impl Default for EngineConfig {
 /// Shared read-only mmap resources mounted into the engine.
 pub struct EngineResources {
     pub base_dict: Arc<NdictView>,
+    /// Optional Taiwan regional overlay `.ndict` (auto-mounted in `OpenCcMode::S2TW` / `S2TWP`).
+    pub tw_dict: Option<Arc<NdictView>>,
+    /// Optional Hong Kong regional overlay `.ndict` (auto-mounted in `OpenCcMode::S2HK`).
+    pub hk_dict: Option<Arc<NdictView>>,
     pub extra_dicts: Vec<(String, Arc<NdictView>, bool)>, // (id, view, enabled)
     pub lm: Arc<NlmView>,
     pub opencc: Option<Arc<OpenCcTable>>,
@@ -118,9 +122,22 @@ pub struct EngineResources {
 }
 
 impl EngineResources {
-    pub fn active_dicts(&self) -> Vec<&NdictView> {
-        let mut v = Vec::with_capacity(1 + self.extra_dicts.len());
+    pub fn active_dicts_for(&self, opencc_mode: OpenCcMode) -> Vec<&NdictView> {
+        let mut v = Vec::with_capacity(2 + self.extra_dicts.len());
         v.push(self.base_dict.as_ref());
+        match opencc_mode {
+            OpenCcMode::S2TW | OpenCcMode::S2TWP => {
+                if let Some(ref tw) = self.tw_dict {
+                    v.push(tw.as_ref());
+                }
+            }
+            OpenCcMode::S2HK => {
+                if let Some(ref hk) = self.hk_dict {
+                    v.push(hk.as_ref());
+                }
+            }
+            _ => {}
+        }
         for (_, d, enabled) in &self.extra_dicts {
             if *enabled {
                 v.push(d.as_ref());
@@ -217,13 +234,14 @@ impl NonaSession {
         let mode_changed = cfg.input_mode != self.config.input_mode
             || cfg.shuangpin_scheme != self.config.shuangpin_scheme;
         let fuzzy_changed = cfg.fuzzy != self.config.fuzzy;
+        let opencc_changed = cfg.opencc_mode != self.config.opencc_mode;
         let had_predictions = !self.is_composing() && !self.candidates.is_empty();
         self.config = cfg;
         if mode_changed {
             self.reset();
         } else if self.is_composing() {
-            if fuzzy_changed && !self.decoder.input().is_empty() {
-                let dicts = self.resources.active_dicts();
+            if (fuzzy_changed || opencc_changed) && !self.decoder.input().is_empty() {
+                let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
                 let mut dcfg = self.config.decode;
                 dcfg.fuzzy = self.config.fuzzy;
                 self.decoder.rebuild_all(&dicts, &self.resources.lm, &self.user, &dcfg);
@@ -333,7 +351,7 @@ impl NonaSession {
         let rem = self.full_input.get(frontier..).unwrap_or("").to_string();
         let (bos, prev_w) = self.prefix_lm_state_and_prev();
         let dmode = decoder_mode_for(&self.config);
-        let dicts = self.resources.active_dicts();
+        let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
         let mut dcfg = self.config.decode;
         dcfg.fuzzy = self.config.fuzzy;
         self.decoder.reset_with_input(
@@ -357,8 +375,10 @@ impl NonaSession {
         // 1. English 26-key mode
         if self.config.input_mode == InputMode::EnglishQwerty {
             if ch.is_ascii_alphabetic() || ch == '\'' {
-                self.raw_buffer.push(ch);
-                self.refresh_english_outputs();
+                if self.raw_buffer.len() < 96 {
+                    self.raw_buffer.push(ch);
+                    self.refresh_english_outputs();
+                }
             } else {
                 // Commit pending English word + punctuation directly
                 let mut out = std::mem::take(&mut self.raw_buffer);
@@ -372,13 +392,13 @@ impl NonaSession {
 
         // 2. `u`-mode Chaizi radical lookup (strictly 26-key Full Pinyin only; never hijack Shuangpin `sh-`/`zh-`!)
         if self.config.input_mode == InputMode::ChineseQwerty {
-            if self.decoder.input().is_empty() && self.raw_buffer.is_empty() && ch == 'u' {
+            if self.decoder.input().is_empty() && self.raw_buffer.is_empty() && ch.eq_ignore_ascii_case(&'u') {
                 self.raw_buffer.push('u');
                 self.refresh_chaizi_outputs();
                 return;
             }
             if self.raw_buffer.starts_with('u') {
-                if ch.is_ascii_alphabetic() {
+                if ch.is_ascii_alphabetic() && self.raw_buffer.len() < 96 {
                     self.raw_buffer.push(ch.to_ascii_lowercase());
                     self.refresh_chaizi_outputs();
                 }
@@ -421,7 +441,7 @@ impl NonaSession {
             return;
         }
         self.full_input.push(norm_ch);
-        let dicts = self.resources.active_dicts();
+        let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
         let mut dcfg = self.config.decode;
         dcfg.fuzzy = self.config.fuzzy;
         self.decoder
@@ -433,7 +453,7 @@ impl NonaSession {
     pub fn backspace(&mut self) -> bool {
         if !self.stroke_filter.is_empty() {
             self.stroke_filter.pop();
-            self.refresh_outputs();
+            self.refresh_current_outputs();
             return true;
         }
         if !self.raw_buffer.is_empty() {
@@ -462,7 +482,7 @@ impl NonaSession {
 
         if dec_len > 0 {
             self.full_input.pop();
-            let dicts = self.resources.active_dicts();
+            let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
             let mut dcfg = self.config.decode;
             dcfg.fuzzy = self.config.fuzzy;
             let ok = self
@@ -501,13 +521,25 @@ impl NonaSession {
     pub fn push_stroke_filter(&mut self, stroke_digit: u8) {
         if (b'1'..=b'5').contains(&stroke_digit) && self.stroke_filter.len() < 12 {
             self.stroke_filter.push(stroke_digit);
-            self.refresh_outputs();
+            self.refresh_current_outputs();
         }
     }
 
     pub fn clear_stroke_filter(&mut self) {
         if !self.stroke_filter.is_empty() {
             self.stroke_filter.clear();
+            self.refresh_current_outputs();
+        }
+    }
+
+    fn refresh_current_outputs(&mut self) {
+        if !self.raw_buffer.is_empty() {
+            if self.config.input_mode == InputMode::EnglishQwerty {
+                self.refresh_english_outputs();
+            } else {
+                self.refresh_chaizi_outputs();
+            }
+        } else {
             self.refresh_outputs();
         }
     }
@@ -516,7 +548,7 @@ impl NonaSession {
         if expected_rev != 0 && expected_rev != self.revision {
             return false;
         }
-        let dicts = self.resources.active_dicts();
+        let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
         let mut dcfg = self.config.decode;
         dcfg.fuzzy = self.config.fuzzy;
         let ok = self.decoder.add_lock(
@@ -538,7 +570,7 @@ impl NonaSession {
     }
 
     pub fn unlock_last_t9_syllable(&mut self) -> bool {
-        let dicts = self.resources.active_dicts();
+        let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
         let mut dcfg = self.config.decode;
         dcfg.fuzzy = self.config.fuzzy;
         let ok = self
@@ -570,13 +602,7 @@ impl NonaSession {
                 if item.source == CandidateSource::Prediction && self.config.enable_learning {
                     if let Some(prev) = self.surrounding_word.clone() {
                         if !prev.is_empty() && !item.raw_simplified.is_empty() {
-                            self.user.learn_sentence(
-                                &[
-                                    (prev, String::new(), false),
-                                    (item.raw_simplified.clone(), String::new(), false),
-                                ],
-                                now_ms,
-                            );
+                            self.user.learn_bigram(&prev, &item.raw_simplified, now_ms);
                         }
                     }
                 }
@@ -648,6 +674,13 @@ impl NonaSession {
 
             let display = self.apply_opencc(&full_raw);
             if self.config.enable_learning {
+                if let (Some(prev), Some((first_w, _, _))) =
+                    (self.surrounding_word.clone(), learn_segs.first())
+                {
+                    if !prev.is_empty() && !first_w.is_empty() {
+                        self.user.learn_bigram(&prev, first_w, now_ms);
+                    }
+                }
                 self.user.learn_sentence(&learn_segs, now_ms);
                 // Coin manually assembled multi-part phrases (2..=8 chars) into UserDict
                 let char_cnt = full_raw.chars().count();
@@ -738,13 +771,13 @@ impl NonaSession {
         if changed {
             self.revision = self.revision.wrapping_add(1);
             if !self.decoder.input().is_empty() {
-                let dicts = self.resources.active_dicts();
+                let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
                 let mut dcfg = self.config.decode;
                 dcfg.fuzzy = self.config.fuzzy;
                 self.decoder.rebuild_all(&dicts, &self.resources.lm, &self.user, &dcfg);
                 self.refresh_outputs();
             } else if self.is_composing() {
-                self.refresh_outputs();
+                self.refresh_current_outputs();
             } else if self.config.enable_prediction {
                 self.populate_predictions();
             }
@@ -768,6 +801,11 @@ impl NonaSession {
         self.reset();
         self.pending_commit = Some(raw.clone());
         Some(raw)
+    }
+
+    /// Convert arbitrary text (e.g., offline voice recognition output) using the active OpenCC mode.
+    pub fn convert_opencc(&self, s: &str) -> String {
+        self.apply_opencc(s)
     }
 
     fn apply_opencc(&self, s: &str) -> String {
@@ -795,6 +833,17 @@ impl NonaSession {
         if let Some(ref cz) = self.resources.chaizi {
             for (word, code) in cz.lookup(query, 40) {
                 let display = self.apply_opencc(word);
+                if !self.stroke_filter.is_empty() {
+                    let Some(ref st) = self.resources.stroke else { continue };
+                    let mut chars = display.chars();
+                    let matches = match (chars.next(), chars.next()) {
+                        (Some(ch), None) => st.matches_prefix(ch, &self.stroke_filter),
+                        _ => false,
+                    };
+                    if !matches {
+                        continue;
+                    }
+                }
                 self.candidates.push(CandidateItem {
                     display,
                     raw_simplified: word.to_string(),
@@ -928,8 +977,11 @@ impl NonaSession {
         }
         let has_committed_prefix = !self.committed_prefix.is_empty();
 
-        let nbest = self.decoder.nbest_sentences(&self.resources.lm, self.config.decode.nbest);
+        let nbest = self
+            .decoder
+            .nbest_sentences(&self.resources.lm, &self.user, self.config.decode.nbest);
         let mut seen: FxHashSet<String> = FxHashSet::default();
+        let mut seen_display: FxHashSet<String> = FxHashSet::default();
 
         // 1. Build preedit spans (committed prefix + locked syllables + best-path pinyin segments)
         for (w, _, _) in &self.committed_prefix {
@@ -964,7 +1016,18 @@ impl NonaSession {
                     // In QWERTY mode, show the user's exact typed slice so fuzzy matches (`zong`->`zhong`)
                     // stay as `zong` rather than truncating `"zhong"` to `"zhon"`.
                     let display = if is_shuangpin {
-                        raw_py
+                        if consumed == 1 {
+                            let init = syl.initial().as_str();
+                            if !init.is_empty() {
+                                init.to_string()
+                            } else if next_byte > cur_byte {
+                                input[cur_byte..next_byte].to_string()
+                            } else {
+                                raw_py
+                            }
+                        } else {
+                            raw_py
+                        }
                     } else if is_qwerty && next_byte > cur_byte {
                         input[cur_byte..next_byte].to_string()
                     } else {
@@ -1009,8 +1072,8 @@ impl NonaSession {
                     .collect()
             };
             for cp in custom_hits {
-                if seen.insert(cp.value.clone()) {
-                    let display = self.apply_opencc(&cp.value);
+                let display = self.apply_opencc(&cp.value);
+                if seen.insert(cp.value.clone()) && seen_display.insert(display.clone()) {
                     self.candidates.push(CandidateItem {
                         display,
                         raw_simplified: cp.value,
@@ -1027,33 +1090,40 @@ impl NonaSession {
 
         // 3. Full N-best sentence candidates over the remaining unselected input
         for path in &nbest {
-            if !path.sentence.is_empty() && seen.insert(path.sentence.clone()) {
-                let mut rem_syls = SmallVec::new();
-                for seg in &path.segments {
-                    rem_syls.extend_from_slice(&seg.syllables);
-                }
-                let is_user = path.segments.len() == 1 && path.segments[0].is_user_word;
+            if !path.sentence.is_empty() {
                 let display = self.apply_opencc(&path.sentence);
-                self.candidates.push(CandidateItem {
-                    display,
-                    raw_simplified: path.sentence.clone(),
-                    comment: String::new(),
-                    source: CandidateSource::Sentence,
-                    consume_end: path.end_col,
-                    syllables: rem_syls,
-                    is_user_word: is_user,
-                    segments: path.segments.clone(),
-                });
+                if seen.insert(path.sentence.clone()) && seen_display.insert(display.clone()) {
+                    let mut rem_syls = SmallVec::new();
+                    for seg in &path.segments {
+                        rem_syls.extend_from_slice(&seg.syllables);
+                    }
+                    let is_user = path.segments.len() == 1 && path.segments[0].is_user_word;
+                    self.candidates.push(CandidateItem {
+                        display,
+                        raw_simplified: path.sentence.clone(),
+                        comment: String::new(),
+                        source: CandidateSource::Sentence,
+                        consume_end: path.end_col,
+                        syllables: rem_syls,
+                        is_user_word: is_user,
+                        segments: path.segments.clone(),
+                    });
+                }
             }
         }
 
-        // 4. Prefix words & single characters from decoder start (0)
-        let prefix_cands = self
-            .decoder
-            .prefix_candidates_from(0, &self.resources.lm, 120);
+        // 4. Prefix words & ALL single characters from decoder start (0) without frame_size truncation
+        let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
+        let prefix_cands = self.decoder.prefix_candidates_from(
+            0,
+            &dicts,
+            &self.resources.lm,
+            &self.user,
+            usize::MAX,
+        );
         for (word, end_pos, _, syls, is_user) in prefix_cands {
-            if seen.insert(word.clone()) {
-                let display = self.apply_opencc(&word);
+            let display = self.apply_opencc(&word);
+            if seen.insert(word.clone()) && seen_display.insert(display.clone()) {
                 self.candidates.push(CandidateItem {
                     display,
                     raw_simplified: word,
@@ -1199,4 +1269,153 @@ fn is_predictable_word(s: &str) -> bool {
         && s != "</s>"
         && s != "<unk>"
         && s.chars().any(|c| is_cjk(c) || c.is_ascii_alphanumeric())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nona_dict::{compile_entries_to_bytes, DictEntryInput};
+    use nona_lm::{compile_arpa_to_bytes, ArpaCompileOptions};
+    use nona_pinyin::syllable::encode_pinyin_sequence;
+
+    fn make_mini_resources() -> EngineResources {
+        let base_entries = vec![
+            DictEntryInput {
+                word: "乐".into(),
+                syllables: encode_pinyin_sequence("le").unwrap(),
+                log10_prob: 0.0,
+            },
+            DictEntryInput {
+                word: "色".into(),
+                syllables: encode_pinyin_sequence("se").unwrap(),
+                log10_prob: 0.0,
+            },
+            DictEntryInput {
+                word: "巴".into(),
+                syllables: encode_pinyin_sequence("ba").unwrap(),
+                log10_prob: 0.0,
+            },
+            DictEntryInput {
+                word: "达".into(),
+                syllables: encode_pinyin_sequence("da").unwrap(),
+                log10_prob: 0.0,
+            },
+            DictEntryInput {
+                word: "通".into(),
+                syllables: encode_pinyin_sequence("tong").unwrap(),
+                log10_prob: 0.0,
+            },
+            DictEntryInput {
+                word: "乐色".into(),
+                syllables: encode_pinyin_sequence("le'se").unwrap(),
+                log10_prob: 0.0,
+            },
+            DictEntryInput {
+                word: "软体".into(),
+                syllables: encode_pinyin_sequence("ruan'ti").unwrap(),
+                log10_prob: 0.0,
+            },
+            DictEntryInput {
+                word: "软件".into(),
+                syllables: encode_pinyin_sequence("ruan'jian").unwrap(),
+                log10_prob: 0.0,
+            },
+            DictEntryInput {
+                word: "巴达通".into(),
+                syllables: encode_pinyin_sequence("ba'da'tong").unwrap(),
+                log10_prob: 0.0,
+            },
+        ];
+        let tw_entries = vec![
+            DictEntryInput {
+                word: "垃圾".into(),
+                syllables: encode_pinyin_sequence("le'se").unwrap(),
+                log10_prob: 2.8,
+            },
+            DictEntryInput {
+                word: "软体".into(),
+                syllables: encode_pinyin_sequence("ruan'ti").unwrap(),
+                log10_prob: 2.4,
+            },
+        ];
+        let hk_entries = vec![DictEntryInput {
+            word: "八达通".into(),
+            syllables: encode_pinyin_sequence("ba'da'tong").unwrap(),
+            log10_prob: 2.8,
+        }];
+        let base_dict = Arc::new(NdictView::from_bytes(compile_entries_to_bytes(&base_entries).unwrap()).unwrap());
+        let tw_dict = Some(Arc::new(NdictView::from_bytes(compile_entries_to_bytes(&tw_entries).unwrap()).unwrap()));
+        let hk_dict = Some(Arc::new(NdictView::from_bytes(compile_entries_to_bytes(&hk_entries).unwrap()).unwrap()));
+
+        let arpa = "\
+\\data\\
+ngram 1=7
+ngram 2=0
+ngram 3=0
+
+\\1-grams:
+-6.0\t<unk>\t0
+-1.0\t<s>\t0
+-1.5\t</s>\t0
+-4.0\t乐色\t0
+-3.0\t垃圾\t0
+-5.5\t软体\t0
+-4.5\t巴达通\t0
+
+\\end\\
+";
+        let tmp = std::env::temp_dir().join("nona_engine_regional_test.arpa");
+        std::fs::write(&tmp, arpa).unwrap();
+        let lm_bytes = compile_arpa_to_bytes(&tmp, &ArpaCompileOptions::default()).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let lm = Arc::new(NlmView::from_bytes(lm_bytes).unwrap());
+
+        EngineResources {
+            base_dict,
+            tw_dict,
+            hk_dict,
+            extra_dicts: Vec::new(),
+            lm,
+            opencc: None,
+            chaizi: None,
+            stroke: None,
+            english: None,
+        }
+    }
+
+    #[test]
+    fn test_regional_dict_auto_mount_isolation() {
+        let res = make_mini_resources();
+        let mut cfg = EngineConfig::default();
+        cfg.input_mode = InputMode::ChineseQwerty;
+        cfg.opencc_mode = OpenCcMode::Off;
+        let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg.clone());
+
+        // Simplified Off: TW reading `lese -> 垃圾` must NOT appear; HK `badatong -> 八达通` must NOT appear
+        for ch in "lese".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("乐色"));
+        assert!(!session.candidates().iter().any(|c| c.display == "垃圾"));
+
+        // Switch mid-composing to S2TW -> rebuilds decoder & mounts tw_dict immediately
+        cfg.opencc_mode = OpenCcMode::S2TW;
+        session.set_config(cfg.clone());
+        assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("垃圾"));
+
+        // Switch to S2HK -> unmounts tw_dict and mounts hk_dict
+        cfg.opencc_mode = OpenCcMode::S2HK;
+        session.set_config(cfg.clone());
+        assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("乐色"));
+        session.reset();
+        for ch in "badatong".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("八达通"));
+
+        // Switch back to Off -> unmounts hk_dict
+        cfg.opencc_mode = OpenCcMode::Off;
+        session.set_config(cfg);
+        assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("巴达通"));
+    }
 }

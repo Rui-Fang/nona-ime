@@ -1,0 +1,11 @@
+{
+    "uniqueId": "iDvel/rime-ice",
+    "artifactVersion": "a324536",
+    "description": "Modern Chinese Pinyin dictionary (8105, base, ext, others, 41448) calibrated and compiled into base.ndict and base.nlm",
+    "name": "rime-ice (雾凇拼音)",
+    "website": "https://github.com/iDvel/rime-ice",
+    "tag": "native",
+    "licenses": [
+        "GPL-3.0-or-later"
+    ]
+}

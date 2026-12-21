@@ -1,9 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <item name="settings_card_has_divider_tag" type="id" />
-    <item name="user_dict_view_pager" type="id" />
-    <item name="user_dict_search_learned" type="id" />
-    <item name="user_dict_search_phrases" type="id" />
-    <item name="action_clear_learning_history" type="id" />
     <item name="m3_segmented_position_tag" type="id" />
+    <item name="user_dict_search_input" type="id" />
+    <item name="theme_view_pager" type="id" />
 </resources>

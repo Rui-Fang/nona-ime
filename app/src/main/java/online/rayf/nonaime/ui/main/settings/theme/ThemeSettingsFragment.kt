@@ -49,6 +49,7 @@ class ThemeSettingsFragment : SettingsScreenFragment() {
                     }
                     result.onSuccess { importedName ->
                         ThemeManager.prefs.customFontName.setValue(importedName)
+                        ThemeManager.notifyFontChanged()
                         if (isAdded) refreshScreen()
                     }.onFailure {
                         ctx.toast(R.string.custom_keyboard_font_invalid)
@@ -87,6 +88,7 @@ class ThemeSettingsFragment : SettingsScreenFragment() {
                     1 -> {
                         FontManager.clearCustomFont()
                         ThemeManager.prefs.customFontName.setValue("")
+                        ThemeManager.notifyFontChanged()
                         refreshScreen()
                     }
                 }

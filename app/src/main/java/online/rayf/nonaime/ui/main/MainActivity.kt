@@ -20,6 +20,7 @@ import androidx.core.view.updateLayoutParams
 import androidx.core.view.updatePadding
 import androidx.navigation.NavController
 import androidx.navigation.fragment.NavHostFragment
+import androidx.navigation.navOptions
 import androidx.navigation.ui.AppBarConfiguration
 import androidx.navigation.ui.setupWithNavController
 import online.rayf.nonaime.R
@@ -79,17 +80,30 @@ class MainActivity : AppCompatActivity() {
             if (!it) binding.appBar.setLifted(false)
         }
 
-        if (intent?.action == Intent.ACTION_MAIN && SetupActivity.shouldShowUp()) {
-            startActivity<SetupActivity>()
-        } else {
-            processIntent(intent)
+        if (savedInstanceState == null) {
+            if (intent?.action == Intent.ACTION_MAIN && SetupActivity.shouldShowUp()) {
+                startActivity<SetupActivity>()
+            } else {
+                processIntent(intent)
+            }
         }
         checkNotificationPermission()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         processIntent(intent)
+    }
+
+    private fun navigateRootRoute(route: SettingsRoute) {
+        navController.navigate(
+            route,
+            navOptions {
+                launchSingleTop = true
+                popUpTo(SettingsRoute.Index) { inclusive = false }
+            }
+        )
     }
 
     private fun processIntent(intent: Intent?) {
@@ -109,16 +123,16 @@ class MainActivity : AppCompatActivity() {
                 "engine" -> SettingsRoute.EngineSettings
                 else -> null
             }
-            dest?.let { navController.navigateWithAnim(it) }
+            dest?.let { navigateRootRoute(it) }
             return
         }
         intent.parcelable<SettingsRoute>(EXTRA_SETTINGS_ROUTE)?.let {
-            navController.navigateWithAnim(it)
+            navigateRootRoute(it)
         }
     }
 
     private fun handleImportUri(uri: Uri) {
-        navController.navigateWithAnim(SettingsRoute.PinyinDict(uri))
+        navigateRootRoute(SettingsRoute.PinyinDict(uri))
     }
 
     private fun checkNotificationPermission() {

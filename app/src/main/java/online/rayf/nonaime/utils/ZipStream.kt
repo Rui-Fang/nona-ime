@@ -32,6 +32,9 @@ fun ZipInputStream.extract(
             throw SecurityException("Zip path traversal blocked: ${entry.name}")
         }
         if (!entry.isDirectory) {
+            if (canonicalTarget == canonicalDest) {
+                throw SecurityException("Zip file entry resolves to target directory: ${entry.name}")
+            }
             target.parentFile?.mkdirs()
             target.outputStream().buffered().use { out ->
                 while (true) {

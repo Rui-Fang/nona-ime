@@ -7,8 +7,14 @@ package online.rayf.nonaime.data.prefs
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
 import androidx.core.content.edit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import online.rayf.nonaime.NonaApplication
 import online.rayf.nonaime.R
 import online.rayf.nonaime.data.InputFeedbacks.InputFeedbackMode
 import online.rayf.nonaime.data.theme.ThemePreset
@@ -45,6 +51,14 @@ class NonaPrefs(private val sp: SharedPreferences) {
     }
 
     class Engine(sp: SharedPreferences) : PrefGroup(sp) {
+        val enableShuangpin = bool("engine_enable_shuangpin", false).apply {
+            if (!sp.contains(key)) {
+                val savedLayout = runCatching { sp.getString("chinese_layout_mode", null) }.getOrNull()
+                if (savedLayout == ChineseLayoutMode.Shuangpin.name) {
+                    setValue(true)
+                }
+            }
+        }
         val shuangpinScheme = enum("engine_shuangpin_scheme", ShuangpinSchemeOption.Xiaohe)
         val traditionalEnabled = bool("engine_traditional_enabled", false)
         val traditionalVariant = enum("engine_traditional_variant", TraditionalVariantOption.S2T)
@@ -214,9 +228,20 @@ class NonaPrefs(private val sp: SharedPreferences) {
         internal, engine, keyboard, clipboard, symbols, theme, advanced
     )
 
+    @Volatile
+    private var dpSyncJob: Job? = null
+
+    @Keep
     private val spListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == null) return@OnSharedPreferenceChangeListener
         allGroups.forEach { it.dispatchChange(key) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            key != internal.pid.key &&
+            key != "last_crash_time" &&
+            !isRestoringAndExiting
+        ) {
+            scheduleDirectBootSync()
+        }
     }
 
     init {
@@ -224,7 +249,21 @@ class NonaPrefs(private val sp: SharedPreferences) {
     }
 
     @RequiresApi(Build.VERSION_CODES.N)
+    private fun scheduleDirectBootSync() {
+        val app = runCatching { NonaApplication.getInstance() }.getOrNull() ?: return
+        if (app.isDirectBootMode) return
+        dpSyncJob?.cancel()
+        dpSyncJob = app.coroutineScope.launch(Dispatchers.IO) {
+            delay(500L)
+            if (!isRestoringAndExiting && !app.isDirectBootMode) {
+                runCatching { syncToDeviceProtectedStorage(app.applicationContext) }
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.N)
     fun syncToDeviceProtectedStorage(ctx: Context = appContext) {
+        if (isRestoringAndExiting) return
         val dpSp = ctx.createDeviceProtectedStorageContext().defaultPrefs()
         dpSp.edit {
             internal.verboseLog.copyTo(this)
@@ -235,6 +274,9 @@ class NonaPrefs(private val sp: SharedPreferences) {
     }
 
     companion object {
+        @Volatile
+        var isRestoringAndExiting: Boolean = false
+
         @Volatile
         private var instance: NonaPrefs? = null
 

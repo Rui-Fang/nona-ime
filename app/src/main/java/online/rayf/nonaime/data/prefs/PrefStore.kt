@@ -56,7 +56,11 @@ sealed class Pref<T : Any>(
 
 class BoolPref(sp: SharedPreferences, key: String, defaultValue: Boolean) :
     Pref<Boolean>(sp, key, defaultValue) {
-    override fun getValue(): Boolean = sp.getBoolean(key, defaultValue)
+    override fun getValue(): Boolean = try {
+        sp.getBoolean(key, defaultValue)
+    } catch (_: ClassCastException) {
+        defaultValue
+    }
     override fun setValue(value: Boolean) = sp.edit { putBoolean(key, value) }
     override fun copyTo(editor: SharedPreferences.Editor) {
         editor.putBoolean(key, getValue())
@@ -72,8 +76,12 @@ class IntPref(
     val step: Int = 1,
     val unit: String = ""
 ) : Pref<Int>(sp, key, defaultValue) {
-    override fun getValue(): Int = sp.getInt(key, defaultValue)
-    override fun setValue(value: Int) = sp.edit { putInt(key, value) }
+    override fun getValue(): Int = try {
+        sp.getInt(key, defaultValue)
+    } catch (_: ClassCastException) {
+        defaultValue
+    }.coerceIn(min, max)
+    override fun setValue(value: Int) = sp.edit { putInt(key, value.coerceIn(min, max)) }
     override fun copyTo(editor: SharedPreferences.Editor) {
         editor.putInt(key, getValue())
     }
@@ -81,7 +89,11 @@ class IntPref(
 
 class StringPref(sp: SharedPreferences, key: String, defaultValue: String) :
     Pref<String>(sp, key, defaultValue) {
-    override fun getValue(): String = sp.getString(key, defaultValue) ?: defaultValue
+    override fun getValue(): String = try {
+        sp.getString(key, defaultValue) ?: defaultValue
+    } catch (_: ClassCastException) {
+        defaultValue
+    }
     override fun setValue(value: String) = sp.edit { putString(key, value) }
     override fun copyTo(editor: SharedPreferences.Editor) {
         editor.putString(key, getValue())
@@ -95,7 +107,11 @@ class EnumPref<E : Enum<E>>(
     private val entries: List<E>
 ) : Pref<E>(sp, key, defaultValue) {
     override fun getValue(): E {
-        val raw = sp.getString(key, null) ?: return defaultValue
+        val raw = try {
+            sp.getString(key, null)
+        } catch (_: ClassCastException) {
+            null
+        } ?: return defaultValue
         return entries.firstOrNull { it.name == raw } ?: defaultValue
     }
 
@@ -113,7 +129,11 @@ class CodecPref<T : Any>(
     private val codec: PrefCodec<T>
 ) : Pref<T>(sp, key, defaultValue) {
     override fun getValue(): T {
-        val raw = sp.getString(key, null) ?: return defaultValue
+        val raw = try {
+            sp.getString(key, null)
+        } catch (_: ClassCastException) {
+            null
+        } ?: return defaultValue
         return codec.decode(raw) ?: defaultValue
     }
 
@@ -130,7 +150,11 @@ class ThemePref(
     defaultValue: Theme
 ) : Pref<Theme>(sp, key, defaultValue) {
     override fun getValue(): Theme {
-        val name = sp.getString(key, null) ?: return defaultValue
+        val name = try {
+            sp.getString(key, null)
+        } catch (_: ClassCastException) {
+            null
+        } ?: return defaultValue
         return ThemeManager.getTheme(name) ?: defaultValue
     }
 

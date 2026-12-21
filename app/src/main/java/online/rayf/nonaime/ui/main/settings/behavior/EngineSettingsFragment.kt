@@ -9,15 +9,24 @@ import online.rayf.nonaime.data.prefs.NonaPrefs
 import online.rayf.nonaime.engine.ShuangpinSchemeOption
 import online.rayf.nonaime.engine.SimplifiedVariantOption
 import online.rayf.nonaime.engine.TraditionalVariantOption
+import online.rayf.nonaime.input.keyboard.ChineseLayoutMode
 import online.rayf.nonaime.ui.common.SettingsScreenFragment
 
 class EngineSettingsFragment : SettingsScreenFragment() {
 
     override fun SettingsBuilder.buildScreen() {
-        val eng = NonaPrefs.getInstance().engine
+        val prefs = NonaPrefs.getInstance()
+        val eng = prefs.engine
 
         section(R.string.engine_group_general)
-        enumChoice(R.string.shuangpin_scheme, eng.shuangpinScheme, ShuangpinSchemeOption.entries)
+        switch(R.string.enable_shuangpin, eng.enableShuangpin, R.string.enable_shuangpin_summary) { enabled ->
+            if (!enabled && prefs.keyboard.chineseLayoutMode.getValue() == ChineseLayoutMode.Shuangpin) {
+                prefs.keyboard.chineseLayoutMode.setValue(ChineseLayoutMode.T9)
+            }
+        }
+        if (eng.enableShuangpin.getValue()) {
+            enumChoice(R.string.shuangpin_scheme, eng.shuangpinScheme, ShuangpinSchemeOption.entries)
+        }
         switch(R.string.opencc_traditional_enabled, eng.traditionalEnabled, R.string.opencc_traditional_enabled_summary)
         if (eng.traditionalEnabled.getValue()) {
             enumChoice(R.string.opencc_traditional_variant, eng.traditionalVariant, TraditionalVariantOption.entries)

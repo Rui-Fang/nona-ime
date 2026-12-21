@@ -42,6 +42,7 @@ import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.LabelFormatter
 import com.google.android.material.slider.Slider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.parcelize.Parcelize
 import online.rayf.nonaime.R
@@ -58,6 +59,7 @@ import online.rayf.nonaime.utils.item
 import online.rayf.nonaime.utils.m3BorderlessRipple
 import online.rayf.nonaime.utils.m3Color
 import online.rayf.nonaime.utils.parcelable
+import online.rayf.nonaime.utils.toast
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -93,11 +95,11 @@ class CustomThemeActivity : AppCompatActivity() {
     private class BackgroundStates {
         lateinit var launcher: ActivityResultLauncher<CropOption>
         var srcImageExtension: String? = null
-        var srcImageBuffer: ByteArray? = null
+        var srcTempFile: File? = null
         var cropRect: Rect? = null
         var cropRotation: Int = 0
-        lateinit var croppedBitmap: Bitmap
-        lateinit var filteredDrawable: BitmapDrawable
+        var croppedBitmap: Bitmap? = null
+        var filteredDrawable: BitmapDrawable? = null
         lateinit var srcImageFile: File
         lateinit var croppedImageFile: File
     }
@@ -118,7 +120,7 @@ class CustomThemeActivity : AppCompatActivity() {
             background.cropRect,
             background.cropRotation
         )
-        previewUi.setTheme(theme, filteredDrawable)
+        filteredDrawable?.let { previewUi.setTheme(theme, it) } ?: previewUi.setTheme(theme)
     }
 
     private fun makeRowLabel(@StringRes stringRes: Int? = null, clickable: Boolean = false): TextView =
@@ -131,6 +133,19 @@ class CustomThemeActivity : AppCompatActivity() {
             if (clickable) background = m3BorderlessRipple(8f)
         }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_BRIGHTNESS, brightnessSlider.value.roundToInt())
+        outState.putBoolean(STATE_DARK_KEYS, variantSwitch.isChecked)
+        outState.putBoolean(STATE_CROP_LAUNCHED, cropLaunchedOnce)
+        backgroundStates.srcTempFile?.let { outState.putString(STATE_SRC_TEMP, it.absolutePath) }
+        backgroundStates.srcImageExtension?.let { outState.putString(STATE_SRC_EXT, it) }
+        backgroundStates.cropRect?.let { outState.putParcelable(STATE_CROP_RECT, it) }
+        outState.putInt(STATE_CROP_ROT, backgroundStates.cropRotation)
+    }
+
+    private var cropLaunchedOnce = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val originTheme = intent?.parcelable<Theme.Custom>(ORIGIN_THEME)?.also { t ->
@@ -140,8 +155,6 @@ class CustomThemeActivity : AppCompatActivity() {
                 srcImageFile = File(it.srcFilePath)
                 cropRect = it.cropRect
                 cropRotation = it.cropRotation
-                croppedBitmap = BitmapFactory.decodeFile(it.croppedFilePath)
-                filteredDrawable = BitmapDrawable(resources, croppedBitmap)
             }
             newCreated = false
         }
@@ -150,6 +163,13 @@ class CustomThemeActivity : AppCompatActivity() {
             backgroundStates.croppedImageFile = c
             backgroundStates.srcImageFile = s
             theme = ThemePreset.TransparentDark.deriveCustomBackground(n, c.path, s.path)
+        }
+        if (savedInstanceState != null) {
+            cropLaunchedOnce = savedInstanceState.getBoolean(STATE_CROP_LAUNCHED, false)
+            savedInstanceState.getString(STATE_SRC_TEMP)?.let { backgroundStates.srcTempFile = File(it) }
+            backgroundStates.srcImageExtension = savedInstanceState.getString(STATE_SRC_EXT)
+            savedInstanceState.parcelable<Rect>(STATE_CROP_RECT)?.let { backgroundStates.cropRect = it }
+            backgroundStates.cropRotation = savedInstanceState.getInt(STATE_CROP_ROT, backgroundStates.cropRotation)
         }
 
         previewUi = KeyboardPreviewUi(this, theme)
@@ -245,22 +265,33 @@ class CustomThemeActivity : AppCompatActivity() {
         setContentView(root)
 
         whenHasBackground { background ->
-            brightnessSlider.value = background.brightness.coerceIn(0, 100).toFloat()
-            variantSwitch.isChecked = !theme.isDark
-            launcher = registerForActivityResult(CropContract()) {
-                when (it) {
-                    CropResult.Fail -> if (newCreated) cancel()
+            val initBrightness = savedInstanceState?.getInt(STATE_BRIGHTNESS, background.brightness) ?: background.brightness
+            val initDarkKeys = savedInstanceState?.getBoolean(STATE_DARK_KEYS, !theme.isDark) ?: !theme.isDark
+            brightnessSlider.value = initBrightness.coerceIn(0, 100).toFloat()
+            variantSwitch.isChecked = initDarkKeys
+            launcher = registerForActivityResult(CropContract()) { res ->
+                when (res) {
+                    CropResult.Fail -> if (newCreated && croppedBitmap == null) cancel()
                     is CropResult.Success -> {
-                        if (newCreated) {
-                            srcImageExtension = MimeTypeMap.getSingleton()
-                                .getExtensionFromMimeType(contentResolver.getType(it.srcUri))
-                            srcImageBuffer = contentResolver.openInputStream(it.srcUri)!!.use { s -> s.readBytes() }
+                        lifecycleScope.launch {
+                            val decoded = withContext(Dispatchers.IO) { res.bitmap }
+                            if (decoded == null) {
+                                toast(R.string.import_error)
+                                if (newCreated && croppedBitmap == null) cancel()
+                                return@launch
+                            }
+                            if (newCreated) {
+                                srcImageExtension = res.srcExtension ?: MimeTypeMap.getSingleton()
+                                    .getExtensionFromMimeType(contentResolver.getType(res.srcUri))
+                                srcTempFile?.delete()
+                                srcTempFile = res.srcTempFile
+                            }
+                            cropRect = res.rect
+                            cropRotation = res.rotation
+                            croppedBitmap = decoded
+                            filteredDrawable = BitmapDrawable(resources, decoded)
+                            updateState()
                         }
-                        cropRect = it.rect
-                        cropRotation = it.rotation
-                        croppedBitmap = it.bitmap
-                        filteredDrawable = BitmapDrawable(resources, croppedBitmap)
-                        updateState()
                     }
                 }
             }
@@ -273,13 +304,41 @@ class CustomThemeActivity : AppCompatActivity() {
         if (newCreated) {
             cropLabel.visibility = View.GONE
             whenHasBackground {
-                previewUi.onSizeMeasured = { w, h -> launchCrop(w, h) }
+                if (!cropLaunchedOnce) {
+                    previewUi.onSizeMeasured = { w, h ->
+                        if (!cropLaunchedOnce) {
+                            cropLaunchedOnce = true
+                            launchCrop(w, h)
+                        }
+                    }
+                }
             }
         } else {
-            whenHasBackground { updateState() }
+            whenHasBackground { bg ->
+                lifecycleScope.launch {
+                    val decoded = withContext(Dispatchers.IO) {
+                        BitmapFactory.decodeFile(bg.croppedFilePath)
+                    }
+                    if (decoded == null) {
+                        toast(R.string.import_error)
+                        cancel()
+                        return@launch
+                    }
+                    croppedBitmap = decoded
+                    filteredDrawable = BitmapDrawable(resources, decoded)
+                    updateState()
+                }
+            }
         }
 
         onBackPressedDispatcher.addCallback { cancel() }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            backgroundStates.srcTempFile?.delete()
+        }
+        super.onDestroy()
     }
 
     private fun BackgroundStates.launchCrop(w: Int, h: Int) {
@@ -294,29 +353,47 @@ class CustomThemeActivity : AppCompatActivity() {
     private fun BackgroundStates.updateState() {
         val progress = brightnessSlider.value.roundToInt()
         brightnessValue.text = "$progress%"
-        filteredDrawable.colorFilter = DarkenColorFilter(100 - progress)
-        previewUi.setBackground(filteredDrawable)
+        filteredDrawable?.let { d ->
+            d.colorFilter = DarkenColorFilter(100 - progress)
+            previewUi.setBackground(d)
+        }
     }
 
     private fun cancel() {
+        backgroundStates.srcTempFile?.delete()
         setResult(RESULT_CANCELED, Intent().apply { putExtra(RESULT, null as BackgroundResult?) })
         finish()
     }
 
     private fun done() {
         lifecycleScope.withLoadingDialog(this) {
+            var failed = false
             whenHasBackground { bg ->
+                val bmp = croppedBitmap
+                if (bmp == null) {
+                    failed = true
+                    return@whenHasBackground
+                }
                 withContext(Dispatchers.IO) {
                     croppedImageFile.delete()
-                    croppedImageFile.outputStream().use { croppedBitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                    croppedImageFile.outputStream().buffered().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
                     if (newCreated) {
-                        if (srcImageExtension != null) {
+                        val tmpSrc = srcTempFile ?: throw IllegalStateException("Missing staged source image")
+                        if (!srcImageExtension.isNullOrBlank()) {
                             srcImageFile = File("${srcImageFile.absolutePath}.$srcImageExtension")
                             theme = theme.copy(backgroundImage = bg.copy(srcFilePath = srcImageFile.absolutePath))
                         }
-                        srcImageFile.writeBytes(srcImageBuffer!!)
+                        if (!tmpSrc.renameTo(srcImageFile)) {
+                            tmpSrc.copyTo(srcImageFile, overwrite = true)
+                            tmpSrc.delete()
+                        }
+                        srcTempFile = null
                     }
                 }
+            }
+            if (failed) {
+                toast(R.string.import_error)
+                return@withLoadingDialog
             }
             var newTheme = theme
             whenHasBackground { bg ->
@@ -368,5 +445,12 @@ class CustomThemeActivity : AppCompatActivity() {
     companion object {
         const val RESULT = "result"
         const val ORIGIN_THEME = "origin_theme"
+        private const val STATE_BRIGHTNESS = "state_brightness"
+        private const val STATE_DARK_KEYS = "state_dark_keys"
+        private const val STATE_CROP_LAUNCHED = "state_crop_launched"
+        private const val STATE_SRC_TEMP = "state_src_temp"
+        private const val STATE_SRC_EXT = "state_src_ext"
+        private const val STATE_CROP_RECT = "state_crop_rect"
+        private const val STATE_CROP_ROT = "state_crop_rot"
     }
 }

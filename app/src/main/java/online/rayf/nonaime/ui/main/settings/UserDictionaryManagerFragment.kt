@@ -21,6 +21,8 @@ import android.widget.TextView
 import androidx.core.view.MenuProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.updateLayoutParams
+import androidx.core.view.updatePadding
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -45,8 +47,10 @@ import online.rayf.nonaime.engine.UserDictEntry
 import online.rayf.nonaime.engine.UserDictStats
 import online.rayf.nonaime.utils.item
 import online.rayf.nonaime.utils.lazyRoute
+import online.rayf.nonaime.utils.m3BorderlessRipple
 import online.rayf.nonaime.utils.m3Color
 import online.rayf.nonaime.utils.dp
+import java.util.Locale
 
 /**
  * Native Material 3 2-Tab Personal Dictionary & Custom Phrases Manager,
@@ -98,7 +102,7 @@ class UserDictionaryManagerFragment : Fragment() {
 
     private fun formatBoost(boostQ1000: Int): String {
         val sign = if (boostQ1000 >= 0) "+" else ""
-        return String.format("%s%.2f", sign, boostQ1000 / 1000.0)
+        return String.format(Locale.US, "%s%.2f", sign, boostQ1000 / 1000.0)
     }
 
     private fun formatRelativeTime(ms: Long): String {
@@ -121,6 +125,7 @@ class UserDictionaryManagerFragment : Fragment() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(16), dp(10), dp(8), dp(10))
+                background = ctx.m3BorderlessRipple(8f)
                 isClickable = true
                 isFocusable = true
                 layoutParams = RecyclerView.LayoutParams(
@@ -141,7 +146,8 @@ class UserDictionaryManagerFragment : Fragment() {
             col.addView(metaTv)
             val del = ImageButton(ctx).apply {
                 setImageResource(R.drawable.ic_baseline_delete_24)
-                background = null
+                background = ctx.m3BorderlessRipple(20f)
+                contentDescription = ctx.getString(R.string.delete)
                 setColorFilter(ctx.m3Color(com.google.android.material.R.attr.colorOnSurfaceVariant))
             }
             row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -198,6 +204,7 @@ class UserDictionaryManagerFragment : Fragment() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(16), dp(10), dp(8), dp(10))
+                background = ctx.m3BorderlessRipple(8f)
                 isClickable = true
                 isFocusable = true
                 layoutParams = RecyclerView.LayoutParams(
@@ -219,7 +226,8 @@ class UserDictionaryManagerFragment : Fragment() {
             val toggle = MaterialSwitch(ctx)
             val del = ImageButton(ctx).apply {
                 setImageResource(R.drawable.ic_baseline_delete_24)
-                background = null
+                background = ctx.m3BorderlessRipple(20f)
+                contentDescription = ctx.getString(R.string.delete)
                 setColorFilter(ctx.m3Color(com.google.android.material.R.attr.colorOnSurfaceVariant))
             }
             row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -263,10 +271,23 @@ class UserDictionaryManagerFragment : Fragment() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_TAB, activeTab)
+        outState.putInt(STATE_FILTER, wordFilter.ordinal)
+        outState.putInt(STATE_SORT, wordSort.ordinal)
+        outState.putString(STATE_QUERY, query)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
             activeTab = args.initialTab.coerceIn(0, 1)
+        } else {
+            activeTab = savedInstanceState.getInt(STATE_TAB, 0).coerceIn(0, 1)
+            wordFilter = WordFilter.entries.getOrElse(savedInstanceState.getInt(STATE_FILTER, 0)) { WordFilter.ALL }
+            wordSort = WordSort.entries.getOrElse(savedInstanceState.getInt(STATE_SORT, 0)) { WordSort.BOOST }
+            query = savedInstanceState.getString(STATE_QUERY, "")
         }
     }
 
@@ -367,8 +388,10 @@ class UserDictionaryManagerFragment : Fragment() {
         }
 
         searchEdit = EditText(ctx).apply {
+            id = R.id.user_dict_search_input
             setPadding(dp(16), dp(8), dp(16), dp(8))
             setSingleLine(true)
+            if (query.isNotEmpty()) setText(query)
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -410,17 +433,22 @@ class UserDictionaryManagerFragment : Fragment() {
                 if (activeTab == 0) showAddWordDialog() else showAddOrEditPhraseDialog(null, null)
             }
         }
+        val baseListBottom = ctx.dp(88)
+        val baseFabMargin = ctx.dp(16)
         rootFrame.addView(col, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         rootFrame.addView(
             fab,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
-                setMargins(ctx.dp(16), ctx.dp(16), ctx.dp(16), ctx.dp(16))
+                setMargins(baseFabMargin, baseFabMargin, baseFabMargin, baseFabMargin)
             }
         )
-        ViewCompat.setOnApplyWindowInsetsListener(fab) { v, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
             val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
-            (v.layoutParams as FrameLayout.LayoutParams).bottomMargin = ctx.dp(16) + nav.bottom
+            fab.updateLayoutParams<FrameLayout.LayoutParams> {
+                bottomMargin = baseFabMargin + nav.bottom
+            }
+            recyclerView.updatePadding(bottom = baseListBottom + nav.bottom)
             insets
         }
         return rootFrame
@@ -783,12 +811,18 @@ class UserDictionaryManagerFragment : Fragment() {
 
         dlg.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
             val key = keyIn.text?.toString()?.filterNot { it.isWhitespace() }?.lowercase().orEmpty()
-            val ord = ordIn.text?.toString()?.trim()?.toIntOrNull()?.coerceIn(1, 20) ?: 1
+            val ordRaw = ordIn.text?.toString()?.trim().orEmpty()
+            val ord = ordRaw.toIntOrNull()
             val value = valIn.text?.toString().orEmpty()
             keyLayout.error = null
+            ordLayout.error = null
             valLayout.error = null
             if (key.isEmpty()) {
                 keyLayout.error = ctx.getString(R.string.user_dict_phrase_key_helper)
+                return@setOnClickListener
+            }
+            if (ord == null || ord !in 1..20) {
+                ordLayout.error = ctx.getString(R.string.invalid_value)
                 return@setOnClickListener
             }
             if (value.isEmpty()) {
@@ -811,5 +845,12 @@ class UserDictionaryManagerFragment : Fragment() {
             NonaEngineManager.setCustomPhrases(updated)
             withContext(Dispatchers.Main) { loadAll() }
         }
+    }
+
+    companion object {
+        private const val STATE_TAB = "state_tab"
+        private const val STATE_FILTER = "state_filter"
+        private const val STATE_SORT = "state_sort"
+        private const val STATE_QUERY = "state_query"
     }
 }

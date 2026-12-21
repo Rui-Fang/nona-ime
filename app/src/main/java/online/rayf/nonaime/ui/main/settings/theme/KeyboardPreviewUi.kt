@@ -198,10 +198,11 @@ class KeyboardPreviewUi(
         candidateViews.forEachIndexed { idx, tv ->
             tv.setTextColor(if (idx == 0) theme.accentKeyBackgroundColor else theme.candidateTextColor)
         }
+        val shuangpinOn = NonaPrefs.getInstance().engine.enableShuangpin.getValue()
         val kind = when (keyboardPrefs.chineseLayoutMode.getValue()) {
             ChineseLayoutMode.T9 -> KeyboardCanvasView.LayoutKind.T9_ZH
             ChineseLayoutMode.Qwerty -> KeyboardCanvasView.LayoutKind.QWERTY_ZH
-            ChineseLayoutMode.Shuangpin -> KeyboardCanvasView.LayoutKind.SHUANGPIN_ZH
+            ChineseLayoutMode.Shuangpin -> if (shuangpinOn) KeyboardCanvasView.LayoutKind.SHUANGPIN_ZH else KeyboardCanvasView.LayoutKind.T9_ZH
         }
         previewCanvas.setLayout(kind)
         previewCanvas.applyTheme(theme, FontManager.getCustomTypeface())

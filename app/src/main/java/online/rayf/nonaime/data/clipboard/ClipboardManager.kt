@@ -11,7 +11,9 @@ import androidx.room.Room
 import androidx.room.withTransaction
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -21,10 +23,10 @@ import online.rayf.nonaime.data.clipboard.db.ClipboardDatabase
 import online.rayf.nonaime.data.clipboard.db.ClipboardEntry
 import online.rayf.nonaime.data.prefs.NonaPrefs
 import online.rayf.nonaime.data.prefs.Pref
-import online.rayf.nonaime.utils.WeakHashSet
 import online.rayf.nonaime.utils.appContext
 import online.rayf.nonaime.utils.clipboardManager
 import timber.log.Timber
+import java.util.concurrent.CopyOnWriteArraySet
 
 object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
     CoroutineScope by CoroutineScope(SupervisorJob() + Dispatchers.Default) {
@@ -46,8 +48,9 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
         itemCount = clbDao.itemCount()
     }
 
-    private val onUpdateListeners = WeakHashSet<OnClipboardUpdateListener>()
+    private val onUpdateListeners = CopyOnWriteArraySet<OnClipboardUpdateListener>()
     var transformer: ((String) -> String)? = null
+    private var sensitiveAutoClearJob: Job? = null
 
     fun addOnUpdateListener(listener: OnClipboardUpdateListener) {
         onUpdateListeners.add(listener)
@@ -77,12 +80,43 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
     var lastEntry: ClipboardEntry? = null
 
     fun clearLastEntry() {
+        sensitiveAutoClearJob?.cancel()
+        sensitiveAutoClearJob = null
         lastEntry = null
     }
 
     private fun updateLastEntry(entry: ClipboardEntry) {
+        sensitiveAutoClearJob?.cancel()
+        sensitiveAutoClearJob = null
         lastEntry = entry
+        if (entry.sensitive) {
+            val prefSec = NonaPrefs.getInstance().clipboard.clipboardItemTimeout.getValue()
+            val boundedMs = (if (prefSec > 0) prefSec.coerceAtMost(120) else 30) * 1000L
+            sensitiveAutoClearJob = launch {
+                delay(boundedMs)
+                if (lastEntry === entry) {
+                    lastEntry = null
+                }
+            }
+        }
         onUpdateListeners.forEach { it.onUpdate(entry) }
+    }
+
+    fun checkpoint() {
+        if (!::clbDb.isInitialized || !clbDb.isOpen) return
+        runCatching {
+            clbDb.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(FULL)").use {
+                it.moveToFirst()
+            }
+        }.onFailure { Timber.w(it, "Failed to checkpoint clipboard WAL") }
+    }
+
+    fun closeForRestore() {
+        runCatching { systemClipboard.removePrimaryClipChangedListener(this) }
+        clearLastEntry()
+        if (::clbDb.isInitialized && clbDb.isOpen) {
+            runCatching { clbDb.close() }
+        }
     }
 
     fun init(context: Context) {
@@ -147,11 +181,13 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
     private var lastClipHash = 0
 
     override fun onPrimaryClipChanged() {
-        val clip = systemClipboard.primaryClip ?: return
+        val clip = runCatching { systemClipboard.primaryClip }.onFailure {
+            Timber.w(it, "Failed to read system primaryClip")
+        }.getOrNull() ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val timestamp = clip.description.timestamp
-            if (timestamp == lastClipTimestamp) return
-            lastClipTimestamp = timestamp
+            if (timestamp > 0L && timestamp == lastClipTimestamp) return
+            if (timestamp > 0L) lastClipTimestamp = timestamp
         } else {
             val timestamp = System.currentTimeMillis()
             val hash = clip.hashCode()
@@ -161,13 +197,15 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
         }
         launch {
             mutex.withLock {
-                val entry = ClipboardEntry.fromClipData(clip, transformer) ?: return@withLock
-                if (entry.text.isBlank()) return@withLock
-                if (entry.sensitive) {
-                    updateLastEntry(entry)
-                    return@withLock
-                }
                 try {
+                    val entry = ClipboardEntry.fromClipData(clip, transformer) ?: return@withLock
+                    if (entry.text.isBlank()) return@withLock
+                    if (entry.sensitive) {
+                        if (NonaPrefs.getInstance().clipboard.clipboardSuggestion.getValue()) {
+                            updateLastEntry(entry)
+                        }
+                        return@withLock
+                    }
                     val limit = limitPref.getValue()
                     if (limit <= 0) {
                         removeOutdated()
@@ -188,8 +226,7 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
                     updateLastEntry(insertedEntry)
                     updateItemCount()
                 } catch (exception: Exception) {
-                    Timber.w("Failed to update clipboard database: %s", exception)
-                    updateLastEntry(entry)
+                    Timber.w(exception, "Failed to handle clipboard update")
                 }
             }
         }

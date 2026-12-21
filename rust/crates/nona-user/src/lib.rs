@@ -14,6 +14,63 @@ use thiserror::Error;
 const MAX_HISTORY_SENTENCES: usize = 16_384;
 const THIRTY_DAYS_MS: i64 = 30 * 24 * 3600 * 1000;
 const WAL_COMPACT_THRESHOLD: usize = 512;
+const UNIT_SEP: char = '\x1f';
+
+/// Lossless TSV field escaping (`\` -> `\\`, `\n` -> `\n`, `\r` -> `\r`, `\t` -> `\t`).
+pub fn escape_tsv_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Symmetric single-pass TSV unescaping (backward-compatible with legacy `\n` fields).
+pub fn unescape_tsv_field(escaped: &str) -> String {
+    let mut out = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn split_sentence_tokens(s: &str) -> Vec<String> {
+    let sep = if s.contains(UNIT_SEP) { UNIT_SEP } else { ' ' };
+    s.split(sep)
+        .filter(|x| !x.is_empty())
+        .map(|x| x.to_string())
+        .collect()
+}
+
+fn split_pinyin_tokens(s: &str) -> Vec<&str> {
+    let sep = if s.contains(UNIT_SEP) { UNIT_SEP } else { ' ' };
+    s.split(sep).collect()
+}
+
+fn is_valid_token(w: &str) -> bool {
+    !w.is_empty() && !w.chars().any(|c| c == '\t' || c == '\n' || c == '\r' || c == UNIT_SEP)
+}
 
 #[derive(Debug, Error)]
 pub enum UserError {
@@ -80,11 +137,13 @@ pub struct UserStore {
 
     /// Bounded FIFO of learned sentences for HistoryBigram eviction & forget.
     history_ring: VecDeque<Vec<String>>,
+    /// Bounded FIFO of standalone cross-utterance / prediction bigrams persisted across snapshots.
+    direct_bigrams: VecDeque<(String, String)>,
     /// Unigram counts (includes `"<s>"` and `"</s>"`, always symmetrically decremented).
     unigram_freq: FxHashMap<String, u32>,
     unigram_total: u64,
-    /// Bigram counts `(w1, w2) -> freq`.
-    bigram_freq: FxHashMap<(String, String), u32>,
+    /// Bigram counts `w1 -> (w2 -> freq)` for zero-allocation O(1) lookup and O(degree) prediction.
+    bigram_freq: FxHashMap<String, FxHashMap<String, u32>>,
     /// Last known pinyin for boosted system words.
     word_pinyin_hint: FxHashMap<String, String>,
 
@@ -103,6 +162,8 @@ pub struct UserStore {
     hotwords_cache: Vec<String>,
     wal_ops_since_compact: usize,
     needs_compact: bool,
+    snap_gen: u64,
+    wal_gen_written: bool,
 }
 
 impl Default for UserStore {
@@ -120,6 +181,7 @@ impl UserStore {
             user_syl_prefixes: FxHashSet::default(),
             user_by_t9: FxHashMap::default(),
             history_ring: VecDeque::new(),
+            direct_bigrams: VecDeque::new(),
             unigram_freq: FxHashMap::default(),
             unigram_total: 0,
             bigram_freq: FxHashMap::default(),
@@ -134,6 +196,8 @@ impl UserStore {
             hotwords_cache: Vec::new(),
             wal_ops_since_compact: 0,
             needs_compact: false,
+            snap_gen: 0,
+            wal_gen_written: false,
         }
     }
 
@@ -163,7 +227,7 @@ impl UserStore {
         word: &str,
         now_ms: i64,
     ) -> Result<(), UserError> {
-        if word.is_empty() || word.chars().any(|c| c == '\t' || c == '\n' || c == '\r') {
+        if !is_valid_token(word) {
             return Err(UserError::InvalidInput);
         }
         let syls = encode_pinyin_sequence(pinyin).ok_or(UserError::InvalidInput)?;
@@ -209,7 +273,7 @@ impl UserStore {
         let mut words = Vec::with_capacity(segments.len());
         let mut coined_wal_lines: Vec<String> = Vec::new();
         for (word, py, is_coined) in segments {
-            if word.is_empty() || word.chars().any(|c| c == '\t' || c == '\n' || c == '\r') {
+            if !is_valid_token(word) {
                 continue;
             }
             let existed_before = self.unigram_freq.get(word).copied().unwrap_or(0) > 0;
@@ -240,15 +304,69 @@ impl UserStore {
             let _ = self.append_wal_line(&wal_line);
         }
         self.add_history_sentence_mem(words.clone());
-        let joined = words.join(" ");
+        let sep_str = UNIT_SEP.to_string();
+        let joined = words.join(&sep_str);
         let py_joined: String = segments
             .iter()
-            .filter(|(w, _, _)| !w.is_empty() && !w.chars().any(|c| c == '\t' || c == '\n' || c == '\r'))
+            .filter(|(w, _, _)| is_valid_token(w))
             .map(|(_, py, _)| py.as_str())
             .collect::<Vec<_>>()
-            .join(" ");
+            .join(&sep_str);
         let _ = self.append_wal_line(&format!("L\t{now_ms}\t{joined}\t{py_joined}"));
         self.bump_rev();
+    }
+
+    /// Record a direct cross-utterance or prediction bigram transition `(prev -> next)`
+    /// without double-counting `prev`'s unigram or polluting `learning_log` with empty pinyin.
+    pub fn learn_bigram(&mut self, prev: &str, next: &str, _now_ms: i64) {
+        if !is_valid_token(prev) || !is_valid_token(next) || prev == "<s>" || next == "</s>" {
+            return;
+        }
+        self.add_direct_bigram_mem(prev.to_string(), next.to_string());
+        let _ = self.append_wal_line(&format!("B\t{prev}\t{next}"));
+        self.bump_rev();
+    }
+
+    fn add_direct_bigram_mem(&mut self, prev: String, next: String) {
+        if self.direct_bigrams.len() >= MAX_HISTORY_SENTENCES {
+            if let Some((old_prev, old_next)) = self.direct_bigrams.pop_front() {
+                self.decrement_direct_bigram(&old_prev, &old_next);
+            }
+        }
+        *self.unigram_freq.entry(next.clone()).or_insert(0) += 1;
+        self.unigram_total += 1;
+        *self
+            .bigram_freq
+            .entry(prev.clone())
+            .or_default()
+            .entry(next.clone())
+            .or_insert(0) += 1;
+        self.direct_bigrams.push_back((prev, next));
+    }
+
+    fn decrement_direct_bigram(&mut self, prev: &str, next: &str) {
+        if let Some(c) = self.unigram_freq.get_mut(next) {
+            if *c > 1 {
+                *c -= 1;
+            } else {
+                self.unigram_freq.remove(next);
+            }
+            self.unigram_total = self.unigram_total.saturating_sub(1);
+        }
+        let mut remove_outer = false;
+        if let Some(inner) = self.bigram_freq.get_mut(prev) {
+            if let Some(c) = inner.get_mut(next) {
+                if *c > 1 {
+                    *c -= 1;
+                } else {
+                    inner.remove(next);
+                }
+            }
+            remove_outer = inner.is_empty();
+        }
+        if remove_outer {
+            self.bigram_freq.remove(prev);
+        }
     }
 
     fn record_learning_timestamp(
@@ -283,16 +401,18 @@ impl UserStore {
         self.history_ring.push_back(sentence);
     }
 
-    /// Predict next words following `prev` from user bigram history (highest count first).
+    /// Predict next words following `prev` from user bigram history (highest count first, O(degree)).
     pub fn predict_next_words(&self, prev: &str, limit: usize) -> Vec<String> {
-        if prev.is_empty() || limit == 0 || self.bigram_freq.is_empty() {
+        if prev.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let mut hits: Vec<(&str, u32)> = self
-            .bigram_freq
+        let Some(nexts) = self.bigram_freq.get(prev) else {
+            return Vec::new();
+        };
+        let mut hits: Vec<(&str, u32)> = nexts
             .iter()
-            .filter_map(|((p, next), &cnt)| {
-                if p == prev && next != "</s>" && next != "<s>" && cnt > 0 {
+            .filter_map(|(next, &cnt)| {
+                if next != "</s>" && next != "<s>" && cnt > 0 {
                     Some((next.as_str(), cnt))
                 } else {
                     None
@@ -315,10 +435,20 @@ impl UserStore {
         for w in sentence {
             *self.unigram_freq.entry(w.clone()).or_insert(0) += 1;
             self.unigram_total += 1;
-            *self.bigram_freq.entry((prev, w.clone())).or_insert(0) += 1;
+            *self
+                .bigram_freq
+                .entry(prev)
+                .or_default()
+                .entry(w.clone())
+                .or_insert(0) += 1;
             prev = w.clone();
         }
-        *self.bigram_freq.entry((prev, "</s>".to_string())).or_insert(0) += 1;
+        *self
+            .bigram_freq
+            .entry(prev)
+            .or_default()
+            .entry("</s>".to_string())
+            .or_insert(0) += 1;
     }
 
     fn decrement_sentence_counts(&mut self, sentence: &[String]) {
@@ -335,14 +465,20 @@ impl UserStore {
                 *total = total.saturating_sub(1);
             }
         };
-        let dec_bi = |map: &mut FxHashMap<(String, String), u32>, a: &str, b: &str| {
-            let k = (a.to_string(), b.to_string());
-            if let Some(c) = map.get_mut(&k) {
-                if *c > 1 {
-                    *c -= 1;
-                } else {
-                    map.remove(&k);
+        let dec_bi = |map: &mut FxHashMap<String, FxHashMap<String, u32>>, a: &str, b: &str| {
+            let mut remove_outer = false;
+            if let Some(inner) = map.get_mut(a) {
+                if let Some(c) = inner.get_mut(b) {
+                    if *c > 1 {
+                        *c -= 1;
+                    } else {
+                        inner.remove(b);
+                    }
                 }
+                remove_outer = inner.is_empty();
+            }
+            if remove_outer {
+                map.remove(a);
             }
         };
 
@@ -372,6 +508,30 @@ impl UserStore {
             }
         }
         self.history_ring = kept;
+        let mut kept_bi = VecDeque::with_capacity(self.direct_bigrams.len());
+        while let Some((p, n)) = self.direct_bigrams.pop_front() {
+            if p == word || n == word {
+                self.decrement_direct_bigram(&p, &n);
+                removed_any = true;
+            } else {
+                kept_bi.push_back((p, n));
+            }
+        }
+        self.direct_bigrams = kept_bi;
+        // Also clear any standalone cross-utterance bigrams involving `word`
+        if self.bigram_freq.remove(word).is_some() {
+            removed_any = true;
+        }
+        for inner in self.bigram_freq.values_mut() {
+            if inner.remove(word).is_some() {
+                removed_any = true;
+            }
+        }
+        self.bigram_freq.retain(|_, inner| !inner.is_empty());
+        if let Some(rem) = self.unigram_freq.remove(word) {
+            self.unigram_total = self.unigram_total.saturating_sub(rem as u64);
+            removed_any = true;
+        }
         self.learning_log.retain(|(_, w), _| w != word);
         removed_any
     }
@@ -451,9 +611,11 @@ impl UserStore {
 
     pub fn clear_user_history(&mut self) {
         self.history_ring.clear();
+        self.direct_bigrams.clear();
         self.unigram_freq.clear();
         self.unigram_total = 0;
         self.bigram_freq.clear();
+        self.word_pinyin_hint.clear();
         self.learning_log.clear();
         self.needs_compact = true;
         let _ = self.compact_snapshot();
@@ -483,14 +645,28 @@ impl UserStore {
     /// Compute interpolated user-model log10*1000 score boost for `(prev_word, word)` relative to base `NlmView`.
     #[inline]
     pub fn score_boost_q1000(&self, lm: &NlmView, prev_word: Option<&str>, word: &str) -> i32 {
+        let word_id = lm.word_id_or_unk(word);
+        self.score_boost_q1000_with_id(lm, prev_word, word, word_id)
+    }
+
+    /// Zero-allocation variant accepting a pre-resolved `word_id` from `WordEdge`.
+    #[inline]
+    pub fn score_boost_q1000_with_id(
+        &self,
+        lm: &NlmView,
+        prev_word: Option<&str>,
+        word: &str,
+        word_id: u32,
+    ) -> i32 {
         let uni_c = self.unigram_freq.get(word).copied().unwrap_or(0);
         if uni_c == 0 || self.unigram_total == 0 {
             return 0;
         }
-        let base_p = lm
-            .word_id(word)
-            .map(|id| lm.unigram_score(id) as f64 / 1000.0)
-            .unwrap_or(-6.2);
+        let base_p = if word_id != lm.unk_id() {
+            lm.unigram_score(word_id) as f64 / 1000.0
+        } else {
+            -6.2
+        };
         let base_prob = 10f64.powf(base_p);
 
         // User smoothed unigram + optional bigram interpolation (lambda = 0.25)
@@ -500,7 +676,8 @@ impl UserStore {
             if prev_c > 0 {
                 let bi_c = self
                     .bigram_freq
-                    .get(&(prev.to_string(), word.to_string()))
+                    .get(prev)
+                    .and_then(|inner| inner.get(word))
                     .copied()
                     .unwrap_or(0);
                 if bi_c > 0 {
@@ -726,6 +903,7 @@ impl UserStore {
             return Ok(());
         };
         let wal_path = dir.join("user.wal");
+        let need_gen_header = !self.wal_gen_written && !wal_path.exists();
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
@@ -734,10 +912,15 @@ impl UserStore {
             opts.mode(0o600);
         }
         let mut f = opts.open(&wal_path)?;
+        if need_gen_header {
+            writeln!(f, "G\t{}", self.snap_gen)?;
+            self.wal_gen_written = true;
+        }
         writeln!(f, "{line}")?;
         self.wal_ops_since_compact += 1;
+        // Defer compaction to off-UI-thread `flushUserStore` (`onFinishInputView`) instead of fsyncing on keystroke
         if self.wal_ops_since_compact >= WAL_COMPACT_THRESHOLD {
-            self.compact_snapshot()?;
+            self.needs_compact = true;
         }
         Ok(())
     }
@@ -751,6 +934,7 @@ impl UserStore {
         if self.wal_ops_since_compact == 0 && !self.needs_compact {
             return Ok(());
         }
+        let next_gen = self.snap_gen.wrapping_add(1);
         let snap_tmp = dir.join("user.snap.tmp");
         let snap_final = dir.join("user.snap");
         let mut opts = OpenOptions::new();
@@ -760,31 +944,36 @@ impl UserStore {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
+        let sep_str = UNIT_SEP.to_string();
+        let max_last = self.learning_log.values().map(|r| r.last_ms).max().unwrap_or(0);
+        let prune_cutoff = max_last - THIRTY_DAYS_MS;
+        self.learning_log.retain(|_, rec| rec.last_ms >= prune_cutoff);
         {
             let mut f = opts.open(&snap_tmp)?;
+            writeln!(f, "G\t{next_gen}")?;
             for ((_, word), py) in &self.user_words {
                 writeln!(f, "U\t{py}\t{word}")?;
             }
             for sent in &self.history_ring {
-                writeln!(f, "H\t{}", sent.join(" "))?;
+                writeln!(f, "H\t{}", sent.join(&sep_str))?;
             }
-            let max_last = self.learning_log.values().map(|r| r.last_ms).max().unwrap_or(0);
-            let prune_cutoff = max_last - THIRTY_DAYS_MS;
+            for (prev, next) in &self.direct_bigrams {
+                writeln!(f, "B\t{prev}\t{next}")?;
+            }
             for rec in self.learning_log.values() {
-                if rec.last_ms >= prune_cutoff {
-                    writeln!(f, "T\t{}\t{}\t{}\t{}", rec.pinyin, rec.word, rec.first_ms, rec.last_ms)?;
-                }
+                writeln!(f, "T\t{}\t{}\t{}\t{}", rec.pinyin, rec.word, rec.first_ms, rec.last_ms)?;
             }
             f.sync_all()?;
         }
         std::fs::rename(&snap_tmp, &snap_final)?;
+        self.snap_gen = next_gen;
         let wal_path = dir.join("user.wal");
         if wal_path.exists() {
             let _ = std::fs::remove_file(&wal_path);
         }
         self.wal_ops_since_compact = 0;
         self.needs_compact = false;
-        self.save_custom_phrases()?;
+        self.wal_gen_written = false;
         Ok(())
     }
 
@@ -805,7 +994,7 @@ impl UserStore {
             let mut f = opts.open(&tmp)?;
             for p in &self.custom_phrases {
                 let en = if p.enabled { 1 } else { 0 };
-                let val = p.value.replace('\n', "\\n").replace('\t', " ");
+                let val = escape_tsv_field(&p.value);
                 writeln!(f, "{}\t{}\t{}\t{}", p.key, p.order, en, val)?;
             }
             f.sync_all()?;
@@ -814,16 +1003,50 @@ impl UserStore {
         Ok(())
     }
 
+    fn for_each_lossy_line(path: &Path, mut cb: impl FnMut(&str)) -> Result<bool, UserError> {
+        let f = File::open(path)?;
+        let mut reader = BufReader::new(f);
+        let mut buf = Vec::with_capacity(256);
+        let mut saw_corruption = false;
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let had_newline = buf.ends_with(b"\n");
+            while buf.ends_with(b"\n") || buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            match std::str::from_utf8(&buf) {
+                Ok(line) => {
+                    cb(line);
+                    if !had_newline {
+                        saw_corruption = true;
+                    }
+                }
+                Err(_) => {
+                    saw_corruption = true;
+                }
+            }
+        }
+        Ok(saw_corruption)
+    }
+
     fn load_snapshot(&mut self) -> Result<(), UserError> {
         let Some(dir) = self.dir.clone() else {
             return Ok(());
         };
         let snap = dir.join("user.snap");
         if snap.is_file() {
-            for line in BufReader::new(File::open(&snap)?).lines() {
-                let line = line?;
+            let corrupted = Self::for_each_lossy_line(&snap, |line| {
                 let mut cols = line.split('\t');
                 match cols.next() {
+                    Some("G") => {
+                        if let Some(g) = cols.next().and_then(|s| s.parse::<u64>().ok()) {
+                            self.snap_gen = g;
+                        }
+                    }
                     Some("U") => {
                         if let (Some(py), Some(w)) = (cols.next(), cols.next()) {
                             if let Some(syls) = encode_pinyin_sequence(py) {
@@ -833,9 +1056,16 @@ impl UserStore {
                     }
                     Some("H") => {
                         if let Some(s) = cols.next() {
-                            let words: Vec<String> = s.split(' ').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
+                            let words = split_sentence_tokens(s);
                             if !words.is_empty() {
                                 self.add_history_sentence_mem(words);
+                            }
+                        }
+                    }
+                    Some("B") => {
+                        if let (Some(prev), Some(next)) = (cols.next(), cols.next()) {
+                            if is_valid_token(prev) && is_valid_token(next) {
+                                self.add_direct_bigram_mem(prev.to_string(), next.to_string());
                             }
                         }
                     }
@@ -863,13 +1093,15 @@ impl UserStore {
                     }
                     _ => {}
                 }
+            })?;
+            if corrupted {
+                self.needs_compact = true;
             }
         }
         let cp_path = dir.join("custom_phrases.tsv");
         if cp_path.is_file() {
             let mut phrases = Vec::new();
-            for line in BufReader::new(File::open(&cp_path)?).lines() {
-                let line = line?;
+            let _ = Self::for_each_lossy_line(&cp_path, |line| {
                 let mut cols = line.split('\t');
                 if let (Some(key), Some(ord), Some(en), Some(val)) =
                     (cols.next(), cols.next(), cols.next(), cols.next())
@@ -878,10 +1110,10 @@ impl UserStore {
                         key: key.to_string(),
                         order: ord.parse().unwrap_or(1),
                         enabled: en != "0",
-                        value: val.replace("\\n", "\n"),
+                        value: unescape_tsv_field(val),
                     });
                 }
-            }
+            });
             self.custom_phrases = phrases;
             self.custom_t9_dirty = true;
         }
@@ -896,10 +1128,27 @@ impl UserStore {
         if !wal.is_file() {
             return Ok(());
         }
-        for line in BufReader::new(File::open(&wal)?).lines() {
-            let line = line?;
+        let mut stale_wal = false;
+        let mut first_line = true;
+        let corrupted = Self::for_each_lossy_line(&wal, |line| {
             let mut cols = line.split('\t');
-            match cols.next() {
+            let tag = cols.next();
+            if first_line {
+                first_line = false;
+                if tag == Some("G") {
+                    if let Some(wal_gen) = cols.next().and_then(|s| s.parse::<u64>().ok()) {
+                        if wal_gen < self.snap_gen {
+                            stale_wal = true;
+                            self.needs_compact = true;
+                        }
+                    }
+                    return;
+                }
+            }
+            if stale_wal {
+                return;
+            }
+            match tag {
                 Some("U") => {
                     if let (Some(py), Some(w), Some(ts)) = (cols.next(), cols.next(), cols.next()) {
                         if let Some(syls) = encode_pinyin_sequence(py) {
@@ -913,8 +1162,8 @@ impl UserStore {
                 Some("L") => {
                     if let (Some(ts), Some(s)) = (cols.next(), cols.next()) {
                         let py_col = cols.next().unwrap_or("");
-                        let words: Vec<String> = s.split(' ').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
-                        let pinyins: Vec<&str> = py_col.split(' ').collect();
+                        let words = split_sentence_tokens(s);
+                        let pinyins = split_pinyin_tokens(py_col);
                         let now_ms = ts.parse::<i64>().unwrap_or(0);
                         if !words.is_empty() {
                             if now_ms > 0 {
@@ -923,11 +1172,18 @@ impl UserStore {
                                     let existed = self.unigram_freq.get(w).copied().unwrap_or(0) > 0;
                                     if !py.is_empty() {
                                         self.word_pinyin_hint.entry(w.clone()).or_insert_with(|| py.to_string());
+                                        self.record_learning_timestamp(py, w, now_ms, existed);
                                     }
-                                    self.record_learning_timestamp(py, w, now_ms, existed);
                                 }
                             }
                             self.add_history_sentence_mem(words);
+                        }
+                    }
+                }
+                Some("B") => {
+                    if let (Some(prev), Some(next)) = (cols.next(), cols.next()) {
+                        if is_valid_token(prev) && is_valid_token(next) {
+                            self.add_direct_bigram_mem(prev.to_string(), next.to_string());
                         }
                     }
                 }
@@ -943,6 +1199,9 @@ impl UserStore {
                 }
                 _ => {}
             }
+        })?;
+        if corrupted || stale_wal {
+            self.needs_compact = true;
         }
         Ok(())
     }
@@ -984,6 +1243,46 @@ mod tests {
         }
         let reloaded = UserStore::open(&dir).unwrap();
         assert!(reloaded.lookup_user_t9("23744").iter().any(|(_, w)| w == "测试词"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tsv_escape_torn_utf8_wal_and_stale_gen() {
+        // Lossless TSV escaping preserves literal backslashes like Windows paths
+        let raw = "C:\\new\\test\tline1\nline2\r";
+        let esc = escape_tsv_field(raw);
+        assert_eq!(unescape_tsv_field(&esc), raw);
+
+        // Torn multi-byte UTF-8 at tail of user.wal must not degrade UserStore to in-memory
+        let dir = std::env::temp_dir().join("nona_user_torn_wal_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut store = UserStore::open(&dir).unwrap();
+            store.add_user_word("ni'hao", "你好", 1_000).unwrap();
+            store.learn_bigram("你好", "世界", 1_000);
+        }
+        // Append invalid UTF-8 bytes at tail of user.wal
+        {
+            let mut f = OpenOptions::new().append(true).open(dir.join("user.wal")).unwrap();
+            f.write_all(b"U\tce'shi\t\xe4\xb8").unwrap();
+        }
+        {
+            let mut reopened = UserStore::open(&dir).unwrap();
+            assert!(reopened.dir.is_some(), "must remain disk-backed after torn WAL");
+            assert!(reopened.lookup_user_t9("64426").iter().any(|(_, w)| w == "你好"));
+            assert!(reopened.predict_next_words("你好", 4).iter().any(|w| w == "世界"));
+            // Compact bumps snap_gen; simulate stale WAL leftover with older gen
+            reopened.compact_snapshot().unwrap();
+        }
+        std::fs::write(dir.join("user.wal"), "G\t0\nB\t你好\t世界\n").unwrap();
+        let after_stale = UserStore::open(&dir).unwrap();
+        let count = after_stale
+            .bigram_freq
+            .get("你好")
+            .and_then(|m| m.get("世界"))
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(count, 1, "stale WAL must not double-count compacted bigram");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

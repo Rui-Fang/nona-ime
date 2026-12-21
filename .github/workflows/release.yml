@@ -20,6 +20,10 @@ on:
           - arm64-v8a,armeabi-v7a
           - arm64-v8a,armeabi-v7a,x86_64
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -31,10 +35,23 @@ jobs:
       SHERPA_AAR_NAME: sherpa-onnx-static-link-onnxruntime-2.0.4.aar
       SHERPA_AAR_URL: https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar
       SHERPA_AAR_SHA256: 0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087
+      EXPECTED_CERT_SHA256: 30c35ba16d2d6351315b491524be1aba9c4dc9ca59efd041422b5312a438278c
+      CARGO_NDK_VERSION: 3.5.4
       BUILD_ABI: ${{ inputs.build_abi || 'arm64-v8a,armeabi-v7a' }}
       INPUT_TAG: ${{ inputs.tag }}
 
     steps:
+      - name: Verify signing secrets are configured (fail-closed)
+        env:
+          SIGN_KEY_BASE64: ${{ secrets.SIGN_KEY_BASE64 }}
+          SIGN_KEY_PWD: ${{ secrets.SIGN_KEY_PWD }}
+          SIGN_KEY_ALIAS: ${{ secrets.SIGN_KEY_ALIAS }}
+        run: |
+          if [ -z "${SIGN_KEY_BASE64:-}" ] || [ -z "${SIGN_KEY_PWD:-}" ] || [ -z "${SIGN_KEY_ALIAS:-}" ]; then
+            echo "ERROR: SIGN_KEY_BASE64, SIGN_KEY_PWD, and SIGN_KEY_ALIAS must all be configured for Release builds." >&2
+            exit 1
+          fi
+
       - name: Resolve release tag
         run: |
           if [ -n "${INPUT_TAG:-}" ]; then
@@ -79,13 +96,13 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rust/target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-${{ env.CARGO_NDK_VERSION }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ env.CARGO_NDK_VERSION }}-
 
-      - name: Install cargo-ndk if missing
+      - name: Install pinned cargo-ndk if missing
         run: |
           if ! command -v cargo-ndk >/dev/null 2>&1; then
-            cargo install cargo-ndk --locked
+            cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
           fi
 
       - name: Run Rust workspace unit tests
@@ -113,10 +130,10 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run JVM unit tests
-        run: ./gradlew :app:testFullDebugUnitTest -PbuildABI=arm64-v8a --console=plain
+      - name: Run JVM unit tests and Release lint
+        run: ./gradlew :app:testDebugUnitTest :app:lintRelease -PbuildABI=arm64-v8a --console=plain
 
-      - name: Build Full & Lite Release APKs
+      - name: Build signed Release APKs
         env:
           SIGN_KEY_BASE64: ${{ secrets.SIGN_KEY_BASE64 }}
           SIGN_KEY_PWD: ${{ secrets.SIGN_KEY_PWD }}
@@ -125,33 +142,35 @@ jobs:
           if [ -n "$RELEASE_TAG" ]; then
             export BUILD_VERSION_NAME="${RELEASE_TAG#v}"
           fi
-          ./gradlew :app:assembleFullRelease :app:assembleLiteRelease :app:assembleFullDebug \
-            -PbuildABI="$BUILD_ABI" --console=plain
+          ./gradlew :app:assembleRelease -PbuildABI="$BUILD_ABI" --console=plain
 
-      - name: Enforce strict privacy, package, and signature gate
-        env:
-          SIGN_KEY_BASE64: ${{ secrets.SIGN_KEY_BASE64 }}
+      - name: Enforce strict privacy, package, alignment, and fixed-certificate signature gate
         run: |
           shopt -s nullglob
-          APKS=(app/build/outputs/apk/*/*/*.apk)
-          for apk in "${APKS[@]}"; do
-            bash scripts/check_apk_privacy.sh "$apk" "online.rayf.nonaime"
-          done
-          if [ -n "${SIGN_KEY_BASE64:-}" ]; then
-            APKSIGNER="$ANDROID_HOME/build-tools/36.1.0/apksigner"
-            for apk in app/build/outputs/apk/*/release/*.apk; do
-              if [[ "$(basename "$apk")" == *-unsigned.apk ]]; then
-                echo "ERROR: Signing secrets are configured but unsigned APK was produced: $apk" >&2
-                exit 1
-              fi
-              "$APKSIGNER" verify --print-certs "$apk"
-            done
+          APKS=(app/build/outputs/apk/release/*.apk)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "ERROR: No release APKs produced" >&2
+            exit 1
           fi
+          APKSIGNER="$ANDROID_HOME/build-tools/36.1.0/apksigner"
+          for apk in "${APKS[@]}"; do
+            if [[ "$(basename "$apk")" == *-unsigned.apk ]]; then
+              echo "ERROR: Unsigned APK produced in release pipeline: $apk" >&2
+              exit 1
+            fi
+            bash scripts/check_apk_privacy.sh "$apk" "online.rayf.nonaime"
+            CERT_OUT="$("$APKSIGNER" verify --print-certs "$apk")"
+            echo "$CERT_OUT"
+            if ! echo "$CERT_OUT" | grep -qi "$EXPECTED_CERT_SHA256"; then
+              echo "ERROR: Release APK signing certificate SHA-256 mismatch (expected $EXPECTED_CERT_SHA256)" >&2
+              exit 1
+            fi
+          done
 
-      - name: Stage release files and SHA-256 checksums
+      - name: Stage signed release APKs and SHA-256 checksums
         run: |
           mkdir -p release-assets
-          cp app/build/outputs/apk/*/*/*.apk release-assets/
+          cp app/build/outputs/apk/release/*.apk release-assets/
           (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
           ls -lh release-assets/
           cat release-assets/SHA256SUMS.txt

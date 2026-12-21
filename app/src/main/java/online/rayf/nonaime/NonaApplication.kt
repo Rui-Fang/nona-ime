@@ -98,7 +98,7 @@ class NonaApplication : Application() {
         NonaPrefs.getInstance().internal.pid.apply {
             val currentPid = Process.myPid()
             lastPid = getValue()
-            setValue(currentPid)
+            sharedPrefs.edit(commit = true) { putInt(key, currentPid) }
         }
         ClipboardManager.init(ctx)
         CommonPhraseManager.init(ctx)

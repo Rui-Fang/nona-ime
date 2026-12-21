@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-verify:
@@ -30,6 +30,7 @@ jobs:
       SHERPA_AAR_NAME: sherpa-onnx-static-link-onnxruntime-2.0.4.aar
       SHERPA_AAR_URL: https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar
       SHERPA_AAR_SHA256: 0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087
+      CARGO_NDK_VERSION: 3.5.4
       BUILD_ABI: ${{ inputs.build_abi || 'arm64-v8a' }}
 
     steps:
@@ -66,13 +67,13 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rust/target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-${{ env.CARGO_NDK_VERSION }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ env.CARGO_NDK_VERSION }}-
 
-      - name: Install cargo-ndk if missing
+      - name: Install pinned cargo-ndk if missing
         run: |
           if ! command -v cargo-ndk >/dev/null 2>&1; then
-            cargo install cargo-ndk --locked
+            cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
           fi
 
       - name: Run Rust workspace unit tests
@@ -83,7 +84,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/assets/nona
-          key: nona-v2-assets-${{ hashFiles('scripts/fetch_v2_data.sh', 'data/**', 'rust/crates/nona-dict/**', 'rust/crates/nona-lm/**', 'rust/crates/nona-text/**', 'rust/crates/nona-cli/**') }}
+          key: nona-v2-assets-${{ hashFiles('scripts/fetch_v2_data.sh', 'scripts/build_v2_rust_and_assets.sh', 'data/**', 'rust/Cargo.lock', 'rust/crates/nona-pinyin/**', 'rust/crates/nona-dict/**', 'rust/crates/nona-lm/**', 'rust/crates/nona-text/**', 'rust/crates/nona-cli/**') }}
 
       - name: Build Rust JNI libraries and mmap assets
         env:
@@ -112,24 +113,26 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run JVM unit tests
-        run: ./gradlew :app:testFullDebugUnitTest -PbuildABI=arm64-v8a --console=plain
+      - name: Run JVM unit tests, androidTest compilation, and Release lint
+        run: |
+          ./gradlew :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:lintRelease \
+            -PbuildABI=arm64-v8a --console=plain
 
-      - name: Build Full & Lite APKs
+      - name: Build Debug & Release APKs
         env:
           SIGN_KEY_BASE64: ${{ secrets.SIGN_KEY_BASE64 }}
           SIGN_KEY_PWD: ${{ secrets.SIGN_KEY_PWD }}
           SIGN_KEY_ALIAS: ${{ secrets.SIGN_KEY_ALIAS }}
         run: |
-          ./gradlew :app:assembleFullDebug :app:assembleFullRelease :app:assembleLiteRelease \
+          ./gradlew :app:assembleDebug :app:assembleRelease \
             -PbuildABI="$BUILD_ABI" --console=plain
 
-      - name: Enforce strict privacy, package, and signature gate
+      - name: Enforce strict privacy, package, alignment, and signature gate
         env:
           SIGN_KEY_BASE64: ${{ secrets.SIGN_KEY_BASE64 }}
         run: |
           shopt -s nullglob
-          APKS=(app/build/outputs/apk/*/*/*.apk)
+          APKS=(app/build/outputs/apk/*/*.apk)
           if [ "${#APKS[@]}" -eq 0 ]; then
             echo "ERROR: No APKs found to verify" >&2
             exit 1
@@ -139,7 +142,12 @@ jobs:
           done
           if [ -n "${SIGN_KEY_BASE64:-}" ]; then
             APKSIGNER="$ANDROID_HOME/build-tools/36.1.0/apksigner"
-            for apk in app/build/outputs/apk/*/release/*.apk; do
+            REL_APKS=(app/build/outputs/apk/release/*.apk)
+            if [ "${#REL_APKS[@]}" -eq 0 ]; then
+              echo "ERROR: No release APKs produced" >&2
+              exit 1
+            fi
+            for apk in "${REL_APKS[@]}"; do
               if [[ "$(basename "$apk")" == *-unsigned.apk ]]; then
                 echo "ERROR: Signing secrets are configured but unsigned APK was produced: $apk" >&2
                 exit 1
@@ -151,7 +159,7 @@ jobs:
       - name: Stage APKs and SHA-256 checksums
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/*/*/*.apk dist/
+          cp app/build/outputs/apk/*/*.apk dist/
           (cd dist && sha256sum *.apk > SHA256SUMS.txt)
           ls -lh dist/
           cat dist/SHA256SUMS.txt
@@ -163,8 +171,28 @@ jobs:
           path: dist/*
           retention-days: 30
 
-      - name: Update rolling Nightly Pre-release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  update-nightly:
+    needs: build-and-verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: nightly-release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download built APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nona-ime-${{ inputs.build_abi || 'arm64-v8a' }}
+          path: dist
+
+      - name: Update rolling Nightly Pre-release in place
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -172,11 +200,18 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f nightly "${GITHUB_SHA}"
           git push -f origin nightly
+          NOTES="Automated build from \`main\` commit \`${GITHUB_SHA::8}\`."
           if gh release view nightly >/dev/null 2>&1; then
-            gh release delete nightly --yes
+            gh release upload nightly dist/* --clobber
+            gh release edit nightly \
+              --prerelease \
+              --latest=false \
+              --title "Nightly (${GITHUB_SHA::8})" \
+              --notes "$NOTES"
+          else
+            gh release create nightly dist/* \
+              --prerelease \
+              --latest=false \
+              --title "Nightly (${GITHUB_SHA::8})" \
+              --notes "$NOTES"
           fi
-          gh release create nightly dist/* \
-            --prerelease \
-            --latest=false \
-            --title "Nightly (${GITHUB_SHA::8})" \
-            --notes "Automated v2-rust build from \`main\` commit \`${GITHUB_SHA::8}\` (Full + Lite flavors)."

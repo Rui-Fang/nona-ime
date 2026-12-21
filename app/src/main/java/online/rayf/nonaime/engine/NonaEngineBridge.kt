@@ -64,11 +64,13 @@ object NonaEngineBridge {
         czFd: Int, czOff: Long, czLen: Long,
         stFd: Int, stOff: Long, stLen: Long,
         enFd: Int, enOff: Long, enLen: Long,
+        twFd: Int, twOff: Long, twLen: Long,
+        hkFd: Int, hkOff: Long, hkLen: Long,
         userDir: String
     ): Long
 
     @JvmStatic
-    external fun nativeDestroy(handle: Long)
+    external fun nativeDestroy(handle: Long, flushBeforeDestroy: Boolean = true)
 
     @JvmStatic
     external fun nativeProcessEvent(
@@ -97,10 +99,13 @@ object NonaEngineBridge {
     external fun nativeSetSurroundingContext(handle: Long, textBefore: String)
 
     @JvmStatic
+    external fun nativeConvertOpenCc(handle: Long, text: String): String?
+
+    @JvmStatic
     external fun nativeFlushUserStore(handle: Long)
 
     @JvmStatic
-    external fun nativeCompileDict(inputPath: String, outputPath: String): Int
+    external fun nativeCompileDict(handle: Long, inputPath: String, outputPath: String): Int
 
     @JvmStatic
     external fun nativeInspectNdict(path: String): Int

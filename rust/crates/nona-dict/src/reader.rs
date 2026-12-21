@@ -114,6 +114,11 @@ impl NdictView {
     /// # Safety
     /// Caller must ensure `file` remains valid during `mmap` creation and the underlying region is immutable.
     pub unsafe fn from_file_slice(file: &File, offset: u64, len: usize) -> Result<Self, DictError> {
+        let file_len = file.metadata()?.len();
+        let end = offset.checked_add(len as u64).ok_or(DictError::InvalidHeader)?;
+        if len == 0 || end > file_len {
+            return Err(DictError::Corrupted("file slice out of bounds"));
+        }
         let mmap = memmap2::MmapOptions::new().offset(offset).len(len).map(file)?;
         Self::from_backing(Backing::Mmap(mmap), 0, len)
     }

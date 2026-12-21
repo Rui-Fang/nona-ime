@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DEST="${1:-/root/nona_v2_raw}"
-mkdir -p "$DEST/tarballs" "$DEST/extracted" "$DEST/opencc"
+mkdir -p "$DEST/tarballs" "$DEST/extracted" "$DEST/opencc" "$DEST/rime-ice" "$DEST/chewing-data"
 
 fetch_and_verify() {
   local url="$1"
@@ -45,6 +45,16 @@ fetch_and_verify \
   "opencc-ver.1.4.2.tar.gz" \
   "8e5f5cf7fe195bd9b9be851adc9738c1ef7dc5c24441dd5878a56db4087a9a70"
 
+fetch_and_verify \
+  "https://github.com/iDvel/rime-ice/archive/a324536f15d62f0f46315c4ee93f58d01d294342.tar.gz" \
+  "rime-ice-a324536f15d6.tar.gz" \
+  "ddcac42009c808af9dd9e193bf3857729c4bce07824a102527df218265280b15"
+
+fetch_and_verify \
+  "https://github.com/chewing/libchewing-data/archive/c44e81aef24b06f1509f19e1be54c99812d0c43f.tar.gz" \
+  "libchewing-data-c44e81aef24b.tar.gz" \
+  "8a3847b7f4b2d5493b0abbbffcd409c1844703e10b6a31572abc1a3ceb5017b3"
+
 if [ ! -f "$DEST/extracted/lm_sc.arpa" ]; then
   echo "Extracting lm_sc.arpa..."
   tar --zstd -xf "$DEST/tarballs/lm_sc.arpa-20260629.tar.zst" -C "$DEST/extracted"
@@ -65,7 +75,16 @@ if [ ! -f "$DEST/opencc/STPhrases.txt" ]; then
   echo "Extracting OpenCC dictionaries..."
   tar -xzf "$DEST/tarballs/opencc-ver.1.4.2.tar.gz" --strip-components=3 -C "$DEST/opencc" "OpenCC-ver.1.4.2/data/dictionary"
 fi
+if [ ! -f "$DEST/rime-ice/cn_dicts/base.dict.yaml" ]; then
+  echo "Extracting rime-ice dictionaries..."
+  tar -xzf "$DEST/tarballs/rime-ice-a324536f15d6.tar.gz" --strip-components=1 -C "$DEST/rime-ice"
+fi
+if [ ! -f "$DEST/chewing-data/dict/chewing/tsi.csv" ]; then
+  echo "Extracting libchewing-data Taiwan dictionary..."
+  tar -xzf "$DEST/tarballs/libchewing-data-c44e81aef24b.tar.gz" --strip-components=1 -C "$DEST/chewing-data"
+fi
 
 ls -lh "$DEST/extracted"
-ls -lh "$DEST/opencc" | head -n 25
+ls -lh "$DEST/rime-ice/cn_dicts"
+ls -lh "$DEST/chewing-data/dict/chewing/tsi.csv"
 echo "FETCH_V2_DATA_OK"

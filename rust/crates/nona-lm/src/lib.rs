@@ -5,7 +5,10 @@ pub mod compiler;
 pub mod format;
 pub mod reader;
 
-pub use compiler::{compile_arpa_to_file, ArpaCompileOptions};
+pub use compiler::{
+    compile_arpa_to_bytes, compile_arpa_to_bytes_calibrated, compile_arpa_to_file,
+    compile_arpa_to_file_calibrated, ArpaCompileOptions,
+};
 pub use format::NLM_MAGIC;
 pub use reader::{LmState, NlmView};
 

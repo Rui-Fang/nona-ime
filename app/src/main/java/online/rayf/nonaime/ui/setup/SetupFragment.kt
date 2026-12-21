@@ -22,7 +22,7 @@ class SetupFragment : Fragment() {
 
     private var isDone: Boolean = false
         set(value) {
-            if (value && page.isLastPage()) viewModel.isAllDone.value = true
+            viewModel.isAllDone.value = !SetupPage.hasUndonePage()
             with(binding) {
                 hintText.text = page.getHintText(requireContext())
                 actionButton.visibility = if (value) View.GONE else View.VISIBLE

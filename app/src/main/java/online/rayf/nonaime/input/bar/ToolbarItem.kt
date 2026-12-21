@@ -97,8 +97,6 @@ sealed class ToolbarItem {
         private const val TOKEN_SEPARATOR = ","
 
         const val ACTION_CHTTRANS = "chttrans"
-        const val ACTION_PUNCTUATION = "punctuation"
-        const val ACTION_FULLWIDTH = "fullwidth"
         const val ACTION_PINYIN_PREDICTION = "pinyin-prediction"
 
         val KNOWN_ACTIONS: List<KnownActionMeta> = listOf(
@@ -134,7 +132,7 @@ sealed class ToolbarItem {
                 }
                 token.startsWith(ACTION_PREFIX) -> {
                     val name = token.removePrefix(ACTION_PREFIX).trim()
-                    if (isValidActionName(name)) PinnedAction(name) else null
+                    if (name in KNOWN_ACTIONS_BY_NAME) PinnedAction(name) else null
                 }
                 else -> null
             }

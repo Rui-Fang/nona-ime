@@ -25,7 +25,7 @@ impl Default for ArpaCompileOptions {
         Self {
             min_bigram_prob: None,
             min_trigram_prob: None,
-            predict_top_k: 6,
+            predict_top_k: 12,
         }
     }
 }
@@ -83,7 +83,27 @@ pub fn compile_arpa_to_file(
     out_path: impl AsRef<Path>,
     opts: &ArpaCompileOptions,
 ) -> Result<usize, LmError> {
-    let bytes = compile_arpa_to_bytes(arpa_path, opts)?;
+    compile_arpa_to_file_calibrated(arpa_path, out_path, opts, None, 0.0, &[])
+}
+
+/// Compile ARPA 3-gram LM with optional probability-space unigram calibration (blending depressed
+/// ARPA unigrams toward modern corpus unigrams `unigram_blend` with weight `blend_alpha`) and
+/// optional modern OOV unigram injection (`extra_oov_unigrams`, capped below the 19-bit vocab limit).
+pub fn compile_arpa_to_file_calibrated(
+    arpa_path: impl AsRef<Path>,
+    out_path: impl AsRef<Path>,
+    opts: &ArpaCompileOptions,
+    unigram_blend: Option<&FxHashMap<String, f32>>,
+    blend_alpha: f32,
+    extra_oov_unigrams: &[(String, f32)],
+) -> Result<usize, LmError> {
+    let bytes = compile_arpa_to_bytes_calibrated(
+        arpa_path,
+        opts,
+        unigram_blend,
+        blend_alpha,
+        extra_oov_unigrams,
+    )?;
     let tmp = out_path.as_ref().with_extension("nlm.tmp");
     {
         let mut f = File::create(&tmp)?;
@@ -97,6 +117,16 @@ pub fn compile_arpa_to_file(
 pub fn compile_arpa_to_bytes(
     arpa_path: impl AsRef<Path>,
     opts: &ArpaCompileOptions,
+) -> Result<Vec<u8>, LmError> {
+    compile_arpa_to_bytes_calibrated(arpa_path, opts, None, 0.0, &[])
+}
+
+pub fn compile_arpa_to_bytes_calibrated(
+    arpa_path: impl AsRef<Path>,
+    opts: &ArpaCompileOptions,
+    unigram_blend: Option<&FxHashMap<String, f32>>,
+    blend_alpha: f32,
+    extra_oov_unigrams: &[(String, f32)],
 ) -> Result<Vec<u8>, LmError> {
     let f = File::open(arpa_path)?;
     let reader = BufReader::with_capacity(1 << 20, f);
@@ -128,6 +158,54 @@ pub fn compile_arpa_to_bytes(
     let mut section = 0u8; // 1 = 1-grams, 2 = 2-grams, 3 = 3-grams
     let mut vocab_frozen = false;
 
+    let finalize_vocab = |raw_unis: &mut Vec<RawUni>, vocab_map: &mut FxHashMap<String, u32>| -> Result<(), LmError> {
+        let alpha = blend_alpha.clamp(0.0, 1.0) as f64;
+        if let Some(blend) = unigram_blend {
+            if alpha > 0.0 {
+                for u in raw_unis.iter_mut() {
+                    if let Some(&p_ext) = blend.get(&u.word) {
+                        let p_lm = (u.prob as f64) / 1000.0;
+                        let p_e = p_ext as f64;
+                        // Probability-space mixture (lifts stale/split conversational unigrams like `你好`
+                        // while preserving already-strong ARPA unigrams and 2-gram/3-gram grammar)
+                        let mixed = ((1.0 - alpha) * 10.0f64.powf(p_lm) + alpha * 10.0f64.powf(p_e))
+                            .max(1e-12)
+                            .log10() as f32;
+                        u.prob = to_q1000(mixed);
+                    }
+                }
+            }
+        }
+        let mut existing: rustc_hash::FxHashSet<String> =
+            raw_unis.iter().map(|u| u.word.clone()).collect();
+        let max_vocab = (WORD_ID_MASK as usize).saturating_sub(16);
+        for (word, prob) in extra_oov_unigrams {
+            if raw_unis.len() >= max_vocab {
+                break;
+            }
+            if !word.is_empty() && existing.insert(word.clone()) {
+                raw_unis.push(RawUni {
+                    word: word.clone(),
+                    prob: to_q1000(*prob),
+                    bow: 0,
+                });
+            }
+        }
+        drop(existing);
+
+        // Sort unigrams lexicographically by UTF-8 bytes so word_id is binary-searchable!
+        raw_unis.sort_unstable_by(|a, b| a.word.as_bytes().cmp(b.word.as_bytes()));
+        raw_unis.dedup_by(|a, b| a.word == b.word);
+        if raw_unis.len() > WORD_ID_MASK as usize {
+            return Err(LmError::Parse("vocab exceeds 19-bit word_id limit".into()));
+        }
+        vocab_map.reserve(raw_unis.len());
+        for (i, u) in raw_unis.iter().enumerate() {
+            vocab_map.insert(u.word.clone(), i as u32);
+        }
+        Ok(())
+    };
+
     for line_res in reader.lines() {
         let line = line_res?;
         let trimmed = line.trim();
@@ -139,16 +217,7 @@ pub fn compile_arpa_to_bytes(
                 "\\1-grams:" => section = 1,
                 "\\2-grams:" => {
                     if !vocab_frozen {
-                        // Sort unigrams lexicographically by UTF-8 bytes so word_id is binary-searchable!
-                        raw_unis.sort_unstable_by(|a, b| a.word.as_bytes().cmp(b.word.as_bytes()));
-                        raw_unis.dedup_by(|a, b| a.word == b.word);
-                        if raw_unis.len() > WORD_ID_MASK as usize {
-                            return Err(LmError::Parse("vocab exceeds 19-bit word_id limit".into()));
-                        }
-                        vocab_map.reserve(raw_unis.len());
-                        for (i, u) in raw_unis.iter().enumerate() {
-                            vocab_map.insert(u.word.clone(), i as u32);
-                        }
+                        finalize_vocab(&mut raw_unis, &mut vocab_map)?;
                         vocab_frozen = true;
                     }
                     section = 2;
@@ -225,11 +294,7 @@ pub fn compile_arpa_to_bytes(
     }
 
     if !vocab_frozen {
-        raw_unis.sort_unstable_by(|a, b| a.word.as_bytes().cmp(b.word.as_bytes()));
-        raw_unis.dedup_by(|a, b| a.word == b.word);
-        for (i, u) in raw_unis.iter().enumerate() {
-            vocab_map.insert(u.word.clone(), i as u32);
-        }
+        finalize_vocab(&mut raw_unis, &mut vocab_map)?;
     }
 
     let vocab_count = raw_unis.len() as u32;

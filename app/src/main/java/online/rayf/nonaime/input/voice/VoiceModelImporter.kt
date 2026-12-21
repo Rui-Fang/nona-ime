@@ -1,18 +1,24 @@
 /*
  * SPDX-License-Identifier: LGPL-2.1-or-later
- * SPDX-FileCopyrightText: Copyright 2026 Fcitx5 T9 Contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Nona IME Contributors
  */
 package online.rayf.nonaime.input.voice
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import online.rayf.nonaime.R
 import online.rayf.nonaime.utils.extract
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import timber.log.Timber
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.InputStream
+import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
 
 data class DetectedVoiceModelDirs(
@@ -30,16 +36,21 @@ data class VoiceModelImportResult(
 )
 
 /**
- * Offline SAF `.zip` importer for local `sherpa-onnx` streaming (Pass 1) and
- * refine (Pass 2) voice models. Uses hardened Zip-Slip extraction and atomic
- * staging so partial/corrupt archives never break existing installed models.
+ * Offline SAF archive importer (`.zip`, `.tar.bz2`, `.tar.gz`, `.tar`) for local `sherpa-onnx`
+ * streaming (Pass 1) and refine (Pass 2) voice models. Serialized via [Mutex], stages inside
+ * `primaryRoot` (same quota partition for O(1) atomic `renameTo`), and enforces path-traversal
+ * and total-byte caps on every archive format.
  */
 object VoiceModelImporter {
 
-    private const val MAX_VOICE_ZIP_BYTES = 1024L * 1024L * 1024L // 1 GB cap
+    private const val MAX_VOICE_ARCHIVE_BYTES = 1024L * 1024L * 1024L // 1 GB cap
+    private const val STAGING_PREFIX = ".asr_import_"
+    private val importMutex = Mutex()
+
+    fun isBusy(): Boolean = importMutex.isLocked
 
     /**
-     * Detect streaming and/or refine model directories inside an extracted zip root.
+     * Detect streaming and/or refine model directories inside an extracted archive root.
      * Supports:
      * 1. `<root>/streaming` and/or `<root>/refine`
      * 2. `<root>/<single-wrapper>/streaming` and/or `<root>/<single-wrapper>/refine`
@@ -48,7 +59,6 @@ object VoiceModelImporter {
     fun detectModelDirs(root: File): DetectedVoiceModelDirs {
         if (!root.isDirectory) return DetectedVoiceModelDirs(null, null)
 
-        // Check direct streaming/ & refine/ layout first
         val directStreaming = File(root, "streaming").takeIf {
             VoiceModelLocator.inspectStreamingDir(it) != null
         }
@@ -59,7 +69,6 @@ object VoiceModelImporter {
             return DetectedVoiceModelDirs(directStreaming, directRefine)
         }
 
-        // Ignore macOS metadata folder when unwrapping a single container directory
         val visibleChildren = root.listFiles()
             ?.filter { it.name != "__MACOSX" && !it.name.startsWith(".") }
             .orEmpty()
@@ -70,7 +79,6 @@ object VoiceModelImporter {
             }
         }
 
-        // Direct single-model archive (streaming has encoder+decoder; refine has model*.onnx)
         if (VoiceModelLocator.inspectStreamingDir(root) != null) {
             return DetectedVoiceModelDirs(streamingDir = root, refineDir = null)
         }
@@ -78,6 +86,110 @@ object VoiceModelImporter {
             return DetectedVoiceModelDirs(streamingDir = null, refineDir = root)
         }
         return DetectedVoiceModelDirs(null, null)
+    }
+
+    /**
+     * Auto-detect `.zip`, `.tar.bz2` (`BZh`), `.tar.gz` (`0x1F 0x8B`), or plain `.tar` by magic bytes
+     * and extract strictly inside [destDir] with canonical path traversal checks and [maxTotalBytes] cap.
+     */
+    internal fun extractArchiveTo(
+        inputStream: InputStream,
+        destDir: File,
+        maxTotalBytes: Long = MAX_VOICE_ARCHIVE_BYTES
+    ) {
+        val bis = BufferedInputStream(inputStream, 64 * 1024)
+        bis.mark(16)
+        val header = ByteArray(4)
+        val read = bis.read(header)
+        bis.reset()
+
+        val isZip = read >= 4 &&
+            header[0] == 0x50.toByte() &&
+            header[1] == 0x4B.toByte() &&
+            (header[2] == 0x03.toByte() || header[2] == 0x05.toByte() || header[2] == 0x07.toByte())
+        val isBzip2 = read >= 3 &&
+            header[0] == 0x42.toByte() &&
+            header[1] == 0x5A.toByte() &&
+            header[2] == 0x68.toByte()
+        val isGzip = read >= 2 &&
+            header[0] == 0x1F.toByte() &&
+            header[1] == 0x8B.toByte()
+
+        when {
+            isZip -> {
+                ZipInputStream(bis).use { zis ->
+                    zis.extract(destDir, maxTotalBytes = maxTotalBytes)
+                }
+            }
+            isBzip2 -> {
+                BZip2CompressorInputStream(bis, true).use { bzis ->
+                    TarArchiveInputStream(bzis).use { tis ->
+                        extractTarSafely(tis, destDir, maxTotalBytes)
+                    }
+                }
+            }
+            isGzip -> {
+                GZIPInputStream(bis).use { gzis ->
+                    TarArchiveInputStream(gzis).use { tis ->
+                        extractTarSafely(tis, destDir, maxTotalBytes)
+                    }
+                }
+            }
+            else -> {
+                TarArchiveInputStream(bis).use { tis ->
+                    extractTarSafely(tis, destDir, maxTotalBytes)
+                }
+            }
+        }
+    }
+
+    private fun extractTarSafely(
+        tis: TarArchiveInputStream,
+        destDir: File,
+        maxTotalBytes: Long
+    ) {
+        val canonicalDest = destDir.canonicalPath
+        val prefix = if (canonicalDest.endsWith(File.separator)) canonicalDest else canonicalDest + File.separator
+        val buf = ByteArray(16 * 1024)
+        var totalWritten = 0L
+        var entry = tis.nextEntry
+        while (entry != null) {
+            val name = entry.name
+            if (name.isNotEmpty()) {
+                val target = File(destDir, name)
+                val canonicalTarget = target.canonicalPath
+                if (canonicalTarget != canonicalDest && !canonicalTarget.startsWith(prefix)) {
+                    throw SecurityException("Tar entry outside target directory: $name")
+                }
+                when {
+                    entry.isDirectory -> {
+                        target.mkdirs()
+                    }
+                    entry.isSymbolicLink || entry.isLink || entry.isFIFO || entry.isBlockDevice || entry.isCharacterDevice -> {
+                        // Ignore symlinks, hardlinks, FIFOs, and device nodes for security
+                    }
+                    entry.isFile -> {
+                        if (canonicalTarget == canonicalDest) {
+                            throw SecurityException("Tar file entry resolves to root directory: $name")
+                        }
+                        target.parentFile?.mkdirs()
+                        target.outputStream().use { out ->
+                            while (true) {
+                                val n = tis.read(buf)
+                                if (n <= 0) break
+                                totalWritten += n
+                                if (totalWritten > maxTotalBytes) {
+                                    throw SecurityException("Archive uncompressed size exceeds limit ($maxTotalBytes bytes)")
+                                }
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    // Ignore symlinks, hardlinks, FIFOs, and device nodes for security
+                }
+            }
+            entry = tis.nextEntry
+        }
     }
 
     private fun replaceDirectory(source: File, target: File) {
@@ -109,57 +221,63 @@ object VoiceModelImporter {
         }
     }
 
-    suspend fun importZip(context: Context, inputStream: InputStream): VoiceModelImportResult {
-        val appCtx = context.applicationContext
-        val stagingRoot = File(appCtx.cacheDir, "asr_import_${System.currentTimeMillis()}")
-        return try {
-            val detected = withContext(Dispatchers.IO) {
-                // Sweep any leftover staging dirs from previously cancelled imports
-                appCtx.cacheDir.listFiles()
-                    ?.filter { it.isDirectory && it.name.startsWith("asr_import_") }
-                    ?.forEach { it.deleteRecursively() }
-                stagingRoot.mkdirs()
-                ZipInputStream(inputStream.buffered()).use { zis ->
-                    zis.extract(stagingRoot, maxTotalBytes = MAX_VOICE_ZIP_BYTES)
-                }
-                detectModelDirs(stagingRoot)
-            }
-            if (!detected.hasAny) {
-                throw IllegalArgumentException(appCtx.getString(R.string.voice_import_invalid_archive))
-            }
+    suspend fun importZip(context: Context, inputStream: InputStream): VoiceModelImportResult =
+        importArchive(context, inputStream)
 
-            // Unload recognizers before touching model files on disk
-            LocalVoiceEngine.unloadAllNow("saf_import")
+    suspend fun importArchive(context: Context, inputStream: InputStream): VoiceModelImportResult =
+        importMutex.withLock {
+            val appCtx = context.applicationContext
+            val primaryRoot = VoiceModelLocator.primaryAsrDir(appCtx)
+            val stagingRoot = File(primaryRoot, "$STAGING_PREFIX${System.currentTimeMillis()}")
+            try {
+                val detected = withContext(Dispatchers.IO) {
+                    primaryRoot.mkdirs()
+                    // Sweep stale staging dirs from previously interrupted imports safely under importMutex
+                    primaryRoot.listFiles()
+                        ?.filter { it.isDirectory && it.name.startsWith(STAGING_PREFIX) }
+                        ?.forEach { it.deleteRecursively() }
+                    appCtx.cacheDir.listFiles()
+                        ?.filter { it.isDirectory && it.name.startsWith("asr_import_") }
+                        ?.forEach { it.deleteRecursively() }
+                    stagingRoot.mkdirs()
+                    extractArchiveTo(inputStream, stagingRoot, maxTotalBytes = MAX_VOICE_ARCHIVE_BYTES)
+                    detectModelDirs(stagingRoot)
+                }
+                if (!detected.hasAny) {
+                    throw IllegalArgumentException(appCtx.getString(R.string.voice_import_invalid_archive))
+                }
 
-            val inventory = withContext(Dispatchers.IO) {
-                val primaryRoot = VoiceModelLocator.primaryAsrDir(appCtx)
-                primaryRoot.mkdirs()
-                detected.streamingDir?.let { src ->
-                    replaceDirectory(src, File(primaryRoot, "streaming"))
+                // Unload recognizers before touching model files on disk
+                LocalVoiceEngine.unloadAllNow("saf_import")
+
+                val inventory = withContext(Dispatchers.IO) {
+                    primaryRoot.mkdirs()
+                    detected.streamingDir?.let { src ->
+                        replaceDirectory(src, File(primaryRoot, "streaming"))
+                    }
+                    detected.refineDir?.let { src ->
+                        replaceDirectory(src, File(primaryRoot, "refine"))
+                    }
+                    LocalVoiceEngine.invalidateModelCache()
+                    LocalVoiceEngine.inspectModels(appCtx)
                 }
-                detected.refineDir?.let { src ->
-                    replaceDirectory(src, File(primaryRoot, "refine"))
+                Timber.i(
+                    "Imported offline voice model archive: streaming=${detected.streamingDir != null}, " +
+                        "refine=${detected.refineDir != null}"
+                )
+                VoiceModelImportResult(
+                    importedStreaming = detected.streamingDir != null,
+                    importedRefine = detected.refineDir != null,
+                    inventory = inventory
+                )
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    stagingRoot.deleteRecursively()
                 }
-                LocalVoiceEngine.invalidateModelCache()
-                LocalVoiceEngine.inspectModels(appCtx)
-            }
-            Timber.i(
-                "Imported offline voice model archive: streaming=${detected.streamingDir != null}, " +
-                    "refine=${detected.refineDir != null}"
-            )
-            VoiceModelImportResult(
-                importedStreaming = detected.streamingDir != null,
-                importedRefine = detected.refineDir != null,
-                inventory = inventory
-            )
-        } finally {
-            withContext(NonCancellable + Dispatchers.IO) {
-                stagingRoot.deleteRecursively()
             }
         }
-    }
 
-    suspend fun clearAllModels(context: Context) {
+    suspend fun clearAllModels(context: Context) = importMutex.withLock {
         val appCtx = context.applicationContext
         LocalVoiceEngine.unloadAllNow("user_clear_models")
         withContext(Dispatchers.IO) {

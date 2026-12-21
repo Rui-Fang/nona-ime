@@ -68,6 +68,7 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
     private var currentT9Options: List<T9SyllableOption> = emptyList()
     private var currentHasLocks: Boolean = false
     private var currentOffset: Int = 0
+    private var primaryEngineIndex: Int = 0
     private var singleCharOnly: Boolean = false
     private var bsRepeating = false
     private var bsConsumed = false
@@ -234,7 +235,7 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
             }
             val fontSp = NonaPrefs.getInstance().keyboard.candidateFontSize.getValue().toFloat()
             val tf = customTypeface ?: Typeface.DEFAULT
-            holder.tv.text = c.display
+            holder.tv.text = CandidateStripView.sanitizeDisplay(c.display, maxCodePoints = 48)
             holder.tv.textSize = fontSp
             holder.tv.typeface = tf
             if (c.comment.isNotEmpty()) {
@@ -247,7 +248,7 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
             }
             if (t != null) {
                 holder.tv.setTextColor(
-                    if (item.engineIndex == 0) t.accentKeyBackgroundColor else t.candidateTextColor
+                    if (item.engineIndex == primaryEngineIndex) t.accentKeyBackgroundColor else t.candidateTextColor
                 )
                 holder.commentTv.setTextColor(t.candidateCommentColor)
                 holder.root.background = touchRipple(t, 6f)
@@ -488,7 +489,7 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
 
         val optionsChanged = currentT9Options != t9Options
         currentT9Options = t9Options
-        val showLeft = t9Options.isNotEmpty() || hasLocks || candidates.any { isSingleCjk(it.display) }
+        val showLeft = t9Options.isNotEmpty() || hasLocks || singleCharOnly || candidates.any { isSingleCjk(it.display) }
         leftColumn.visibility = if (showLeft) VISIBLE else GONE
         railDivider.visibility = if (showLeft) VISIBLE else GONE
         syllableRailView.visibility = if (t9Options.isNotEmpty()) VISIBLE else GONE
@@ -503,6 +504,14 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         rebuildCandidateList()
     }
 
+    fun updateOffset(offset: Int) {
+        val clamped = offset.coerceAtLeast(0)
+        if (currentOffset != clamped && rawCandidates.isNotEmpty()) {
+            currentOffset = clamped
+            rebuildCandidateList()
+        }
+    }
+
     private fun rebuildCandidateList() {
         val emojiMode = NonaPrefs.getInstance().keyboard.candidateEmojiMode.getValue()
         val totalSpan = gridLayoutManager.spanCount
@@ -510,7 +519,7 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         val demoted = ArrayList<DisplayCandidate>()
         for (i in rawCandidates.indices) {
             val c = rawCandidates[i]
-            val hasEmoji = isEmojiCandidate(c.display)
+            val hasEmoji = CandidateStripView.isEmojiCandidate(c.display)
             if (hasEmoji && emojiMode == CandidateEmojiMode.Off) continue
             if (singleCharOnly && !isSingleCjk(c.display)) continue
             val item = DisplayCandidate(i, c, computeSpanUnits(c.display, totalSpan))
@@ -521,6 +530,7 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
             }
         }
         primary.addAll(demoted)
+        primaryEngineIndex = primary.firstOrNull()?.engineIndex ?: 0
 
         // Skip candidates already visible in top bar when not filtering (matching v0.1 dedup offset)
         val startIdx = if (!singleCharOnly && currentOffset in 1 until primary.size) currentOffset else 0
@@ -553,15 +563,5 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
             units <= 9.5f -> (totalSpan / 2).coerceAtLeast(6)
             else -> totalSpan
         }.coerceAtMost(totalSpan)
-    }
-
-    private fun isEmojiCandidate(s: String): Boolean {
-        var i = 0
-        while (i < s.length) {
-            val cp = s.codePointAt(i)
-            if (cp in 0x1F300..0x1FAFF || cp in 0x2600..0x27BF) return true
-            i += Character.charCount(cp)
-        }
-        return false
     }
 }

@@ -7,8 +7,8 @@ package online.rayf.nonaime.data.theme
 import android.content.res.Configuration
 import online.rayf.nonaime.data.prefs.NonaPrefs
 import online.rayf.nonaime.data.prefs.PrefGroup
-import online.rayf.nonaime.utils.WeakHashSet
 import online.rayf.nonaime.utils.isDarkMode
+import java.util.concurrent.CopyOnWriteArraySet
 
 object ThemeManager {
 
@@ -52,7 +52,9 @@ object ThemeManager {
         ThemePreset.WeChatDark,
         ThemePreset.DeepBlue,
         ThemePreset.Monokai,
-        ThemePreset.AMOLEDBlack
+        ThemePreset.AMOLEDBlack,
+        ThemePreset.TransparentLight,
+        ThemePreset.TransparentDark
     )
 
     val DefaultTheme = ThemePreset.PenguinDark
@@ -73,7 +75,7 @@ object ThemeManager {
         }
 
     private var isDarkMode = false
-    private val onChangeListeners = WeakHashSet<OnThemeChangeListener>()
+    private val onChangeListeners = CopyOnWriteArraySet<OnThemeChangeListener>()
 
     fun getTheme(name: String): Theme? =
         customThemes.find { it.name == name }
@@ -98,6 +100,10 @@ object ThemeManager {
 
     private fun fireChange() {
         onChangeListeners.forEach { it.onThemeChange(_activeTheme) }
+    }
+
+    fun notifyFontChanged() {
+        fireChange()
     }
 
     fun saveTheme(theme: Theme.Custom) {

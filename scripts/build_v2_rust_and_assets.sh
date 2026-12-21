@@ -40,6 +40,6 @@ if [[ "$SKIP_SO" -eq 0 ]]; then
     abi="$(echo "$abi" | xargs)"
     [[ -n "$abi" ]] && ABI_FLAGS+=("-t" "$abi")
   done
-  (cd "$ROOT/rust" && cargo ndk "${ABI_FLAGS[@]}" -P 23 -o "$JNILIBS_OUT" build --release -p nona-jni)
+  (cd "$ROOT/rust" && cargo ndk "${ABI_FLAGS[@]}" --platform 23 -o "$JNILIBS_OUT" build --release -p nona-jni)
   ls -lh "$JNILIBS_OUT"/*/libnona_engine.so
 fi

@@ -137,7 +137,7 @@
     <string name="haptic_on_repeat">重複按鍵時的觸覺回饋</string>
     <string name="redo">重做</string>
     <string name="status_area">狀態區</string>
-    <string name="hide_keyboard">隱藏鍵盤</string>
+    <string name="hide_keyboard">收起鍵盤</string>
     <string name="emoji_and_symbols">表情和符號</string>
     <string name="key_border_stroke">啟用按鍵邊框描邊</string>
     <string name="preferred_voice_input">首選語音輸入</string>

@@ -4,11 +4,19 @@
  */
 package online.rayf.nonaime.ui.main.settings.behavior
 
+import android.content.res.ColorStateList
 import android.os.Bundle
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.Menu
 import android.view.MenuInflater
 import android.view.MenuItem
 import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.view.MenuProvider
 import androidx.lifecycle.Lifecycle
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -17,7 +25,9 @@ import online.rayf.nonaime.R
 import online.rayf.nonaime.data.prefs.NonaPrefs
 import online.rayf.nonaime.input.bar.ToolbarItem
 import online.rayf.nonaime.ui.common.ReorderableListFragment
+import online.rayf.nonaime.utils.dp
 import online.rayf.nonaime.utils.item
+import online.rayf.nonaime.utils.m3Color
 
 class ToolbarSettingsFragment : ReorderableListFragment<ToolbarItem>() {
 
@@ -66,10 +76,43 @@ class ToolbarSettingsFragment : ReorderableListFragment<ToolbarItem>() {
         val ctx = requireContext()
         val available = allCandidates.filter { it !in entries }
         if (available.isEmpty()) return
-        val labels = available.map { it.displayLabel(ctx) }.toTypedArray()
+        val iconTint = ColorStateList.valueOf(
+            ctx.m3Color(com.google.android.material.R.attr.colorOnSurfaceVariant)
+        )
+        val textColor = ctx.m3Color(com.google.android.material.R.attr.colorOnSurface)
+        val adapter = object : ArrayAdapter<ToolbarItem>(ctx, 0, available) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val row = (convertView as? LinearLayout) ?: LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = ctx.dp(48)
+                    setPadding(ctx.dp(24), ctx.dp(10), ctx.dp(24), ctx.dp(10))
+                    addView(
+                        ImageView(ctx).apply {
+                            imageTintList = iconTint
+                            scaleType = ImageView.ScaleType.CENTER_INSIDE
+                        },
+                        LinearLayout.LayoutParams(ctx.dp(22), ctx.dp(22))
+                    )
+                    addView(
+                        TextView(ctx).apply {
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+                            setTextColor(textColor)
+                        },
+                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginStart = ctx.dp(16)
+                        }
+                    )
+                }
+                val item = available[position]
+                (row.getChildAt(0) as ImageView).setImageResource(itemIconRes(item))
+                (row.getChildAt(1) as TextView).text = item.displayLabel(ctx)
+                return row
+            }
+        }
         MaterialAlertDialogBuilder(ctx)
             .setTitle(R.string.add)
-            .setItems(labels) { _, which ->
+            .setAdapter(adapter) { _, which ->
                 available.getOrNull(which)?.let { addEntry(it) }
             }
             .setNegativeButton(android.R.string.cancel, null)

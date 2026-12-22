@@ -133,7 +133,7 @@
     <string name="haptic_on_repeat">重复按键时的振动反馈</string>
     <string name="redo">重做</string>
     <string name="status_area">状态区域</string>
-    <string name="hide_keyboard">隐藏键盘</string>
+    <string name="hide_keyboard">收起键盘</string>
     <string name="emoji_and_symbols">表情和符号</string>
     <string name="key_border_stroke">启用按键边框描边</string>
     <string name="preferred_voice_input">首选语音输入</string>

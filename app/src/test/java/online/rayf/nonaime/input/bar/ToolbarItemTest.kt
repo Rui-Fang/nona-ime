@@ -50,6 +50,11 @@ class ToolbarItemTest {
         val candidates = ToolbarItem.allCandidates()
         assertEquals(candidates.size, candidates.toSet().size)
         assertTrue(ToolbarItem.PinnedAction("chttrans") in candidates)
+        assertTrue(ToolbarItem.BuiltinItem(ToolbarItem.Builtin.HideKeyboard) in candidates)
+        assertEquals(
+            listOf(ToolbarItem.BuiltinItem(ToolbarItem.Builtin.HideKeyboard)),
+            ToolbarItem.ListCodec.decode("builtin:hide_keyboard")
+        )
         assertEquals(
             ToolbarItem.Builtin.entries.size + ToolbarItem.KNOWN_ACTIONS.size,
             candidates.size

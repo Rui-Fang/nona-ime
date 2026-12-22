@@ -24,7 +24,7 @@ sealed class ToolbarItem {
         HideKeyboard(
             "hide_keyboard",
             R.string.hide_keyboard,
-            R.drawable.ic_baseline_arrow_drop_down_24
+            R.drawable.ic_baseline_keyboard_hide_24
         ),
         SwitchInputMethod(
             "switch_im",

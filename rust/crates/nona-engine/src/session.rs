@@ -1088,7 +1088,13 @@ impl NonaSession {
             }
         }
 
-        // 3. Full N-best sentence candidates over the remaining unselected input
+        // 3. Full N-best sentence candidates with Mozc-style Multi-Channel Rewriter:
+        //    (a) Prefix diversity cap inside Top-5: prevent 3+ multi-segment variants with identical
+        //        first word (e.g. `我也/我在/我想/我要/我有`) from crowding out distinct words/segmentations;
+        //    (b) T9 2-4 digit unlocked short-input channel: when exact single-char homophones dominate
+        //        the top slots (`你/米/拟/密/谜`), surface top 2 whole-word pure-abbrev words (`你好`, `现在`)
+        //        within slots #2..#4 while preserving #1 unchanged.
+        let mut sentence_items: Vec<CandidateItem> = Vec::with_capacity(nbest.len());
         for path in &nbest {
             if !path.sentence.is_empty() {
                 let display = self.apply_opencc(&path.sentence);
@@ -1098,7 +1104,7 @@ impl NonaSession {
                         rem_syls.extend_from_slice(&seg.syllables);
                     }
                     let is_user = path.segments.len() == 1 && path.segments[0].is_user_word;
-                    self.candidates.push(CandidateItem {
+                    sentence_items.push(CandidateItem {
                         display,
                         raw_simplified: path.sentence.clone(),
                         comment: String::new(),
@@ -1111,6 +1117,36 @@ impl NonaSession {
                 }
             }
         }
+        let is_short_t9_unlocked = self.config.input_mode == InputMode::ChineseT9
+            && !has_committed_prefix
+            && self.decoder.locks().is_empty()
+            && (2..=4).contains(&input.len());
+        if is_short_t9_unlocked {
+            for path in self.decoder.top_t9_pure_abbrevs(&self.resources.lm, &self.user, 4) {
+                if !path.sentence.is_empty() {
+                    let display = self.apply_opencc(&path.sentence);
+                    if seen.insert(path.sentence.clone()) && seen_display.insert(display.clone()) {
+                        let mut rem_syls = SmallVec::new();
+                        for seg in &path.segments {
+                            rem_syls.extend_from_slice(&seg.syllables);
+                        }
+                        let is_user = path.segments.len() == 1 && path.segments[0].is_user_word;
+                        sentence_items.push(CandidateItem {
+                            display,
+                            raw_simplified: path.sentence,
+                            comment: String::new(),
+                            source: CandidateSource::Sentence,
+                            consume_end: path.end_col,
+                            syllables: rem_syls,
+                            is_user_word: is_user,
+                            segments: path.segments,
+                        });
+                    }
+                }
+            }
+        }
+        rewrite_sentence_candidates(&mut sentence_items, is_short_t9_unlocked);
+        self.candidates.extend(sentence_items);
 
         // 4. Prefix words & ALL single characters from decoder start (0) without frame_size truncation
         let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
@@ -1243,6 +1279,77 @@ impl NonaSession {
             }
         }
     }
+}
+
+/// Multi-channel candidate rewriter applied to N-best full-span sentence hypotheses:
+/// 1. On full sentences (`!is_short_t9_unlocked`), keeps exact N-best order untouched (preserves Sent@1 & Sent@5);
+/// 2. On short unlocked T9 queries (2-4 digits):
+///    (a) Preserves `#1` unchanged;
+///    (b) Caps repeated leading-character variants (`你要/你在/你想/你也/你有`, `持续/持有/吃完/吃药`)
+///        to at most 2 inside Top-5 so diverse words enter Top-5;
+///    (c) Guarantees up to 2 top whole-word pure-initial abbreviations (`不好意思`, `没关系`, `对不起`,
+///        `什么时候`, `中国人`, `你好`, `现在`) within slots #2..#4 when `#1` is not already one.
+fn rewrite_sentence_candidates(items: &mut Vec<CandidateItem>, is_short_t9_unlocked: bool) {
+    if !is_short_t9_unlocked || items.len() <= 2 {
+        return;
+    }
+    let is_whole_pure_abbrev = |c: &CandidateItem| -> bool {
+        c.segments.len() == 1
+            && c.segments[0].syl_lens.len() >= 2
+            && c.segments[0].syl_lens.iter().all(|&l| l == 1)
+    };
+
+    // Pass 1: Leading-character diversity inside Top-5 on short T9 queries (never demote #1)
+    let mut top: Vec<CandidateItem> = Vec::with_capacity(5);
+    let mut deferred: Vec<CandidateItem> = Vec::with_capacity(items.len());
+    let mut lead_counts: rustc_hash::FxHashMap<char, usize> = rustc_hash::FxHashMap::default();
+    let drained: Vec<CandidateItem> = std::mem::take(items);
+    for (idx, item) in drained.into_iter().enumerate() {
+        let lead = item.raw_simplified.chars().next();
+        if idx == 0 {
+            if let Some(ch) = lead {
+                *lead_counts.entry(ch).or_insert(0) += 1;
+            }
+            top.push(item);
+            continue;
+        }
+        if top.len() < 5 {
+            if let Some(ch) = lead {
+                let cnt = lead_counts.get(&ch).copied().unwrap_or(0);
+                if cnt >= 2 && !is_whole_pure_abbrev(&item) {
+                    deferred.push(item);
+                    continue;
+                }
+                *lead_counts.entry(ch).or_insert(0) += 1;
+            }
+            top.push(item);
+        } else {
+            deferred.push(item);
+        }
+    }
+    top.extend(deferred);
+
+    // Pass 2: Short unlocked T9 whole-word pure-abbrev slot guarantee (slots #2..#4)
+    if top.len() > 2 && !is_whole_pure_abbrev(&top[0]) {
+        let mut promoted = 0usize;
+        let mut insert_at = 2usize.min(top.len());
+        let mut i = 1usize;
+        while i < top.len() && promoted < 2 {
+            if is_whole_pure_abbrev(&top[i]) {
+                if i >= insert_at {
+                    let cand = top.remove(i);
+                    top.insert(insert_at, cand);
+                    insert_at += 1;
+                } else {
+                    insert_at = insert_at.max(i + 1);
+                }
+                promoted += 1;
+            }
+            i += 1;
+        }
+    }
+
+    *items = top;
 }
 
 fn decoder_mode_for(cfg: &EngineConfig) -> DecoderMode {

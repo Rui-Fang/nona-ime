@@ -78,31 +78,66 @@ fn quantize<const B: usize>(val: i16, cb: &[i16; B]) -> u8 {
     }
 }
 
+/// Smoothed PMI next-word prediction ranking score (shared by compile-time top-K table and runtime fallback).
+///
+/// Balances conditional transition likelihood `P(w2 | w1)` against word specificity `-0.45 * log10 P(w2)`,
+/// giving multi-character content words priority over ultra-generic grammatical glue (`的/了/是/在/就/也`).
+#[inline]
+pub(crate) fn predict_rank_score(bi_prob_q1000: i16, w2_uni_q1000: i16, w2: &str) -> i32 {
+    let bp = bi_prob_q1000 as i32;
+    // Clamp unigram floor to -4500 and use moderate PMI weight (0.30) so common content words
+    // (`晚上`, `天气`, `屏幕`, `号码`) beat stopwords (`的/是/在`) without elevating rare noise (`小编`, `尊姓`).
+    let uni = (w2_uni_q1000 as i32).clamp(-4500, -1000);
+    let mut score = bp - (uni * 30) / 100;
+    let clen = w2.chars().count();
+    if clen >= 2 {
+        score += 200;
+    } else if is_generic_stopword(w2) {
+        score -= 700;
+    }
+    score
+}
+
+#[inline]
+fn is_generic_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "的" | "了" | "是" | "在" | "就" | "也" | "都" | "和" | "与" | "地" | "得" | "着"
+            | "过" | "把" | "被" | "而" | "且" | "或" | "之" | "于" | "中" | "上" | "下"
+            | "里" | "为" | "以" | "从" | "对" | "向" | "这" | "那" | "个"
+    )
+}
+
 pub fn compile_arpa_to_file(
     arpa_path: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
     opts: &ArpaCompileOptions,
 ) -> Result<usize, LmError> {
-    compile_arpa_to_file_calibrated(arpa_path, out_path, opts, None, 0.0, &[])
+    compile_arpa_to_file_calibrated(arpa_path, out_path, opts, None, 0.0, 0.0, &[], &[])
 }
 
-/// Compile ARPA 3-gram LM with optional probability-space unigram calibration (blending depressed
-/// ARPA unigrams toward modern corpus unigrams `unigram_blend` with weight `blend_alpha`) and
-/// optional modern OOV unigram injection (`extra_oov_unigrams`, capped below the 19-bit vocab limit).
+/// Compile ARPA 3-gram LM with optional two-way probability-space unigram calibration
+/// (`blend_alpha_up` when modern corpus frequency exceeds ARPA, `blend_alpha_down` when ARPA is inflated),
+/// modern OOV unigram injection, and optional supplemental modern bigrams (added only where absent in ARPA).
+#[allow(clippy::too_many_arguments)]
 pub fn compile_arpa_to_file_calibrated(
     arpa_path: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
     opts: &ArpaCompileOptions,
     unigram_blend: Option<&FxHashMap<String, f32>>,
-    blend_alpha: f32,
+    blend_alpha_up: f32,
+    blend_alpha_down: f32,
     extra_oov_unigrams: &[(String, f32)],
+    extra_bigrams: &[(String, String, f32)],
 ) -> Result<usize, LmError> {
     let bytes = compile_arpa_to_bytes_calibrated(
         arpa_path,
         opts,
         unigram_blend,
-        blend_alpha,
+        blend_alpha_up,
+        blend_alpha_down,
         extra_oov_unigrams,
+        extra_bigrams,
     )?;
     let tmp = out_path.as_ref().with_extension("nlm.tmp");
     {
@@ -118,15 +153,18 @@ pub fn compile_arpa_to_bytes(
     arpa_path: impl AsRef<Path>,
     opts: &ArpaCompileOptions,
 ) -> Result<Vec<u8>, LmError> {
-    compile_arpa_to_bytes_calibrated(arpa_path, opts, None, 0.0, &[])
+    compile_arpa_to_bytes_calibrated(arpa_path, opts, None, 0.0, 0.0, &[], &[])
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compile_arpa_to_bytes_calibrated(
     arpa_path: impl AsRef<Path>,
     opts: &ArpaCompileOptions,
     unigram_blend: Option<&FxHashMap<String, f32>>,
-    blend_alpha: f32,
+    blend_alpha_up: f32,
+    blend_alpha_down: f32,
     extra_oov_unigrams: &[(String, f32)],
+    extra_bigrams: &[(String, String, f32)],
 ) -> Result<Vec<u8>, LmError> {
     let f = File::open(arpa_path)?;
     let reader = BufReader::with_capacity(1 << 20, f);
@@ -159,19 +197,26 @@ pub fn compile_arpa_to_bytes_calibrated(
     let mut vocab_frozen = false;
 
     let finalize_vocab = |raw_unis: &mut Vec<RawUni>, vocab_map: &mut FxHashMap<String, u32>| -> Result<(), LmError> {
-        let alpha = blend_alpha.clamp(0.0, 1.0) as f64;
+        let a_up = blend_alpha_up.clamp(0.0, 1.0) as f64;
+        let a_dn = blend_alpha_down.clamp(0.0, 1.0) as f64;
         if let Some(blend) = unigram_blend {
-            if alpha > 0.0 {
+            if a_up > 0.0 || a_dn > 0.0 {
                 for u in raw_unis.iter_mut() {
                     if let Some(&p_ext) = blend.get(&u.word) {
                         let p_lm = (u.prob as f64) / 1000.0;
                         let p_e = p_ext as f64;
-                        // Probability-space mixture (lifts stale/split conversational unigrams like `你好`
-                        // while preserving already-strong ARPA unigrams and 2-gram/3-gram grammar)
-                        let mixed = ((1.0 - alpha) * 10.0f64.powf(p_lm) + alpha * 10.0f64.powf(p_e))
-                            .max(1e-12)
-                            .log10() as f32;
-                        u.prob = to_q1000(mixed);
+                        if p_e > p_lm && a_up > 0.0 {
+                            // Probability-space upward mixture (lifts colloquial/modern unigrams)
+                            let mixed = ((1.0 - a_up) * 10.0f64.powf(p_lm) + a_up * 10.0f64.powf(p_e))
+                                .max(1e-12)
+                                .log10() as f32;
+                            u.prob = to_q1000(mixed);
+                        } else if p_e < p_lm && a_dn > 0.0 {
+                            // Geometric (log-space) downward damping for outdated news-inflated words
+                            // (e.g. `共和国` vs `哈哈哈`), avoiding harsh probability collapse.
+                            let mixed = ((1.0 - a_dn) * p_lm + a_dn * p_e) as f32;
+                            u.prob = to_q1000(mixed);
+                        }
                     }
                 }
             }
@@ -303,6 +348,35 @@ pub fn compile_arpa_to_bytes_calibrated(
     let eos_id = vocab_map.get("</s>").copied().unwrap_or(u32::MAX);
     let unk_prob_q1000 = raw_unis.get(unk_id as usize).map(|u| u.prob as i32).unwrap_or(-6272);
 
+    // Inject supplemental modern bigrams ONLY for words `w1` with sparse ARPA bigram coverage (< 12)
+    // and where `(w1, w2)` is absent from ARPA, preserving Kneser-Ney transition calibration on core words.
+    if !extra_bigrams.is_empty() {
+        let mut arpa_out_deg: Vec<u32> = vec![0; vocab_count as usize];
+        let mut existing_bis: rustc_hash::FxHashSet<u64> =
+            rustc_hash::FxHashSet::with_capacity_and_hasher(raw_bis.len(), Default::default());
+        for b in &raw_bis {
+            arpa_out_deg[b.w1 as usize] = arpa_out_deg[b.w1 as usize].saturating_add(1);
+            existing_bis.insert(((b.w1 as u64) << 32) | (b.w2 as u64));
+        }
+        for (s1, s2, prob) in extra_bigrams {
+            let (Some(&w1), Some(&w2)) = (vocab_map.get(s1), vocab_map.get(s2)) else {
+                continue;
+            };
+            if w1 == unk_id || w2 == unk_id || arpa_out_deg[w1 as usize] >= 12 {
+                continue;
+            }
+            let key = ((w1 as u64) << 32) | (w2 as u64);
+            if existing_bis.insert(key) {
+                raw_bis.push(RawBi {
+                    w1,
+                    w2,
+                    prob: to_q1000(*prob),
+                    bow: 0,
+                });
+            }
+        }
+    }
+
     // Free vocab_map before big sorting passes to minimize peak compile RAM
     drop(vocab_map);
 
@@ -333,21 +407,21 @@ pub fn compile_arpa_to_bytes_calibrated(
     drop(bi_bows);
     drop(tri_probs);
 
-    // Build unigram bigram start offsets + top-K next-word predictions per w1
+    // Build unigram bigram start offsets + PMI-ranked top-K next-word predictions per w1
     let mut uni_bi_starts = vec![0u32; vocab_count as usize + 1];
     let mut bi_cursor = 0usize;
     let mut predict_offsets = Vec::with_capacity(vocab_count as usize + 1);
     let mut predict_targets: Vec<u32> = Vec::new();
-    let mut top_buf: Vec<(i16, u32)> = Vec::new();
+    let mut top_buf: Vec<(i32, i16, u32)> = Vec::new();
 
     for w1 in 0..vocab_count {
         uni_bi_starts[w1 as usize] = bi_cursor as u32;
         predict_offsets.push(predict_targets.len() as u32);
         top_buf.clear();
-        let allow_predict = opts.predict_top_k > 0 && raw_unis[w1 as usize].prob >= -4800;
+        let allow_predict = opts.predict_top_k > 0 && raw_unis[w1 as usize].prob >= -6400;
         while bi_cursor < raw_bis.len() && raw_bis[bi_cursor].w1 == w1 {
             let b = &raw_bis[bi_cursor];
-            if allow_predict && b.w2 != eos_id && b.w2 != bos_id && b.w2 != unk_id {
+            if allow_predict && b.prob >= -4500 && b.w2 != eos_id && b.w2 != bos_id && b.w2 != unk_id {
                 let w2_str = &raw_unis[b.w2 as usize].word;
                 let has_word_char = w2_str.chars().any(|c| {
                     c.is_ascii_alphanumeric()
@@ -357,14 +431,19 @@ pub fn compile_arpa_to_bytes_calibrated(
                         )
                 });
                 if has_word_char {
-                    top_buf.push((b.prob, b.w2));
+                    let score = predict_rank_score(b.prob, raw_unis[b.w2 as usize].prob, w2_str);
+                    top_buf.push((score, b.prob, b.w2));
                 }
             }
             bi_cursor += 1;
         }
         if allow_predict && !top_buf.is_empty() {
-            top_buf.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            for &(_, w2) in top_buf.iter().take(opts.predict_top_k) {
+            top_buf.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            for &(_, _, w2) in top_buf.iter().take(opts.predict_top_k) {
                 predict_targets.push(w2);
             }
         }
@@ -609,5 +688,40 @@ ngram 3=0
         assert_eq!(lm.predict_next("软件", 5), vec!["开发"]);
         // Mid/low-frequency words below predict_top_k cutoff still predict via bigram slice fallback
         assert_eq!(lm.predict_next("输入法", 5), vec!["框架"]);
+    }
+
+    #[test]
+    fn test_predict_next_pmi_prefers_content_words_over_generic_stopwords() {
+        let arpa = "\
+\\data\\
+ngram 1=7
+ngram 2=3
+ngram 3=0
+
+\\1-grams:
+-6.0\t<unk>\t0
+-1.0\t<s>\t-0.1
+-1.5\t</s>\t0
+-3.0\t今天\t-0.2
+-1.35\t的\t0
+-3.6\t晚上\t0
+-3.9\t天气\t0
+
+\\2-grams:
+-1.6\t今天 的\t0
+-2.0\t今天 晚上\t0
+-2.2\t今天 天气\t0
+
+\\end\\
+";
+        let tmp = std::env::temp_dir().join("nona_lm_predict_pmi_test.arpa");
+        std::fs::write(&tmp, arpa).unwrap();
+        let bytes = compile_arpa_to_bytes(&tmp, &ArpaCompileOptions::default()).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let lm = NlmView::from_bytes(bytes).unwrap();
+        let preds = lm.predict_next("今天", 3);
+        assert_eq!(preds[0], "晚上", "content word 晚上 should outrank 的: {preds:?}");
+        assert_eq!(preds[1], "天气", "content word 天气 should outrank 的: {preds:?}");
     }
 }

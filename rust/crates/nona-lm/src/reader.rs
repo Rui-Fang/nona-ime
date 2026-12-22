@@ -410,18 +410,28 @@ impl NlmView {
             let scan_len = total.min(4096);
             let base = self.header.bigrams_off as usize;
             let raw = self.raw();
-            let mut ranked: Vec<(i16, &'a str)> = Vec::with_capacity(scan_len.min(64));
+            let mut ranked: Vec<(i32, i16, &'a str)> = Vec::with_capacity(scan_len.min(64));
             for i in 0..scan_len {
                 let o = base + (bi_start as usize + i) * 4;
                 let packed = u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
                 let (w2, prob_idx, _, _) = unpack_bigram(packed);
+                let bi_p = self.bi_prob_cb[prob_idx];
+                if bi_p < -4500 {
+                    continue;
+                }
                 let s = self.word_str(w2);
                 if is_predictable_token(s) && !out.contains(&s) {
-                    ranked.push((self.bi_prob_cb[prob_idx], s));
+                    let w2_uni = self.unigram_info(w2).0 as i16;
+                    let score = crate::compiler::predict_rank_score(bi_p, w2_uni, s);
+                    ranked.push((score, bi_p, s));
                 }
             }
-            ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-            for (_, s) in ranked {
+            ranked.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            for (_, _, s) in ranked {
                 if !out.contains(&s) {
                     out.push(s);
                     if out.len() >= limit {

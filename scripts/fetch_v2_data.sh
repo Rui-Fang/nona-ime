@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DEST="${1:-/root/nona_v2_raw}"
-mkdir -p "$DEST/tarballs" "$DEST/extracted" "$DEST/opencc" "$DEST/rime-ice" "$DEST/chewing-data"
+mkdir -p "$DEST/tarballs" "$DEST/extracted" "$DEST/opencc" "$DEST/rime-ice" "$DEST/chewing-data" "$DEST/wanxiang/dicts"
 
 fetch_and_verify() {
   local url="$1"
@@ -55,6 +55,16 @@ fetch_and_verify \
   "libchewing-data-c44e81aef24b.tar.gz" \
   "8a3847b7f4b2d5493b0abbbffcd409c1844703e10b6a31572abc1a3ceb5017b3"
 
+fetch_and_verify \
+  "https://raw.githubusercontent.com/amzxyz/rime-wanxiang-data/eeff2a4d101981c99def6cb5a569e89f020120b7/dicts/zi.dict.yaml" \
+  "wanxiang-eeff2a4-zi.dict.yaml" \
+  "72d19be950e11a71688b1991534f35ddc9a56fcbf6692baa7524cdf8be478777"
+
+fetch_and_verify \
+  "https://raw.githubusercontent.com/amzxyz/rime-wanxiang-data/eeff2a4d101981c99def6cb5a569e89f020120b7/dicts/jichu.dict.yaml" \
+  "wanxiang-eeff2a4-jichu.dict.yaml" \
+  "44b1c395196dd25c8ae04b6d42ddd5fa96df839c903d5fb1d32d35696d77b25e"
+
 if [ ! -f "$DEST/extracted/lm_sc.arpa" ]; then
   echo "Extracting lm_sc.arpa..."
   tar --zstd -xf "$DEST/tarballs/lm_sc.arpa-20260629.tar.zst" -C "$DEST/extracted"
@@ -83,8 +93,15 @@ if [ ! -f "$DEST/chewing-data/dict/chewing/tsi.csv" ]; then
   echo "Extracting libchewing-data Taiwan dictionary..."
   tar -xzf "$DEST/tarballs/libchewing-data-c44e81aef24b.tar.gz" --strip-components=1 -C "$DEST/chewing-data"
 fi
+if [ ! -f "$DEST/wanxiang/dicts/zi.dict.yaml" ]; then
+  cp "$DEST/tarballs/wanxiang-eeff2a4-zi.dict.yaml" "$DEST/wanxiang/dicts/zi.dict.yaml"
+fi
+if [ ! -f "$DEST/wanxiang/dicts/jichu.dict.yaml" ]; then
+  cp "$DEST/tarballs/wanxiang-eeff2a4-jichu.dict.yaml" "$DEST/wanxiang/dicts/jichu.dict.yaml"
+fi
 
 ls -lh "$DEST/extracted"
 ls -lh "$DEST/rime-ice/cn_dicts"
 ls -lh "$DEST/chewing-data/dict/chewing/tsi.csv"
+ls -lh "$DEST/wanxiang/dicts"
 echo "FETCH_V2_DATA_OK"

@@ -146,6 +146,10 @@ pub struct UserStore {
     bigram_freq: FxHashMap<String, FxHashMap<String, u32>>,
     /// Last known pinyin for boosted system words.
     word_pinyin_hint: FxHashMap<String, String>,
+    /// Most recent usage timestamp (ms) per word for exponential recency decay.
+    word_last_ms: FxHashMap<String, i64>,
+    /// Maximum timestamp observed across all learning events (deterministic reference clock).
+    latest_ms: i64,
 
     /// 30-day learning log with O(1) index `(pinyin, word) -> record`.
     learning_log: FxHashMap<(String, String), LearningRecord>,
@@ -186,6 +190,8 @@ impl UserStore {
             unigram_total: 0,
             bigram_freq: FxHashMap::default(),
             word_pinyin_hint: FxHashMap::default(),
+            word_last_ms: FxHashMap::default(),
+            latest_ms: 0,
             learning_log: FxHashMap::default(),
             custom_phrases: Vec::new(),
             custom_t9_index: FxHashMap::default(),
@@ -316,13 +322,31 @@ impl UserStore {
         self.bump_rev();
     }
 
+    fn touch_word_ts(&mut self, word: &str, ts_ms: i64) {
+        if ts_ms <= 0 {
+            return;
+        }
+        if ts_ms > self.latest_ms {
+            self.latest_ms = ts_ms;
+        }
+        self.word_last_ms
+            .entry(word.to_string())
+            .and_modify(|cur| {
+                if ts_ms > *cur {
+                    *cur = ts_ms;
+                }
+            })
+            .or_insert(ts_ms);
+    }
+
     /// Record a direct cross-utterance or prediction bigram transition `(prev -> next)`
     /// without double-counting `prev`'s unigram or polluting `learning_log` with empty pinyin.
-    pub fn learn_bigram(&mut self, prev: &str, next: &str, _now_ms: i64) {
+    pub fn learn_bigram(&mut self, prev: &str, next: &str, now_ms: i64) {
         if !is_valid_token(prev) || !is_valid_token(next) || prev == "<s>" || next == "</s>" {
             return;
         }
         self.add_direct_bigram_mem(prev.to_string(), next.to_string());
+        self.touch_word_ts(next, now_ms);
         let _ = self.append_wal_line(&format!("B\t{prev}\t{next}"));
         self.bump_rev();
     }
@@ -389,6 +413,7 @@ impl UserStore {
                 first_ms: if existed_in_history_before { 0 } else { now_ms },
                 last_ms: now_ms,
             });
+        self.touch_word_ts(word, now_ms);
     }
 
     fn add_history_sentence_mem(&mut self, sentence: Vec<String>) {
@@ -533,6 +558,7 @@ impl UserStore {
             removed_any = true;
         }
         self.learning_log.retain(|(_, w), _| w != word);
+        self.word_last_ms.remove(word);
         removed_any
     }
 
@@ -616,6 +642,8 @@ impl UserStore {
         self.unigram_total = 0;
         self.bigram_freq.clear();
         self.word_pinyin_hint.clear();
+        self.word_last_ms.clear();
+        self.latest_ms = 0;
         self.learning_log.clear();
         self.needs_compact = true;
         let _ = self.compact_snapshot();
@@ -649,7 +677,7 @@ impl UserStore {
         self.score_boost_q1000_with_id(lm, prev_word, word, word_id)
     }
 
-    /// Zero-allocation variant accepting a pre-resolved `word_id` from `WordEdge`.
+    /// Zero-allocation variant accepting a pre-resolved `word_id` from `WordEdge` (unigram baseline).
     #[inline]
     pub fn score_boost_q1000_with_id(
         &self,
@@ -658,19 +686,51 @@ impl UserStore {
         word: &str,
         word_id: u32,
     ) -> i32 {
+        let base_q1000 = if word_id != lm.unk_id() {
+            lm.unigram_score(word_id)
+        } else {
+            -6200
+        };
+        self.score_boost_q1000_from_base(prev_word, word, base_q1000)
+    }
+
+    /// Compute interpolated user-model log10*1000 score boost relative to a known baseline score
+    /// `base_score_q1000` (e.g., conditional `lm_p` during Viterbi search or `unigram_score` for prefix display).
+    ///
+    /// Uses conservative cold-start smoothing (`unigram_total + 1500`, `prev_c + 25`) and evidence-weighted
+    /// bigram blending so a single accidental occurrence of a common character cannot overpower multi-char words,
+    /// while genuinely coined OOV personal words and chosen homophones still lift decisively on first use.
+    #[inline]
+    pub fn score_boost_q1000_from_base(
+        &self,
+        prev_word: Option<&str>,
+        word: &str,
+        base_score_q1000: i32,
+    ) -> i32 {
         let uni_c = self.unigram_freq.get(word).copied().unwrap_or(0);
         if uni_c == 0 || self.unigram_total == 0 {
             return 0;
         }
-        let base_p = if word_id != lm.unk_id() {
-            lm.unigram_score(word_id) as f64 / 1000.0
-        } else {
-            -6.2
-        };
+        let base_p = (base_score_q1000 as f64 / 1000.0).clamp(-6.5, -0.01);
         let base_prob = 10f64.powf(base_p);
 
-        // User smoothed unigram + optional bigram interpolation (lambda = 0.25)
-        let mut user_prob = (uni_c as f64) / (self.unigram_total as f64 + 100.0);
+        // Exponential recency decay (7-day half-life with 0.35 long-term floor) relative to `latest_ms`
+        let recency = if self.latest_ms > 0 {
+            match self.word_last_ms.get(word).copied() {
+                Some(last_ms) if last_ms > 0 => {
+                    let age_days = ((self.latest_ms - last_ms).max(0) as f64) / 86_400_000.0;
+                    0.35 + 0.65 * 0.5f64.powf(age_days / 7.0)
+                }
+                _ => 0.65,
+            }
+        } else {
+            1.0
+        };
+
+        // Smoothed user unigram + evidence-weighted bigram interpolation (lambda = 0.15)
+        let eff_uni = (uni_c as f64) * recency;
+        let user_uni = eff_uni / (self.unigram_total as f64 + 1500.0);
+        let mut user_prob = user_uni;
         if let Some(prev) = prev_word {
             let prev_c = self.unigram_freq.get(prev).copied().unwrap_or(0);
             if prev_c > 0 {
@@ -681,13 +741,16 @@ impl UserStore {
                     .copied()
                     .unwrap_or(0);
                 if bi_c > 0 {
-                    user_prob = 0.7 * (bi_c as f64 / (prev_c as f64 + 5.0)) + 0.3 * user_prob;
+                    let eff_bi = (bi_c as f64) * recency;
+                    let user_bi = eff_bi / (prev_c as f64 + 25.0);
+                    let bi_weight = 0.5 * (eff_bi / (eff_bi + 3.0));
+                    user_prob = bi_weight * user_bi + (1.0 - bi_weight) * user_uni;
                 }
             }
         }
-        let interp = 0.75 * base_prob + 0.25 * user_prob;
+        let interp = 0.85 * base_prob + 0.15 * user_prob;
         let delta = (interp.log10() - base_p) * 1000.0;
-        (delta.round() as i32).clamp(0, 4500)
+        (delta.round() as i32).clamp(0, 2800)
     }
 
     /// Check whether any personal word exists.
@@ -1088,6 +1151,7 @@ impl UserStore {
                                         last_ms,
                                     },
                                 );
+                                self.touch_word_ts(w, last_ms);
                             }
                         }
                     }
@@ -1284,5 +1348,49 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(count, 1, "stale WAL must not double-count compacted bigram");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cold_start_boost_prevents_single_char_runaway_while_lifting_oov_words() {
+        let mut store = UserStore::new_in_memory();
+        // Small fresh history (~80 tokens) with one accidental [花, 花] pair and one coined OOV word
+        for i in 0..20 {
+            store.learn_sentence(
+                &[("我".into(), "wo".into(), false), ("的".into(), "de".into(), false)],
+                1000 + i,
+            );
+        }
+        store.learn_sentence(
+            &[("花".into(), "hua".into(), false), ("花".into(), "hua".into(), false)],
+            2000,
+        );
+        store.learn_sentence(&[("林彦祖".into(), "lin'yan'zu".into(), true)], 2001);
+
+        // A single [花, 花] occurrence must NOT give runaway > +1000 per-step boost to `花` (-3729)
+        let hua_uni = store.score_boost_q1000_from_base(None, "花", -3729);
+        let hua_bi = store.score_boost_q1000_from_base(Some("花"), "花", -3729);
+        assert!(hua_uni < 400, "cold-start single-char unigram boost too large: {hua_uni}");
+        assert!(hua_bi < 900, "cold-start 1-count bigram boost too large: {hua_bi}");
+
+        // Coined OOV word (-6200) must still lift decisively (> +1800) on first use
+        let oov_boost = store.score_boost_q1000_from_base(None, "林彦祖", -6200);
+        assert!(oov_boost >= 1800, "OOV personal word boost too small: {oov_boost}");
+    }
+
+    #[test]
+    fn test_recency_decay_favors_recent_homophone_over_stale_entry() {
+        let mut store = UserStore::new_in_memory();
+        let day_ms: i64 = 86_400_000;
+        let t0 = 1_700_000_000_000i64;
+        // Two equal-frequency homophones separated by 14 days
+        store.learn_sentence(&[("花花".into(), "hua'hua".into(), false)], t0);
+        store.learn_sentence(&[("画画".into(), "hua'hua".into(), false)], t0 + 14 * day_ms);
+
+        let stale_boost = store.score_boost_q1000_from_base(None, "花花", -5500);
+        let fresh_boost = store.score_boost_q1000_from_base(None, "画画", -5500);
+        assert!(
+            fresh_boost > stale_boost + 150,
+            "fresh homophone ({fresh_boost}) should beat 14-day stale homophone ({stale_boost})"
+        );
     }
 }

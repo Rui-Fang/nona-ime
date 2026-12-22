@@ -1,0 +1,11 @@
+{
+    "uniqueId": "amzxyz/rime-wanxiang-data",
+    "artifactVersion": "eeff2a4",
+    "description": "Modern Chinese spoken frequency statistics and lexicon (zi.dict.yaml, jichu.dict.yaml) used for OOV entity selection, high-frequency spoken phrase calibration, and compound bigram mining compiled into base.ndict and base.nlm",
+    "name": "rime-wanxiang-data (万象词库)",
+    "website": "https://github.com/amzxyz/rime-wanxiang-data",
+    "tag": "native",
+    "licenses": [
+        "CC-BY-4.0"
+    ]
+}

@@ -286,12 +286,28 @@ pub fn build_qwerty_graph(input: &str, fuzzy: FuzzyFlags) -> SegmentGraph {
             }
             // Emit initial abbreviation even for `m`, `n`, `r` (whose single-letter strings also parse
             // as rare interjection/alias syllables) so `nh` -> 你好, `rm` -> 人民, `my` -> 没有 work!
+            // Single-letter `z`, `c`, `s` also match retroflex initials `zh`, `ch`, `sh` (matching
+            // standard Chinese IME abbreviation UX: `wsm` -> 为什么, `ssm` -> 是什么, `zgr` -> 中国人, `cfl` -> 吃饭了).
             if parsed_full.is_none() || (span.len() == 1 && matches!(span, "m" | "n" | "r")) {
                 if let Some(ini) = Initial::from_str(span).filter(|&i| i != Initial::Zero) {
                     let ab = SyllableId::new(ini, Final::Zero);
-                    let mut syls = SmallVec::new();
+                    let mut syls: SmallVec<[(SyllableId, i16); 8]> = SmallVec::new();
                     for (fs, pen) in expand_fuzzy(ab, fuzzy) {
                         syls.push((fs, pen - 1000));
+                    }
+                    if span.len() == 1 {
+                        let retroflex = match ini {
+                            Initial::Z => Some(Initial::ZH),
+                            Initial::C => Some(Initial::CH),
+                            Initial::S => Some(Initial::SH),
+                            _ => None,
+                        };
+                        if let Some(rf) = retroflex {
+                            let rf_ab = SyllableId::new(rf, Final::Zero);
+                            if !syls.iter().any(|(id, _)| *id == rf_ab) {
+                                syls.push((rf_ab, -1040));
+                            }
+                        }
                     }
                     g.push_edge(SegEdge {
                         begin: start as u16,
@@ -529,15 +545,24 @@ mod tests {
             .iter()
             .any(|(s, _)| *s == SyllableId::parse("nv").unwrap()));
 
-        // Unicode ü/üe + tone digits in encode_pinyin_sequence
-        let seq = crate::syllable::encode_pinyin_sequence("lü3 nü3 ni3 hao3").unwrap();
-        assert_eq!(seq.len(), 4);
+        // Unicode ü/üe + tone digits + tone diacritics in encode_pinyin_sequence
+        let seq = crate::syllable::encode_pinyin_sequence("lü3 nü3 ni3 hao3 huā lǜ").unwrap();
+        assert_eq!(seq.len(), 6);
         assert_eq!(seq[0], SyllableId::parse("lv").unwrap());
         assert_eq!(seq[1], SyllableId::parse("nv").unwrap());
         assert_eq!(seq[2], SyllableId::parse("ni").unwrap());
         assert_eq!(seq[3], SyllableId::parse("hao").unwrap());
+        assert_eq!(seq[4], SyllableId::parse("hua").unwrap());
+        assert_eq!(seq[5], SyllableId::parse("lv").unwrap());
         for s in seq {
             assert_eq!(s.pinyin_len(), s.to_pinyin_string().len());
         }
+
+        // Single-letter z/c/s must emit retroflex zh/ch/sh abbrev even with fuzzy OFF (`wsm` -> 为什么)
+        let gw = build_qwerty_graph("wsm", FuzzyFlags::empty());
+        assert!(gw.edges_ending_at[2]
+            .iter()
+            .any(|e| e.kind == SegEdgeKind::Abbrev
+                && e.syllables.iter().any(|(s, _)| s.initial() == Initial::SH)));
     }
 }

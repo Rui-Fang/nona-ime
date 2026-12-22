@@ -102,4 +102,4 @@
 台科大	tai'ke'da	2.4
 北科大	bei'ke'da	2.4
 垃圾	le'se	2.8
-和	han	1.2
+和	han	0.0

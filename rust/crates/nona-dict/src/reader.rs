@@ -335,6 +335,24 @@ impl NdictView {
         }
     }
 
+    /// Return the number of child syllable edges under `node_idx` (0 for leaves).
+    #[inline]
+    pub fn syl_child_count(&self, node_idx: u32) -> u16 {
+        if node_idx as usize >= self.header.syl_nodes_len as usize {
+            return 0;
+        }
+        read_syl_node(self.syl_nodes_bytes(), node_idx as usize).child_count
+    }
+
+    /// Return the number of postings stored directly on syllable node `node_idx`.
+    #[inline]
+    pub fn syl_post_count(&self, node_idx: u32) -> u32 {
+        if node_idx as usize >= self.header.syl_nodes_len as usize {
+            return 0;
+        }
+        read_syl_node(self.syl_nodes_bytes(), node_idx as usize).post_count
+    }
+
     /// Visit postings stored directly on syllable node `node_idx` (sorted best cost first).
     pub fn for_each_syl_posting<F: FnMut(DictEntryRef<'_>) -> bool>(&self, node_idx: u32, mut f: F) {
         if node_idx as usize >= self.header.syl_nodes_len as usize {

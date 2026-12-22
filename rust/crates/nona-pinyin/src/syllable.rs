@@ -419,7 +419,41 @@ pub fn qwerty_prefix_syllables(prefix: &str) -> &'static [SyllableId] {
     map.get(prefix).map(|v| v.as_slice()).unwrap_or(&[])
 }
 
-/// Parse an apostrophe- or space-separated full pinyin string (e.g. `ni'hao` or `ni hao`)
+/// Normalize Unicode tone-marked pinyin syllable (e.g. `huā` -> `hua`, `nǚ` -> `nv`, `lǜ` -> `lv`)
+/// and strip optional `;aux` suffix used by auxiliary-code Rime tables.
+fn normalize_pinyin_token(raw: &str) -> std::borrow::Cow<'_, str> {
+    let base = raw.split(';').next().unwrap_or(raw);
+    if base.bytes().all(|b| b.is_ascii_lowercase()) {
+        return std::borrow::Cow::Borrowed(base);
+    }
+    if base.is_ascii() {
+        return std::borrow::Cow::Owned(base.to_ascii_lowercase());
+    }
+    let mut out = String::with_capacity(base.len());
+    for ch in base.chars() {
+        match ch {
+            'ā' | 'á' | 'ǎ' | 'à' | 'Ā' | 'Á' | 'Ǎ' | 'À' => out.push('a'),
+            'ē' | 'é' | 'ě' | 'è' | 'ê' | 'ế' | 'ề' | 'Ē' | 'É' | 'Ě' | 'È' => out.push('e'),
+            'ī' | 'í' | 'ǐ' | 'ì' | 'Ī' | 'Í' | 'Ǐ' | 'Ì' => out.push('i'),
+            'ō' | 'ó' | 'ǒ' | 'ò' | 'Ō' | 'Ó' | 'Ǒ' | 'Ò' => out.push('o'),
+            'ū' | 'ú' | 'ǔ' | 'ù' | 'Ū' | 'Ú' | 'Ǔ' | 'Ù' => out.push('u'),
+            'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ü' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' | 'Ü' => out.push('v'),
+            'ń' | 'ň' | 'ǹ' | 'Ń' | 'Ň' | 'Ǹ' => out.push('n'),
+            'ḿ' | 'Ḿ' => out.push('m'),
+            'a'..='z' => out.push(ch),
+            'A'..='Z' => out.push(ch.to_ascii_lowercase()),
+            '1'..='5' => out.push(ch),
+            _ => {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Parse an apostrophe- or space-separated full pinyin string (e.g. `ni'hao`, `ni hao`, or `nǐ hǎo`)
 /// into a sequence of canonical `SyllableId`s.
 pub fn encode_pinyin_sequence(pinyin: &str) -> Option<Vec<SyllableId>> {
     let mut out = Vec::new();
@@ -428,13 +462,7 @@ pub fn encode_pinyin_sequence(pinyin: &str) -> Option<Vec<SyllableId>> {
         if p.is_empty() {
             continue;
         }
-        let lower = if p.bytes().all(|b| b.is_ascii_lowercase()) {
-            std::borrow::Cow::Borrowed(p)
-        } else if p.is_ascii() {
-            std::borrow::Cow::Owned(p.to_ascii_lowercase())
-        } else {
-            std::borrow::Cow::Owned(p.to_lowercase())
-        };
+        let lower = normalize_pinyin_token(p);
         let stripped = lower
             .strip_suffix(|c: char| matches!(c, '1'..='5'))
             .unwrap_or(&lower);

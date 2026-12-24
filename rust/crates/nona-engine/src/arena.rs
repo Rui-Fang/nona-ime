@@ -9,8 +9,8 @@ use std::collections::BinaryHeap;
 use nona_dict::NdictView;
 use nona_lm::{LmState, NlmView};
 use nona_pinyin::graph::{
-    build_qwerty_graph, build_shuangpin_graph, build_t9_graph, SegEdgeKind, SegmentGraph,
-    SyllableLock,
+    build_qwerty_graph_with_alts, build_shuangpin_graph, build_t9_graph_with_alts, KeyAlts,
+    SegEdgeKind, SegmentGraph, SyllableLock,
 };
 use nona_pinyin::{FuzzyFlags, ShuangpinScheme, SyllableId};
 use nona_user::UserStore;
@@ -67,6 +67,8 @@ struct T9Cursor {
     start: u16,
     dict_idx: u16,
     node_idx: u32,
+    spatial_pen_q1000: i16,
+    drifted_count: u8,
 }
 
 /// Active cursor inside one mounted `.ndict`'s 16-bit syllable CSR trie.
@@ -228,6 +230,7 @@ pub enum DecoderMode {
 pub struct IncrementalDecoder {
     mode: DecoderMode,
     input: String,
+    key_alts: Vec<KeyAlts>,
     locks: Vec<SyllableLock>,
     prefix_lm_state: LmState,
     prefix_prev_word: Option<String>,
@@ -252,6 +255,7 @@ impl IncrementalDecoder {
         Self {
             mode,
             input: String::new(),
+            key_alts: Vec::new(),
             locks: Vec::new(),
             prefix_lm_state: bos_state,
             prefix_prev_word: None,
@@ -264,6 +268,17 @@ impl IncrementalDecoder {
 
     pub fn input(&self) -> &str {
         &self.input
+    }
+
+    pub fn key_alts(&self) -> &[KeyAlts] {
+        &self.key_alts
+    }
+
+    #[inline]
+    pub fn has_spatial_alts_in(&self, start: usize, end: usize) -> bool {
+        let lo = start.min(self.key_alts.len());
+        let hi = end.min(self.key_alts.len());
+        self.key_alts[lo..hi].iter().any(|a| !a.is_empty())
     }
 
     pub fn mode(&self) -> DecoderMode {
@@ -281,6 +296,7 @@ impl IncrementalDecoder {
     pub fn reset(&mut self, mode: DecoderMode, bos_state: LmState, prev_word: Option<String>) {
         self.mode = mode;
         self.input.clear();
+        self.key_alts.clear();
         self.locks.clear();
         self.prefix_lm_state = bos_state;
         self.prefix_prev_word = prev_word;
@@ -327,8 +343,28 @@ impl IncrementalDecoder {
         user: &UserStore,
         cfg: &DecodeConfig,
     ) {
+        self.reset_with_input_and_alts(mode, bos_state, prev_word, input, &[], locks, dicts, lm, user, cfg);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_with_input_and_alts(
+        &mut self,
+        mode: DecoderMode,
+        bos_state: LmState,
+        prev_word: Option<String>,
+        input: &str,
+        alts: &[KeyAlts],
+        locks: Vec<SyllableLock>,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+    ) {
         self.reset(mode, bos_state, prev_word);
         self.input.push_str(input);
+        self.key_alts.resize(self.input.len(), KeyAlts::NONE);
+        let copy_len = alts.len().min(self.key_alts.len());
+        self.key_alts[..copy_len].copy_from_slice(&alts[..copy_len]);
         self.locks = locks;
         self.rebuild_all(dicts, lm, user, cfg);
     }
@@ -342,11 +378,27 @@ impl IncrementalDecoder {
         user: &UserStore,
         cfg: &DecodeConfig,
     ) {
+        self.push_char_with_alts(ch, KeyAlts::NONE, dicts, lm, user, cfg);
+    }
+
+    /// Push one key character together with optional spatial touch-drift alternatives.
+    pub fn push_char_with_alts(
+        &mut self,
+        ch: char,
+        alts: KeyAlts,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+    ) {
         if self.input.len() >= 96 {
             return;
         }
         let prev_had_tail = self.last_col_had_tail_edge;
         self.input.push(ch);
+        while self.key_alts.len() < self.input.len() {
+            self.key_alts.push(alts);
+        }
         let new_len = self.input.len();
 
         self.rebuild_graph(cfg);
@@ -391,6 +443,7 @@ impl IncrementalDecoder {
             return false;
         }
         self.input.pop();
+        self.key_alts.truncate(self.input.len());
         let new_len = self.input.len();
         let mut min_removed_lock_begin: Option<usize> = None;
         self.locks.retain(|lk| {
@@ -482,14 +535,15 @@ impl IncrementalDecoder {
 
     fn rebuild_graph(&mut self, cfg: &DecodeConfig) {
         self.graph = match self.mode {
-            DecoderMode::T9 => build_t9_graph(
+            DecoderMode::T9 => build_t9_graph_with_alts(
                 &self.input,
+                &self.key_alts,
                 &self.locks,
                 cfg.fuzzy,
                 cfg.t9_allow_abbrev,
                 cfg.t9_max_abbr_len,
             ),
-            DecoderMode::Qwerty => build_qwerty_graph(&self.input, cfg.fuzzy),
+            DecoderMode::Qwerty => build_qwerty_graph_with_alts(&self.input, &self.key_alts, cfg.fuzzy),
             DecoderMode::Shuangpin(scheme) => build_shuangpin_graph(&self.input, scheme, cfg.fuzzy),
         };
         let n = self.input.len();
@@ -679,18 +733,52 @@ impl IncrementalDecoder {
             }
         };
 
-        // 1. Fast T9 O(1) popcount digit-trie stepping (handles all exact full-syllable T9 multi-char & single-char words!)
+        // 1. Fast T9 O(1) popcount digit-trie stepping (handles all exact full-syllable T9 multi-char & single-char words,
+        //    plus strict seam-only 1-digit drift recovery when `last_alts` is non-empty!)
         if self.mode == DecoderMode::T9 && cfg.fuzzy.is_empty() && (b'2'..=b'9').contains(&last_b) {
+            let last_alts = self.key_alts.get(col - 1).copied().unwrap_or(KeyAlts::NONE);
+            let mut push_t9_cursor = |cand: T9Cursor| {
+                if cand.drifted_count > 0 {
+                    if let Some(existing) = next_t9_cursors.iter_mut().find(|x| {
+                        x.start == cand.start
+                            && x.dict_idx == cand.dict_idx
+                            && x.node_idx == cand.node_idx
+                    }) {
+                        if cand.spatial_pen_q1000 > existing.spatial_pen_q1000 {
+                            *existing = cand;
+                        }
+                        return;
+                    }
+                }
+                next_t9_cursors.push(cand);
+            };
             // Advance existing cursors from col - 1
             let prev_t9 = &self.columns[col - 1].t9_cursors;
             for &c in prev_t9 {
                 let dict = dicts[c.dict_idx as usize];
                 if let Some(next_node) = dict.step_t9_digit(c.node_idx, last_b) {
-                    next_t9_cursors.push(T9Cursor {
+                    push_t9_cursor(T9Cursor {
                         start: c.start,
                         dict_idx: c.dict_idx,
                         node_idx: next_node,
+                        spatial_pen_q1000: c.spatial_pen_q1000,
+                        drifted_count: c.drifted_count,
                     });
+                }
+                if c.drifted_count == 0 && !last_alts.is_empty() {
+                    for &(alt_d, alt_pen) in last_alts.as_slice() {
+                        if (b'2'..=b'9').contains(&alt_d) && alt_d != last_b {
+                            if let Some(next_node) = dict.step_t9_digit(c.node_idx, alt_d) {
+                                push_t9_cursor(T9Cursor {
+                                    start: c.start,
+                                    dict_idx: c.dict_idx,
+                                    node_idx: next_node,
+                                    spatial_pen_q1000: alt_pen,
+                                    drifted_count: 1,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             // Spawn fresh root cursors at `col - 1` if `col - 1` is reachable by beam
@@ -703,18 +791,40 @@ impl IncrementalDecoder {
                 if !inside_lock {
                     for (di, dict) in dicts.iter().enumerate() {
                         if let Some(next_node) = dict.step_t9_digit(0, last_b) {
-                            next_t9_cursors.push(T9Cursor {
+                            push_t9_cursor(T9Cursor {
                                 start: start_pos,
                                 dict_idx: di as u16,
                                 node_idx: next_node,
+                                spatial_pen_q1000: 0,
+                                drifted_count: 0,
                             });
+                        }
+                        if !last_alts.is_empty() {
+                            for &(alt_d, alt_pen) in last_alts.as_slice() {
+                                if (b'2'..=b'9').contains(&alt_d) && alt_d != last_b {
+                                    if let Some(next_node) = dict.step_t9_digit(0, alt_d) {
+                                        push_t9_cursor(T9Cursor {
+                                            start: start_pos,
+                                            dict_idx: di as u16,
+                                            node_idx: next_node,
+                                            spatial_pen_q1000: alt_pen,
+                                            drifted_count: 1,
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            // Emit postings from active T9 cursors ending at `col`
+            // Emit postings from active T9 cursors ending at `col`.
+            // Guard drifted cursors strictly to multi-syllable spans (`col - start >= 4` digits) so short
+            // 1–3 digit words/single chars are never polluted by adjacent T9 keys.
             for &c in &next_t9_cursors {
+                if c.drifted_count > 0 && col.saturating_sub(c.start as usize) < 4 {
+                    continue;
+                }
                 let dict = dicts[c.dict_idx as usize];
                 let mut emitted = 0usize;
                 let max_per_cursor = if dict.is_lm_presorted() {
@@ -722,6 +832,7 @@ impl IncrementalDecoder {
                 } else {
                     256
                 };
+                let spatial_pen = c.spatial_pen_q1000 as i32;
                 dict.for_each_t9_posting(c.node_idx, |entry| {
                     dict.read_syllables(entry.syl_seq_off, &mut self.syl_scratch);
                     if check_locks(c.start as usize, col, &self.syl_scratch) {
@@ -731,7 +842,14 @@ impl IncrementalDecoder {
                             .iter()
                             .map(|s| s.pinyin_len() as u8)
                             .collect();
-                        push_candidate(c.start, entry.word, entry.cost_q1000 as i32, false, syls, lens);
+                        push_candidate(
+                            c.start,
+                            entry.word,
+                            entry.cost_q1000 as i32 + spatial_pen,
+                            false,
+                            syls,
+                            lens,
+                        );
                         emitted += 1;
                     }
                     emitted < max_per_cursor
@@ -1463,6 +1581,10 @@ impl IncrementalDecoder {
                     if syl.is_abbrev() {
                         continue;
                     }
+                    // On T9, never pollute single-syllable prefix candidates with neighbor-key drift alternatives
+                    if self.mode == DecoderMode::T9 && pen <= -1400 {
+                        continue;
+                    }
                     if let Some(lk) = lock_at_start {
                         if lk.end != e.end {
                             continue;
@@ -1919,6 +2041,72 @@ mod tests {
             "single-char repeat 花花花 must not outrank 共和国/哈哈哈, got {:?}",
             top_words
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_spatial_touch_drift_recovery_and_backspace_parity() {
+        let dir = std::env::temp_dir().join(format!("nona_drift_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let entries = vec![
+            DictEntryInput { word: "你".into(), syllables: encode_pinyin_sequence("ni").unwrap(), log10_prob: 0.0 },
+            DictEntryInput { word: "好".into(), syllables: encode_pinyin_sequence("hao").unwrap(), log10_prob: 0.0 },
+            DictEntryInput { word: "你好".into(), syllables: encode_pinyin_sequence("ni'hao").unwrap(), log10_prob: 0.0 },
+            DictEntryInput { word: "怒".into(), syllables: encode_pinyin_sequence("nu").unwrap(), log10_prob: 0.0 },
+            DictEntryInput { word: "哈".into(), syllables: encode_pinyin_sequence("ha").unwrap(), log10_prob: 0.0 },
+        ];
+        let arpa = "\\data\\\nngram 1=7\n\n\\1-grams:\n-1.0\t<s>\n-1.0\t</s>\n-2.2\t你好\n-2.5\t你\n-2.5\t好\n-4.5\t怒\n-4.5\t哈\n\\end\\\n";
+        let dict = NdictView::from_bytes(compile_entries_to_bytes(&entries).unwrap()).unwrap();
+        let arpa_path = dir.join("drift.arpa");
+        let nlm_path = dir.join("drift.nlm");
+        std::fs::write(&arpa_path, arpa).unwrap();
+        compile_arpa_to_file(&arpa_path, &nlm_path, &ArpaCompileOptions::default()).unwrap();
+        let lm = NlmView::from_file(&nlm_path).unwrap();
+        let user = UserStore::new_in_memory();
+        let cfg = DecodeConfig::default();
+
+        // 1. QWERTY drifted `nuhap` (`u`->`i`, `p`->`o`) recovers `你好` as top-1 AND backspaces identically
+        let mut qdec = IncrementalDecoder::new(DecoderMode::Qwerty, lm.bos_state());
+        let seq = [
+            ('n', KeyAlts::NONE),
+            ('u', KeyAlts::from_slice(&[(b'i', -650)])),
+            ('h', KeyAlts::NONE),
+            ('a', KeyAlts::NONE),
+            ('p', KeyAlts::from_slice(&[(b'o', -600)])),
+        ];
+        let mut snaps = Vec::new();
+        for &(ch, ka) in &seq {
+            qdec.push_char_with_alts(ch, ka, &[&dict], &lm, &user, &cfg);
+            snaps.push(qdec.nbest_sentences(&lm, &user, 3).into_iter().map(|p| p.sentence).collect::<Vec<_>>());
+        }
+        assert_eq!(snaps.last().unwrap().first().map(|s| s.as_str()), Some("你好"));
+        for i in (0..seq.len() - 1).rev() {
+            assert!(qdec.pop_char(&[&dict], &lm, &user, &cfg));
+            let after: Vec<String> = qdec.nbest_sentences(&lm, &user, 3).into_iter().map(|p| p.sentence).collect();
+            assert_eq!(after, snaps[i], "QWERTY drift backspace mismatch at len {}", i + 1);
+        }
+
+        // 2. T9 strict seam slip `64423` (last digit `3` near seam of `6`, -3400) recovers multi-char `你好` (5 digits),
+        //    while short 2-digit exact input `64` with seam alt (`6`->`3`, -3400) must NOT hijack `你`
+        let mut tdec = IncrementalDecoder::new(DecoderMode::T9, lm.bos_state());
+        tdec.push_char_with_alts('6', KeyAlts::from_slice(&[(b'3', -3400)]), &[&dict], &lm, &user, &cfg);
+        tdec.push_char_with_alts('4', KeyAlts::NONE, &[&dict], &lm, &user, &cfg);
+        let short_best = tdec.nbest_sentences(&lm, &user, 3);
+        assert_eq!(short_best.first().map(|p| p.sentence.as_str()), Some("你"));
+
+        tdec.reset(DecoderMode::T9, lm.bos_state(), None);
+        for &(ch, ka) in &[
+            ('6', KeyAlts::NONE),
+            ('4', KeyAlts::NONE),
+            ('4', KeyAlts::NONE),
+            ('2', KeyAlts::NONE),
+            ('3', KeyAlts::from_slice(&[(b'6', -3400)])),
+        ] {
+            tdec.push_char_with_alts(ch, ka, &[&dict], &lm, &user, &cfg);
+        }
+        let tbest = tdec.nbest_sentences(&lm, &user, 5);
+        assert_eq!(tbest.first().map(|p| p.sentence.as_str()), Some("你好"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

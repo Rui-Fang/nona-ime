@@ -10,5 +10,6 @@ nona-dict.workspace = true
 nona-lm.workspace = true
 nona-text.workspace = true
 nona-user.workspace = true
+nona-nn.workspace = true
 nona-engine.workspace = true
 rustc-hash.workspace = true

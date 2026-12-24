@@ -1,0 +1,11 @@
+{
+    "uniqueId": "jingyaogong/minimind-3",
+    "artifactVersion": "f92512d / edba70e",
+    "description": "64M-parameter Chinese causal language model (pretrain_768.pth, config.json, tokenizer.json) quantized into zero-copy Q4_0/Q8_0 base.nnlm at build time for strictly offline on-device long-sentence neural rescoring",
+    "name": "MiniMind3-Pretrain",
+    "website": "https://huggingface.co/jingyaogong/minimind-3",
+    "tag": "native",
+    "licenses": [
+        "Apache-2.0"
+    ]
+}

@@ -387,6 +387,14 @@
     <string name="enable_t9_mixed_english">九键中英混输候选</string>
     <string name="enable_english_completion">26 键英文单词补全</string>
     <string name="enable_user_learning">本地词频与上下文自学习</string>
+    <string name="enable_touch_drift_correction">触控坐标漂移纠偏</string>
+    <string name="enable_touch_drift_correction_summary">离线记忆逐键落点偏移并结合快慢双层校准与邻键语言模型纠偏</string>
+    <string name="reset_touch_drift_memory">重置触控偏移记忆</string>
+    <string name="reset_touch_drift_memory_summary_fmt">已学习 %1$d 次落点（覆盖 %2$d 个键位）· 点击清除持久化逐键校准</string>
+    <string name="reset_touch_drift_memory_summary_empty">尚未记录持久化逐键偏移记忆</string>
+    <string name="reset_touch_drift_memory_confirm">确定清除本地学习保存的逐键触控偏移记忆吗？</string>
+    <string name="enable_neural_rescore">端侧神经长句重排</string>
+    <string name="enable_neural_rescore_summary">输入长句时在后台异步运行本地量化神经语言模型，提升整句首选准确率</string>
     <string name="engine_group_general">输入与简繁转换</string>
     <string name="fuzzy_pinyin_category">模糊音</string>
     <string name="fuzzy_z_zh">z ↔ zh</string>

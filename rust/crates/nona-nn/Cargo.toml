@@ -1,0 +1,10 @@
+[package]
+name = "nona-nn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memmap2.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true

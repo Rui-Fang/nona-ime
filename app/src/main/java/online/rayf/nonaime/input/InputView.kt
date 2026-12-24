@@ -30,6 +30,7 @@ import online.rayf.nonaime.data.theme.FontManager
 import online.rayf.nonaime.data.theme.Theme
 import online.rayf.nonaime.data.theme.ThemeManager
 import online.rayf.nonaime.data.prefs.NavbarBackground
+import online.rayf.nonaime.engine.AdaptiveRescoreCadence
 import online.rayf.nonaime.engine.EngineCandidate
 import online.rayf.nonaime.engine.EngineSnapshot
 import online.rayf.nonaime.engine.NonaEngineManager
@@ -49,6 +50,7 @@ import online.rayf.nonaime.input.keyboard.ChineseLayoutMode
 import online.rayf.nonaime.input.keyboard.PairedSymbols
 import online.rayf.nonaime.input.keyboard.SpaceLongPressBehavior
 import online.rayf.nonaime.input.keyboard.T9LongPressComposingBehavior
+import online.rayf.nonaime.input.keyboard.TouchDriftStore
 import online.rayf.nonaime.input.voice.LocalVoiceEngine
 import online.rayf.nonaime.input.voice.VoiceEngineStage
 import online.rayf.nonaime.input.voice.VoiceInputEngine
@@ -108,6 +110,9 @@ class InputView(
     private var voiceListenStartMs: Long = 0L
     private var voiceUiGeneration: Long = 0L
     private var fullCandidatesLoadedRevision: Long = -1L
+    private var rescoreRequestedRevision: Long = -1L
+    private var pendingRescoreRunnable: Runnable? = null
+    private val rescoreCadence = AdaptiveRescoreCadence()
     private var voiceLoadJob: Job? = null
     private var voiceTimerJob: Job? = null
     private var voiceFinishJob: Job? = null
@@ -183,6 +188,7 @@ class InputView(
     }
 
     override fun onDetachedFromWindow() {
+        cancelPendingNeuralRescore()
         cancelVoiceIfRunning()
         topBar.clearClipboardSuggestion()
         super.onDetachedFromWindow()
@@ -374,7 +380,8 @@ class InputView(
             enablePrediction = !sensitiveField && prefs.engine.enablePrediction.getValue(),
             enableT9Mixed = prefs.engine.enableT9MixedEnglish.getValue(),
             enableEnglishComp = !passwordField && prefs.engine.enableEnglishCompletion.getValue(),
-            enableLearning = !sensitiveField && prefs.engine.enableLearning.getValue()
+            enableLearning = !sensitiveField && prefs.engine.enableLearning.getValue(),
+            enableNeuralRescore = !sensitiveField && prefs.engine.enableNeuralRescore.getValue()
         )
     }
 
@@ -414,6 +421,10 @@ class InputView(
     ) {
         sensitiveField = isSensitive
         passwordField = isPassword
+        TouchDriftStore.ensureLoaded(context)
+        keyboardView.touchLearningEnabled = !isSensitive && !isPassword
+        keyboardView.discardTouchSupervisionSession()
+        rescoreCadence.resetBurst()
         if (isPassword && voiceActive) {
             cancelVoiceIfRunning()
         }
@@ -473,6 +484,10 @@ class InputView(
     }
 
     fun onFinishInput() {
+        cancelPendingNeuralRescore()
+        rescoreCadence.resetBurst()
+        keyboardView.discardTouchSupervisionSession()
+        TouchDriftStore.flushAsync(context)
         cancelVoiceIfRunning()
         topBar.clearClipboardSuggestion()
         textEditPanel?.resetSelectionState()
@@ -533,6 +548,7 @@ class InputView(
     private fun primaryDisplayedCandidateIndex(): Int = topBar.candidateStrip.firstEngineIndexOrZero()
 
     private fun setActiveLayout(kind: KeyboardCanvasView.LayoutKind, shift: KeyboardCanvasView.ShiftState = KeyboardCanvasView.ShiftState.LOWER) {
+        keyboardView.discardTouchSupervisionSession()
         if (kind != KeyboardCanvasView.LayoutKind.NUMBER) {
             lastNonNumberLayout = kind
         }
@@ -700,9 +716,57 @@ class InputView(
         }
     }
 
-    private fun renderSnapshot(snap: EngineSnapshot, fullLoaded: Boolean = false) {
+    private fun cancelPendingNeuralRescore() {
+        pendingRescoreRunnable?.let { removeCallbacks(it) }
+        pendingRescoreRunnable = null
+    }
+
+    private fun maybeScheduleNeuralRescore(snap: EngineSnapshot) {
+        if (!snap.composing || voiceActive) return
+        if (activePanel != ActivePanel.KEYBOARD && activePanel != ActivePanel.EXPANDED_CANDIDATES) return
+        if (!NonaEngineManager.currentEnableNeuralRescore || !NonaEngineManager.hasNeuralModel) return
+        if (snap.revision == rescoreRequestedRevision) return
+        if (snap.candidates.size < 2) return
+        if (snap.candidates[0].display.length < 5) return
+        val targetRev = snap.revision
+        val maxC = if (activePanel == ActivePanel.EXPANDED_CANDIDATES || fullCandidatesLoadedRevision == targetRev) {
+            NonaEngineManager.UNLIMITED_CANDS
+        } else {
+            NonaEngineManager.DEFAULT_STRIP_CANDS
+        }
+        val runnable = Runnable {
+            pendingRescoreRunnable = null
+            if (lastSnapshot.revision != targetRev || !lastSnapshot.composing || voiceActive) return@Runnable
+            rescoreRequestedRevision = targetRev
+            NonaEngineManager.submitNeuralRescore(targetRev, maxCands = maxC) { updated ->
+                if (updated == null) return@submitNeuralRescore
+                post {
+                    if (updated.revision == lastSnapshot.revision && lastSnapshot.composing && !voiceActive) {
+                        renderSnapshot(
+                            updated,
+                            fullLoaded = fullCandidatesLoadedRevision == updated.revision,
+                            fromNeuralRescore = true
+                        )
+                    }
+                }
+            }
+        }
+        pendingRescoreRunnable = runnable
+        postDelayed(runnable, rescoreCadence.computeDelayMs())
+    }
+
+    private fun renderSnapshot(
+        snap: EngineSnapshot,
+        fullLoaded: Boolean = false,
+        fromNeuralRescore: Boolean = false
+    ) {
+        cancelPendingNeuralRescore()
         lastSnapshot = snap
         fullCandidatesLoadedRevision = if (fullLoaded) snap.revision else -1L
+        if (!fromNeuralRescore && !snap.composing) {
+            rescoreRequestedRevision = -1L
+            keyboardView.discardTouchSupervisionSession()
+        }
         if (snap.commitText.isNotEmpty()) {
             topBar.clearClipboardSuggestion()
             service.commitText(snap.commitText)
@@ -722,6 +786,9 @@ class InputView(
             }
         } else if (activePanel == ActivePanel.KEYBOARD) {
             topBar.showCandidates(snap.candidates, expanded = false)
+        }
+        if (!fromNeuralRescore) {
+            maybeScheduleNeuralRescore(snap)
         }
     }
 
@@ -746,10 +813,18 @@ class InputView(
     }
 
     private fun handleSelectCandidate(index: Int, appendEnglishSpace: Boolean = true) {
+        val prevSnapshot = lastSnapshot
         val wasEnglish = keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH
         val isExpanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
         val maxC = if (isExpanded) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
         val snap = NonaEngineManager.selectCandidate(index, maxCands = maxC)
+        if (index == 0 && prevSnapshot.composing && !snap.composing && snap.commitText.isNotEmpty() &&
+            !sensitiveField && !passwordField && !wasEnglish
+        ) {
+            keyboardView.onSupervisedTop1Commit(prevSnapshot.preeditSpans.map { it.text })
+        } else {
+            keyboardView.discardTouchSupervisionSession()
+        }
         renderSnapshot(snap, fullLoaded = isExpanded)
         if (wasEnglish && appendEnglishSpace && snap.commitText.isNotEmpty()) {
             service.commitText(" ")
@@ -888,17 +963,18 @@ class InputView(
         }
 
         keyboardView.listener = object : KeyboardCanvasView.Listener {
-            override fun onT9Digit(digit: Char) {
+            override fun onT9Digit(digit: Char, altsPacked: Long) {
                 if (voiceActive) finalizeVoiceImmediatelyForTyping()
                 // In T9, key '1' (分词) is a syllable separator during composing only; ignore when idle
                 if (digit == '1' && !lastSnapshot.composing) {
                     clearStalePredictions()
                     return
                 }
-                renderSnapshot(NonaEngineManager.pushChar(digit))
+                rescoreCadence.onKeystroke(SystemClock.uptimeMillis())
+                renderSnapshot(NonaEngineManager.pushChar(digit, altsPacked = altsPacked))
             }
 
-            override fun onAlphaChar(ch: Char) {
+            override fun onAlphaChar(ch: Char, altsPacked: Long) {
                 if (voiceActive) finalizeVoiceImmediatelyForTyping()
                 if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
                     // Static read-only en_words.ntab works everywhere except password fields
@@ -912,7 +988,8 @@ class InputView(
                         keyboardView.setLayout(KeyboardCanvasView.LayoutKind.ENGLISH, KeyboardCanvasView.ShiftState.LOWER)
                     }
                 } else {
-                    renderSnapshot(NonaEngineManager.pushChar(ch.lowercaseChar()))
+                    rescoreCadence.onKeystroke(SystemClock.uptimeMillis())
+                    renderSnapshot(NonaEngineManager.pushChar(ch.lowercaseChar(), altsPacked = altsPacked))
                 }
             }
 
@@ -932,6 +1009,7 @@ class InputView(
             }
 
             override fun onBackspace() {
+                keyboardView.discardTouchSupervisionSession()
                 if (voiceActive) {
                     // Tapping Backspace during hands-free inline voice cancels the unconfirmed speech draft
                     cancelVoiceIfRunning()
@@ -950,6 +1028,7 @@ class InputView(
             }
 
             override fun onBackspaceSwipeLeft() {
+                keyboardView.discardTouchSupervisionSession()
                 if (voiceActive) {
                     cancelVoiceIfRunning()
                     return
@@ -1030,10 +1109,12 @@ class InputView(
             }
 
             override fun onUnlockLastSyllable() {
+                keyboardView.discardTouchSupervisionSession()
                 renderSnapshot(NonaEngineManager.unlockLastT9Syllable())
             }
 
             override fun onT9SyllableClick(option: T9SyllableOption) {
+                keyboardView.discardTouchSupervisionSession()
                 renderSnapshot(NonaEngineManager.lockT9Syllable(lastSnapshot.revision, option))
             }
 

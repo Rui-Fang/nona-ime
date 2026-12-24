@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DEST="${1:-/root/nona_v2_raw}"
-mkdir -p "$DEST/tarballs" "$DEST/extracted" "$DEST/opencc" "$DEST/rime-ice" "$DEST/chewing-data" "$DEST/wanxiang/dicts"
+mkdir -p "$DEST/tarballs" "$DEST/extracted" "$DEST/opencc" "$DEST/rime-ice" "$DEST/chewing-data" "$DEST/wanxiang/dicts" "$DEST/minimind3"
 
 fetch_and_verify() {
   local url="$1"
@@ -65,6 +65,21 @@ fetch_and_verify \
   "wanxiang-eeff2a4-jichu.dict.yaml" \
   "44b1c395196dd25c8ae04b6d42ddd5fa96df839c903d5fb1d32d35696d77b25e"
 
+fetch_and_verify \
+  "https://huggingface.co/jingyaogong/minimind-3/resolve/f92512d4cd6142fa9acc0d6022375049a8974bf6/config.json" \
+  "minimind3-f92512d-config.json" \
+  "efcfa39ede9bbb5b64ded2bb90969e4b840f0f9e1e36725d386acb7eca1c6d05"
+
+fetch_and_verify \
+  "https://huggingface.co/jingyaogong/minimind-3/resolve/f92512d4cd6142fa9acc0d6022375049a8974bf6/tokenizer.json" \
+  "minimind3-f92512d-tokenizer.json" \
+  "71f32c68cf63a15355a8fc171b7594b3d41870fe0ddb54fc6aefa55f73a4a668"
+
+fetch_and_verify \
+  "https://huggingface.co/jingyaogong/minimind-3-pytorch/resolve/edba70ec15e06bc4280fbb96ac3383d73a7eab91/pretrain_768.pth" \
+  "minimind3-edba70e-pretrain_768.pth" \
+  "0191958e7a96ef7cd1e443d379dc2ebea90cfea72cc4450fbcb4a7b87ff945f6"
+
 if [ ! -f "$DEST/extracted/lm_sc.arpa" ]; then
   echo "Extracting lm_sc.arpa..."
   tar --zstd -xf "$DEST/tarballs/lm_sc.arpa-20260629.tar.zst" -C "$DEST/extracted"
@@ -99,9 +114,19 @@ fi
 if [ ! -f "$DEST/wanxiang/dicts/jichu.dict.yaml" ]; then
   cp "$DEST/tarballs/wanxiang-eeff2a4-jichu.dict.yaml" "$DEST/wanxiang/dicts/jichu.dict.yaml"
 fi
+if [ ! -f "$DEST/minimind3/config.json" ]; then
+  cp "$DEST/tarballs/minimind3-f92512d-config.json" "$DEST/minimind3/config.json"
+fi
+if [ ! -f "$DEST/minimind3/tokenizer.json" ]; then
+  cp "$DEST/tarballs/minimind3-f92512d-tokenizer.json" "$DEST/minimind3/tokenizer.json"
+fi
+if [ ! -f "$DEST/minimind3/pretrain_768.pth" ]; then
+  cp "$DEST/tarballs/minimind3-edba70e-pretrain_768.pth" "$DEST/minimind3/pretrain_768.pth"
+fi
 
 ls -lh "$DEST/extracted"
 ls -lh "$DEST/rime-ice/cn_dicts"
 ls -lh "$DEST/chewing-data/dict/chewing/tsi.csv"
 ls -lh "$DEST/wanxiang/dicts"
+ls -lh "$DEST/minimind3"
 echo "FETCH_V2_DATA_OK"

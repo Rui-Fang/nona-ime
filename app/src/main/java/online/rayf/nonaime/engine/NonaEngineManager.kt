@@ -13,7 +13,11 @@ import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import java.util.zip.ZipInputStream
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 object NonaEngineManager {
 
@@ -23,13 +27,24 @@ object NonaEngineManager {
     private const val MAX_SINGLE_DICT_BYTES = 128L * 1024L * 1024L
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
 
+    private val handleRwLock = ReentrantReadWriteLock()
     private val lock = Any()
+    private val rescoreLock = Any()
     private var handle: Long = 0L
     private var initializedUnlocked: Boolean = false
     private var appFilesDir: File? = null
     private val snapshotBuf: ByteBuffer =
         ByteBuffer.allocateDirect(SNAPSHOT_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN)
     private val utf8Scratch = ByteArray(4096)
+    private val rescoreBuf: ByteBuffer =
+        ByteBuffer.allocateDirect(SNAPSHOT_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+    private val rescoreScratch = ByteArray(4096)
+    private val rescoreExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "nona-nn-rescore").apply { isDaemon = true }
+    }
+
+    @Volatile var hasNeuralModel: Boolean = false; private set
+    @Volatile private var latestRescoreRev: Long = -1L
 
     @Volatile var currentInputMode: NonaInputMode = NonaInputMode.T9; private set
     @Volatile var currentOpenCcMode: OpenCcModeOption = OpenCcModeOption.Off; private set
@@ -39,6 +54,7 @@ object NonaEngineManager {
     @Volatile var currentEnableT9Mixed: Boolean = true; private set
     @Volatile var currentEnableEnglishComp: Boolean = true; private set
     @Volatile var currentEnableLearning: Boolean = true; private set
+    @Volatile var currentEnableNeuralRescore: Boolean = true; private set
 
     private data class OpenedAsset(val fd: Int, val offset: Long, val length: Long)
 
@@ -58,70 +74,86 @@ object NonaEngineManager {
 
     fun ensureInitialized(context: Context): Boolean {
         val unlocked = UserManagerCompat.isUserUnlocked(context)
-        val mountInfo: Triple<Long, Array<String>, Array<String>>? = synchronized(lock) {
-            if (handle != 0L) {
-                if (initializedUnlocked || !unlocked) {
-                    return true
+        val fastReady = handleRwLock.read {
+            handle != 0L && (initializedUnlocked || !unlocked)
+        }
+        if (fastReady) return true
+
+        val mountInfo: Triple<Long, Array<String>, Array<String>>? = handleRwLock.write {
+            synchronized(lock) {
+                if (handle != 0L) {
+                    if (initializedUnlocked || !unlocked) {
+                        return true
+                    }
+                    // Transitioned from Direct Boot (in-memory) to unlocked credential-encrypted storage:
+                    // drop temporary in-memory handle without compacting and reinitialize with real disk store.
+                    NonaEngineBridge.nativeDestroy(handle, false)
+                    handle = 0L
+                    hasNeuralModel = false
+                    initializedUnlocked = false
                 }
-                // Transitioned from Direct Boot (in-memory) to unlocked credential-encrypted storage:
-                // drop temporary in-memory handle without compacting and reinitialize with real disk store.
-                NonaEngineBridge.nativeDestroy(handle, false)
-                handle = 0L
-                initializedUnlocked = false
-            }
-            NonaEngineBridge.ensureLoaded()
-            val t0 = System.nanoTime()
-            val userDirPath = if (unlocked) {
-                val filesDir = context.filesDir
-                appFilesDir = filesDir
-                File(filesDir, "nona_user").apply { mkdirs() }.absolutePath
-            } else {
-                ""
-            }
+                NonaEngineBridge.ensureLoaded()
+                val t0 = System.nanoTime()
+                val userDirPath = if (unlocked) {
+                    val filesDir = context.filesDir
+                    appFilesDir = filesDir
+                    File(filesDir, "nona_user").apply { mkdirs() }.absolutePath
+                } else {
+                    ""
+                }
 
-            val bd = openDetachedAssetFd(context, "nona/base.ndict")
-            val lm = openDetachedAssetFd(context, "nona/base.nlm")
-            val occ = openDetachedAssetFd(context, "nona/opencc.ntab")
-            val cz = openDetachedAssetFd(context, "nona/chaizi.ntab")
-            val st = openDetachedAssetFd(context, "nona/stroke.ntab")
-            val en = openDetachedAssetFd(context, "nona/en_words.ntab")
-            val tw = openDetachedAssetFd(context, "nona/tw_extra.ndict")
-            val hk = openDetachedAssetFd(context, "nona/hk_extra.ndict")
+                val bd = openDetachedAssetFd(context, "nona/base.ndict")
+                val lm = openDetachedAssetFd(context, "nona/base.nlm")
+                val occ = openDetachedAssetFd(context, "nona/opencc.ntab")
+                val cz = openDetachedAssetFd(context, "nona/chaizi.ntab")
+                val st = openDetachedAssetFd(context, "nona/stroke.ntab")
+                val en = openDetachedAssetFd(context, "nona/en_words.ntab")
+                val tw = openDetachedAssetFd(context, "nona/tw_extra.ndict")
+                val hk = openDetachedAssetFd(context, "nona/hk_extra.ndict")
+                val nn = openDetachedAssetFd(context, "nona/base.nnlm")
 
-            handle = NonaEngineBridge.nativeCreateFromAssetFds(
-                bd.fd, bd.offset, bd.length,
-                lm.fd, lm.offset, lm.length,
-                occ.fd, occ.offset, occ.length,
-                cz.fd, cz.offset, cz.length,
-                st.fd, st.offset, st.length,
-                en.fd, en.offset, en.length,
-                tw.fd, tw.offset, tw.length,
-                hk.fd, hk.offset, hk.length,
-                userDirPath
-            )
-            if (handle == 0L) {
-                Timber.e("Failed to initialize Nona Rust engine from APK asset FDs")
-                return false
+                handle = NonaEngineBridge.nativeCreateFromAssetFds(
+                    bd.fd, bd.offset, bd.length,
+                    lm.fd, lm.offset, lm.length,
+                    occ.fd, occ.offset, occ.length,
+                    cz.fd, cz.offset, cz.length,
+                    st.fd, st.offset, st.length,
+                    en.fd, en.offset, en.length,
+                    tw.fd, tw.offset, tw.length,
+                    hk.fd, hk.offset, hk.length,
+                    nn.fd, nn.offset, nn.length,
+                    userDirPath
+                )
+                if (handle == 0L) {
+                    Timber.e("Failed to initialize Nona Rust engine from APK asset FDs")
+                    return false
+                }
+                hasNeuralModel = nn.fd >= 0
+                initializedUnlocked = unlocked
+                applyCurrentConfigLocked()
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+                Timber.i(
+                    "Nona Rust engine initialized via zero-copy APK mmap in %.2f ms (unlocked=%s, nnlm=%s)",
+                    elapsedMs,
+                    unlocked,
+                    hasNeuralModel
+                )
+                collectEnabledExternalDictsLocked(context)
             }
-            initializedUnlocked = unlocked
-            applyCurrentConfigLocked()
-            val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
-            Timber.i(
-                "Nona Rust engine initialized via zero-copy APK mmap in %.2f ms (unlocked=%s)",
-                elapsedMs,
-                unlocked
-            )
-            collectEnabledExternalDictsLocked(context)
         }
         mountInfo?.let { (h, ids, paths) ->
-            val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
-            Timber.i("Mounted %d external .ndict slices", mounted)
+            handleRwLock.read {
+                if (handle == h && h != 0L) {
+                    val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
+                    Timber.i("Mounted %d external .ndict slices", mounted)
+                }
+            }
         }
         return true
     }
 
     val isReady: Boolean
-        get() = synchronized(lock) { handle != 0L }
+        get() = handleRwLock.read { handle != 0L }
 
     fun updateConfig(
         inputMode: NonaInputMode = currentInputMode,
@@ -131,18 +163,22 @@ object NonaEngineManager {
         enablePrediction: Boolean = currentEnablePrediction,
         enableT9Mixed: Boolean = currentEnableT9Mixed,
         enableEnglishComp: Boolean = currentEnableEnglishComp,
-        enableLearning: Boolean = currentEnableLearning
+        enableLearning: Boolean = currentEnableLearning,
+        enableNeuralRescore: Boolean = currentEnableNeuralRescore
     ) {
-        synchronized(lock) {
-            currentInputMode = inputMode
-            currentShuangpinScheme = shuangpinScheme
-            currentOpenCcMode = openCcMode
-            currentFuzzyBits = fuzzyBits
-            currentEnablePrediction = enablePrediction
-            currentEnableT9Mixed = enableT9Mixed
-            currentEnableEnglishComp = enableEnglishComp
-            currentEnableLearning = enableLearning
-            applyCurrentConfigLocked()
+        handleRwLock.read {
+            synchronized(lock) {
+                currentInputMode = inputMode
+                currentShuangpinScheme = shuangpinScheme
+                currentOpenCcMode = openCcMode
+                currentFuzzyBits = fuzzyBits
+                currentEnablePrediction = enablePrediction
+                currentEnableT9Mixed = enableT9Mixed
+                currentEnableEnglishComp = enableEnglishComp
+                currentEnableLearning = enableLearning
+                currentEnableNeuralRescore = enableNeuralRescore
+                applyCurrentConfigLocked()
+            }
         }
     }
 
@@ -157,22 +193,59 @@ object NonaEngineManager {
             currentEnablePrediction,
             currentEnableT9Mixed,
             currentEnableEnglishComp,
-            currentEnableLearning
+            currentEnableLearning,
+            currentEnableNeuralRescore
         )
     }
 
     private fun dispatchEvent(eventCode: Int, arg0: Long = 0L, arg1: Long = 0L, maxCands: Int = 48): EngineSnapshot {
-        synchronized(lock) {
-            if (handle == 0L) return EngineSnapshot.EMPTY
-            val written = NonaEngineBridge.nativeProcessEvent(
-                handle, eventCode, arg0, arg1, maxCands, snapshotBuf
-            )
-            return NonaEngineBridge.decodeSnapshot(snapshotBuf, written, utf8Scratch)
+        return handleRwLock.read {
+            synchronized(lock) {
+                if (handle == 0L) return@read EngineSnapshot.EMPTY
+                val written = NonaEngineBridge.nativeProcessEvent(
+                    handle, eventCode, arg0, arg1, maxCands, snapshotBuf
+                )
+                NonaEngineBridge.decodeSnapshot(snapshotBuf, written, utf8Scratch)
+            }
         }
     }
 
-    fun pushChar(ch: Char, maxCands: Int = DEFAULT_STRIP_CANDS): EngineSnapshot =
-        dispatchEvent(NonaEngineBridge.EVENT_PUSH_CHAR, ch.code.toLong(), 0L, maxCands)
+    /**
+     * Lock-free asynchronous neural rescoring for long sentences.
+     * Runs on a dedicated single-thread worker holding only the read-lock on handle lifecycle
+     * (never blocking foreground keystroke `lock`) and discards stale revisions atomically.
+     */
+    fun submitNeuralRescore(
+        expectedRevision: Long,
+        maxCands: Int = DEFAULT_STRIP_CANDS,
+        onResult: (EngineSnapshot?) -> Unit
+    ) {
+        if (!currentEnableNeuralRescore || !hasNeuralModel) return
+        latestRescoreRev = expectedRevision
+        rescoreExecutor.execute {
+            if (expectedRevision != latestRescoreRev) return@execute
+            val updated = runCatching {
+                synchronized(rescoreLock) {
+                    if (expectedRevision != latestRescoreRev) return@synchronized null
+                    handleRwLock.read {
+                        val h = handle
+                        if (h == 0L || !currentEnableNeuralRescore || !hasNeuralModel) return@read null
+                        val written = NonaEngineBridge.nativeRescoreAsync(
+                            h, expectedRevision, maxCands, rescoreBuf
+                        )
+                        if (written <= 0) null
+                        else NonaEngineBridge.decodeSnapshot(rescoreBuf, written, rescoreScratch)
+                    }
+                }
+            }.getOrNull()
+            if (updated != null && expectedRevision == latestRescoreRev) {
+                onResult(updated)
+            }
+        }
+    }
+
+    fun pushChar(ch: Char, altsPacked: Long = 0L, maxCands: Int = DEFAULT_STRIP_CANDS): EngineSnapshot =
+        dispatchEvent(NonaEngineBridge.EVENT_PUSH_CHAR, ch.code.toLong(), altsPacked, maxCands)
 
     fun backspace(maxCands: Int = DEFAULT_STRIP_CANDS): EngineSnapshot =
         dispatchEvent(NonaEngineBridge.EVENT_BACKSPACE, 0L, 0L, maxCands)
@@ -213,9 +286,11 @@ object NonaEngineManager {
         dispatchEvent(NonaEngineBridge.EVENT_FORGET_CANDIDATE, index.toLong(), 0L, maxCands)
 
     fun setSurroundingContext(textBefore: String) {
-        synchronized(lock) {
-            if (handle == 0L) return
-            NonaEngineBridge.nativeSetSurroundingContext(handle, textBefore)
+        handleRwLock.read {
+            synchronized(lock) {
+                if (handle == 0L) return
+                NonaEngineBridge.nativeSetSurroundingContext(handle, textBefore)
+            }
         }
     }
 
@@ -225,24 +300,31 @@ object NonaEngineManager {
      */
     fun convertOpenCc(text: String): String {
         if (text.isEmpty() || currentOpenCcMode == OpenCcModeOption.Off) return text
-        return synchronized(lock) {
-            if (handle == 0L) text else NonaEngineBridge.nativeConvertOpenCc(handle, text) ?: text
+        return handleRwLock.read {
+            synchronized(lock) {
+                if (handle == 0L) text else NonaEngineBridge.nativeConvertOpenCc(handle, text) ?: text
+            }
         }
     }
 
     fun flushUserStore() {
-        synchronized(lock) {
-            if (handle == 0L) return
-            NonaEngineBridge.nativeFlushUserStore(handle)
+        handleRwLock.read {
+            synchronized(lock) {
+                if (handle == 0L) return
+                NonaEngineBridge.nativeFlushUserStore(handle)
+            }
         }
     }
 
     fun shutdown(flush: Boolean = true) {
-        synchronized(lock) {
-            if (handle != 0L) {
-                NonaEngineBridge.nativeDestroy(handle, flush)
-                handle = 0L
-                initializedUnlocked = false
+        handleRwLock.write {
+            synchronized(lock) {
+                if (handle != 0L) {
+                    NonaEngineBridge.nativeDestroy(handle, flush)
+                    handle = 0L
+                    hasNeuralModel = false
+                    initializedUnlocked = false
+                }
             }
         }
     }
@@ -254,17 +336,21 @@ object NonaEngineManager {
     }
 
     /** Run an export block while holding engine lock after flushing WAL to snapshot. */
-    fun <T> withFlushedUserStore(block: () -> T): T = synchronized(lock) {
-        if (handle != 0L) {
-            NonaEngineBridge.nativeFlushUserStore(handle)
+    fun <T> withFlushedUserStore(block: () -> T): T = handleRwLock.read {
+        synchronized(lock) {
+            if (handle != 0L) {
+                NonaEngineBridge.nativeFlushUserStore(handle)
+            }
+            block()
         }
-        block()
     }
 
     fun getUserDictSnapshot(): UserDictSnapshot {
-        val tsv = synchronized(lock) {
-            if (handle == 0L) return UserDictSnapshot()
-            NonaEngineBridge.nativeGetUserDictSnapshotTsv(handle, System.currentTimeMillis())
+        val tsv = handleRwLock.read {
+            synchronized(lock) {
+                if (handle == 0L) return UserDictSnapshot()
+                NonaEngineBridge.nativeGetUserDictSnapshotTsv(handle, System.currentTimeMillis())
+            }
         } ?: return UserDictSnapshot()
 
         var stats = UserDictStats()
@@ -296,43 +382,55 @@ object NonaEngineManager {
         return UserDictSnapshot(stats, entries)
     }
 
-    fun addUserWord(pinyin: String, word: String): Boolean = synchronized(lock) {
-        if (handle == 0L) return false
-        NonaEngineBridge.nativeUserDictOp(
-            handle, NonaEngineBridge.USER_OP_ADD_WORD, pinyin, word, System.currentTimeMillis()
-        ) > 0
+    fun addUserWord(pinyin: String, word: String): Boolean = handleRwLock.read {
+        synchronized(lock) {
+            if (handle == 0L) return false
+            NonaEngineBridge.nativeUserDictOp(
+                handle, NonaEngineBridge.USER_OP_ADD_WORD, pinyin, word, System.currentTimeMillis()
+            ) > 0
+        }
     }
 
-    fun removeUserWord(pinyin: String, word: String): Boolean = synchronized(lock) {
-        if (handle == 0L) return false
-        NonaEngineBridge.nativeUserDictOp(
-            handle, NonaEngineBridge.USER_OP_REMOVE_WORD, pinyin, word, 0L
-        ) > 0
+    fun removeUserWord(pinyin: String, word: String): Boolean = handleRwLock.read {
+        synchronized(lock) {
+            if (handle == 0L) return false
+            NonaEngineBridge.nativeUserDictOp(
+                handle, NonaEngineBridge.USER_OP_REMOVE_WORD, pinyin, word, 0L
+            ) > 0
+        }
     }
 
-    fun forgetHistoryWord(word: String): Boolean = synchronized(lock) {
-        if (handle == 0L) return false
-        NonaEngineBridge.nativeUserDictOp(
-            handle, NonaEngineBridge.USER_OP_FORGET_HISTORY, "", word, 0L
-        ) > 0
+    fun forgetHistoryWord(word: String): Boolean = handleRwLock.read {
+        synchronized(lock) {
+            if (handle == 0L) return false
+            NonaEngineBridge.nativeUserDictOp(
+                handle, NonaEngineBridge.USER_OP_FORGET_HISTORY, "", word, 0L
+            ) > 0
+        }
     }
 
-    fun clearRecentLearning(windowMs: Long): Int = synchronized(lock) {
-        if (handle == 0L) return 0
-        val cutoff = System.currentTimeMillis() - windowMs
-        NonaEngineBridge.nativeUserDictOp(
-            handle, NonaEngineBridge.USER_OP_CLEAR_RECENT, "", "", cutoff
-        ).coerceAtLeast(0)
+    fun clearRecentLearning(windowMs: Long): Int = handleRwLock.read {
+        synchronized(lock) {
+            if (handle == 0L) return 0
+            val cutoff = System.currentTimeMillis() - windowMs
+            NonaEngineBridge.nativeUserDictOp(
+                handle, NonaEngineBridge.USER_OP_CLEAR_RECENT, "", "", cutoff
+            ).coerceAtLeast(0)
+        }
     }
 
-    fun clearUserDict(): Boolean = synchronized(lock) {
-        if (handle == 0L) return false
-        NonaEngineBridge.nativeUserDictOp(handle, NonaEngineBridge.USER_OP_CLEAR_USER_DICT, "", "", 0L) > 0
+    fun clearUserDict(): Boolean = handleRwLock.read {
+        synchronized(lock) {
+            if (handle == 0L) return false
+            NonaEngineBridge.nativeUserDictOp(handle, NonaEngineBridge.USER_OP_CLEAR_USER_DICT, "", "", 0L) > 0
+        }
     }
 
-    fun clearUserHistory(): Boolean = synchronized(lock) {
-        if (handle == 0L) return false
-        NonaEngineBridge.nativeUserDictOp(handle, NonaEngineBridge.USER_OP_CLEAR_HISTORY, "", "", 0L) > 0
+    fun clearUserHistory(): Boolean = handleRwLock.read {
+        synchronized(lock) {
+            if (handle == 0L) return false
+            NonaEngineBridge.nativeUserDictOp(handle, NonaEngineBridge.USER_OP_CLEAR_HISTORY, "", "", 0L) > 0
+        }
     }
 
     internal fun escapeTsvField(raw: String): String {
@@ -371,9 +469,11 @@ object NonaEngineManager {
     }
 
     fun getCustomPhrases(): List<CustomPhraseItem> {
-        val raw = synchronized(lock) {
-            if (handle == 0L) return emptyList()
-            NonaEngineBridge.nativeGetCustomPhrasesTsv(handle)
+        val raw = handleRwLock.read {
+            synchronized(lock) {
+                if (handle == 0L) return emptyList()
+                NonaEngineBridge.nativeGetCustomPhrasesTsv(handle)
+            }
         } ?: return emptyList()
         return raw.lineSequence()
             .filter { it.isNotEmpty() }
@@ -401,15 +501,19 @@ object NonaEngineManager {
                 .append(if (item.enabled) '1' else '0').append('\t')
                 .append(cleanVal).append('\n')
         }
-        return synchronized(lock) {
-            if (handle == 0L) return false
-            NonaEngineBridge.nativeSetCustomPhrasesTsv(handle, sb.toString())
+        return handleRwLock.read {
+            synchronized(lock) {
+                if (handle == 0L) return false
+                NonaEngineBridge.nativeSetCustomPhrasesTsv(handle, sb.toString())
+            }
         }
     }
 
-    fun exportVoiceHotwords(maxCount: Int = 256): List<String> = synchronized(lock) {
-        if (handle == 0L) return emptyList()
-        NonaEngineBridge.nativeExportVoiceHotwords(handle, maxCount)?.toList().orEmpty()
+    fun exportVoiceHotwords(maxCount: Int = 256): List<String> = handleRwLock.read {
+        synchronized(lock) {
+            if (handle == 0L) return emptyList()
+            NonaEngineBridge.nativeExportVoiceHotwords(handle, maxCount)?.toList().orEmpty()
+        }
     }
 
     private fun dictsDir(context: Context? = null): File {
@@ -451,8 +555,12 @@ object NonaEngineManager {
             collectEnabledExternalDictsLocked(context)
         }
         mountInfo?.let { (h, ids, paths) ->
-            val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
-            Timber.i("Mounted %d external .ndict slices", mounted)
+            handleRwLock.read {
+                if (handle == h && h != 0L) {
+                    val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
+                    Timber.i("Mounted %d external .ndict slices", mounted)
+                }
+            }
         }
     }
 
@@ -465,8 +573,12 @@ object NonaEngineManager {
             collectEnabledExternalDictsLocked(context)
         }
         mountInfo?.let { (h, ids, paths) ->
-            val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
-            Timber.i("Mounted %d external .ndict slices", mounted)
+            handleRwLock.read {
+                if (handle == h && h != 0L) {
+                    val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
+                    Timber.i("Mounted %d external .ndict slices", mounted)
+                }
+            }
         }
     }
 
@@ -498,7 +610,6 @@ object NonaEngineManager {
         val outFileName = "$id.ndict"
         val outFile = File(dir, outFileName)
         val entryCount: Int
-        val currentHandle = synchronized(lock) { handle }
 
         if (lower.endsWith(".ndict")) {
             try {
@@ -528,7 +639,10 @@ object NonaEngineManager {
                         .ifBlank { "dict.txt" }
                     File(tmpDir, safeName).also { f -> copyStreamBounded(inputStream, f, MAX_SINGLE_DICT_BYTES) }
                 }
-                entryCount = NonaEngineBridge.nativeCompileDict(currentHandle, compileInput.absolutePath, outFile.absolutePath)
+                entryCount = handleRwLock.read {
+                    val h = handle
+                    NonaEngineBridge.nativeCompileDict(h, compileInput.absolutePath, outFile.absolutePath)
+                }
                 if (entryCount <= 0 || !outFile.exists()) {
                     outFile.delete()
                     throw IllegalStateException("Failed to compile dictionary: $displayName")
@@ -562,8 +676,12 @@ object NonaEngineManager {
             collectEnabledExternalDictsLocked(context)
         }
         mountInfo?.let { (h, ids, paths) ->
-            val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
-            Timber.i("Mounted %d external .ndict slices", mounted)
+            handleRwLock.read {
+                if (handle == h && h != 0L) {
+                    val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
+                    Timber.i("Mounted %d external .ndict slices", mounted)
+                }
+            }
         }
         meta
     }

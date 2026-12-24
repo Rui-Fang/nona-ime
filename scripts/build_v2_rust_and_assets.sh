@@ -24,11 +24,16 @@ ASSETS_OUT="$ROOT/app/src/main/assets/nona"
 JNILIBS_OUT="$ROOT/app/src/main/jniLibs"
 
 if [[ "$SKIP_ASSETS" -eq 0 ]]; then
-  if [[ ! -f "$RAW_DIR/extracted/lm_sc.arpa" || ! -f "$RAW_DIR/rime-ice/cn_dicts/base.dict.yaml" || ! -f "$RAW_DIR/chewing-data/dict/chewing/tsi.csv" || ( ! -f "$RAW_DIR/wanxiang/dicts/jichu.dict.yaml" && ! -f "$RAW_DIR/wanxiang/dicts_unzipped/dicts/jichu.dict.yaml" ) ]]; then
+  if [[ ! -f "$RAW_DIR/extracted/lm_sc.arpa" || ! -f "$RAW_DIR/rime-ice/cn_dicts/base.dict.yaml" || ! -f "$RAW_DIR/chewing-data/dict/chewing/tsi.csv" || ( ! -f "$RAW_DIR/wanxiang/dicts/jichu.dict.yaml" && ! -f "$RAW_DIR/wanxiang/dicts_unzipped/dicts/jichu.dict.yaml" ) || ! -f "$RAW_DIR/minimind3/pretrain_768.pth" ]]; then
     bash "$ROOT/scripts/fetch_v2_data.sh" "$RAW_DIR"
   fi
   mkdir -p "$ASSETS_OUT"
   (cd "$ROOT/rust" && cargo run --release -p nona-cli -- build-assets "$RAW_DIR" "$ROOT/data" "$ASSETS_OUT")
+  python3 "$ROOT/scripts/build_nnlm.py" \
+    "$RAW_DIR/minimind3/config.json" \
+    "$RAW_DIR/minimind3/tokenizer.json" \
+    "$RAW_DIR/minimind3/pretrain_768.pth" \
+    "$ASSETS_OUT/base.nnlm"
   ls -lh "$ASSETS_OUT"
 fi
 

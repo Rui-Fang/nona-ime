@@ -14,6 +14,7 @@ use nona_dict::{
 };
 use nona_engine::{EngineConfig, EngineResources, InputMode, NonaSession};
 use nona_lm::{compile_arpa_to_file_calibrated, ArpaCompileOptions, NlmView};
+use nona_nn::NnlmView;
 use nona_pinyin::syllable::encode_pinyin_sequence;
 use nona_pinyin::{ShuangpinScheme, SyllableId};
 use nona_text::{ChaiziTable, EnglishTable, OpenCcMode, OpenCcTable, StrokeTable};
@@ -154,13 +155,14 @@ fn main() {
         }
         "bench" => {
             if args.len() < 4 {
-                eprintln!("Usage: nona-cli bench <assets_dir> <zh_t9_bench_v1.tsv> [--mode t9|qwerty] [--extra <extra.ndict>]");
+                eprintln!("Usage: nona-cli bench <assets_dir> <zh_t9_bench_v1.tsv> [--mode t9|qwerty] [--extra <extra.ndict>] [--neural]");
                 std::process::exit(2);
             }
             let assets_dir = PathBuf::from(&args[2]);
             let tsv = PathBuf::from(&args[3]);
             let mut mode = "t9".to_string();
             let mut extra: Option<PathBuf> = None;
+            let mut neural = false;
             let mut i = 4;
             while i < args.len() {
                 if args[i] == "--mode" && i + 1 < args.len() {
@@ -169,11 +171,14 @@ fn main() {
                 } else if args[i] == "--extra" && i + 1 < args.len() {
                     extra = Some(PathBuf::from(&args[i + 1]));
                     i += 2;
+                } else if args[i] == "--neural" {
+                    neural = true;
+                    i += 1;
                 } else {
                     i += 1;
                 }
             }
-            cmd_bench(&assets_dir, &tsv, &mode, extra.as_deref());
+            cmd_bench(&assets_dir, &tsv, &mode, extra.as_deref(), neural);
         }
         "smoke" => {
             if args.len() < 3 {
@@ -1320,6 +1325,7 @@ fn load_resources(assets_dir: &Path, extra_dict: Option<&Path>) -> EngineResourc
         extra_dicts.push(("extra".to_string(), ed, true));
     }
     let lm = Arc::new(NlmView::from_file(assets_dir.join("base.nlm")).expect("base.nlm"));
+    let nnlm = NnlmView::from_file(assets_dir.join("base.nnlm")).ok().map(Arc::new);
     let opencc = OpenCcTable::from_file(assets_dir.join("opencc.ntab")).ok().map(Arc::new);
     let chaizi = ChaiziTable::from_file(assets_dir.join("chaizi.ntab")).ok().map(Arc::new);
     let stroke = StrokeTable::from_file(assets_dir.join("stroke.ntab")).ok().map(Arc::new);
@@ -1330,6 +1336,7 @@ fn load_resources(assets_dir: &Path, extra_dict: Option<&Path>) -> EngineResourc
         hk_dict,
         extra_dicts,
         lm,
+        nnlm,
         opencc,
         chaizi,
         stroke,
@@ -1554,9 +1561,10 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn cmd_bench(assets_dir: &Path, tsv: &Path, mode: &str, extra_dict: Option<&Path>) {
+fn cmd_bench(assets_dir: &Path, tsv: &Path, mode: &str, extra_dict: Option<&Path>, neural: bool) {
     let t_load = Instant::now();
     let res = load_resources(assets_dir, extra_dict);
+    let has_nnlm = res.nnlm.is_some();
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     let mut cfg = EngineConfig::default();
@@ -1567,6 +1575,7 @@ fn cmd_bench(assets_dir: &Path, tsv: &Path, mode: &str, extra_dict: Option<&Path
     };
     cfg.enable_learning = false;
     cfg.enable_t9_mixed_english = false;
+    cfg.enable_neural_rescore = neural;
     let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg);
 
     struct Row {
@@ -1606,6 +1615,7 @@ fn cmd_bench(assets_dir: &Path, tsv: &Path, mode: &str, extra_dict: Option<&Path
     let mut total_ref_chars = 0usize;
     let mut type_ms: Vec<f64> = Vec::with_capacity(10_000);
     let mut back_ms: Vec<f64> = Vec::with_capacity(10_000);
+    let mut nn_ms: Vec<f64> = Vec::with_capacity(512);
     let mut bs_checks = 0usize;
     let mut bs_mismatches = 0usize;
 
@@ -1625,6 +1635,12 @@ fn cmd_bench(assets_dir: &Path, tsv: &Path, mode: &str, extra_dict: Option<&Path
         }
 
         if !row.reference.is_empty() && row.domain != "stress" {
+            if neural {
+                let tn = Instant::now();
+                if session.rescore_sync() {
+                    nn_ms.push(tn.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
             eval_count += 1;
             let cands: Vec<&str> = session
                 .candidates()
@@ -1683,9 +1699,23 @@ fn cmd_bench(assets_dir: &Path, tsv: &Path, mode: &str, extra_dict: Option<&Path
         })
         .unwrap_or_default();
 
-    println!("=== Nona v2 Rust Benchmark (mode={mode}) ===");
+    println!(
+        "=== Nona v2 Rust Benchmark (mode={mode}, neural={neural}, nnlm_loaded={has_nnlm}, simd={}) ===",
+        nona_nn::kernels::active_simd_backend()
+    );
     println!("load_ms:     {load_ms:.3} ms");
     println!("accuracy:    eval={eval_count}  Sent@1={sent1_pct:.2}% ({sent1_hits}/{eval_count})  Sent@5={sent5_pct:.2}% ({sent5_hits}/{eval_count})  CharAcc@1={char_acc:.2}% (ed={total_ed}/{total_ref_chars})");
+    if !nn_ms.is_empty() {
+        nn_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "neural_ms:   n={}  P50={:.2}  P95={:.2}  P99={:.2}  Max={:.2}",
+            nn_ms.len(),
+            percentile(&nn_ms, 0.50),
+            percentile(&nn_ms, 0.95),
+            percentile(&nn_ms, 0.99),
+            nn_ms.last().copied().unwrap_or(0.0)
+        );
+    }
     println!(
         "type_ms:     n={}  P50={:.4}  P95={:.4}  P99={:.4}  Max={:.4}",
         type_ms.len(),

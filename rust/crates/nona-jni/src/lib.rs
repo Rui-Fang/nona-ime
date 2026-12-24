@@ -21,6 +21,8 @@ use nona_engine::{
     encode_snapshot_to_buf, EngineConfig, EngineResources, InputMode, NonaSession,
 };
 use nona_lm::NlmView;
+use nona_nn::NnlmView;
+use nona_pinyin::graph::KeyAlts;
 use nona_pinyin::{FuzzyFlags, ShuangpinScheme, SyllableId};
 use nona_text::{ChaiziTable, EnglishTable, OpenCcMode, OpenCcTable, StrokeTable};
 use nona_user::{escape_tsv_field, unescape_tsv_field, CustomPhrase, UserStore};
@@ -109,6 +111,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
             hk_dict: None,
             extra_dicts: Vec::new(),
             lm: Arc::new(lm),
+            nnlm: None,
             opencc,
             chaizi,
             stroke,
@@ -137,6 +140,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
     en_fd: jint, en_off: jlong, en_len: jlong,
     tw_fd: jint, tw_off: jlong, tw_len: jlong,
     hk_fd: jint, hk_off: jlong, hk_len: jlong,
+    nn_fd: jint, nn_off: jlong, nn_len: jlong,
     user_dir: JString,
 ) -> jlong {
     let map_fd = |fd: jint| -> Option<File> {
@@ -148,7 +152,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
         }
     };
 
-    // Take ownership of all 8 FDs immediately so early returns never leak any FD.
+    // Take ownership of all 9 FDs immediately so early returns never leak any FD.
     let bd_f = map_fd(bd_fd);
     let lm_f = map_fd(lm_fd);
     let occ_f = map_fd(occ_fd);
@@ -157,6 +161,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
     let en_f = map_fd(en_fd);
     let tw_f = map_fd(tw_fd);
     let hk_f = map_fd(hk_fd);
+    let nn_f = map_fd(nn_fd);
 
     catch_unwind(AssertUnwindSafe(move || {
         let Some(bd_f) = bd_f else { return 0 };
@@ -194,6 +199,10 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
             let (o, l) = checked_slice_args(hk_off, hk_len)?;
             unsafe { NdictView::from_file_slice(&f, o, l) }.ok().map(Arc::new)
         });
+        let nnlm = nn_f.and_then(|f| {
+            let (o, l) = checked_slice_args(nn_off, nn_len)?;
+            unsafe { NnlmView::from_file_slice(&f, o, l) }.ok().map(Arc::new)
+        });
 
         let ud_p = jstr(&mut env, &user_dir);
         let user = if !ud_p.is_empty() {
@@ -208,6 +217,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
             hk_dict,
             extra_dicts: Vec::new(),
             lm: Arc::new(lm),
+            nnlm,
             opencc,
             chaizi,
             stroke,
@@ -258,7 +268,12 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativePr
         match event_code {
             1 => {
                 if let Some(ch) = char::from_u32(arg0 as u32) {
-                    s.push_char(ch);
+                    let alts = KeyAlts::unpack_u64(arg1 as u64);
+                    if alts.is_empty() {
+                        s.push_char(ch);
+                    } else {
+                        s.push_char_with_alts(ch, alts);
+                    }
                 }
             }
             2 => {
@@ -321,6 +336,60 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativePr
 }
 
 #[no_mangle]
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeRescoreAsync(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    expected_rev: jlong,
+    max_cands: jint,
+    out_buf: JByteBuffer,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(move || {
+        let Some(h) = handle_ref(handle) else { return 0 };
+        if expected_rev < 0 {
+            return 0;
+        }
+        let job = {
+            let Ok(s) = h.session.lock() else { return 0 };
+            s.prepare_neural_rescore(expected_rev as u64)
+        };
+        let Some(job) = job else { return 0 };
+
+        // Lock-free neural inference: session mutex is NOT held during forward pass
+        // so foreground keystrokes stay completely unblocked.
+        let refs: Vec<&str> = job.texts.iter().map(|t| t.as_str()).collect();
+        let scores = job.nnlm.score_candidates(&job.context, &refs);
+
+        let Ok(mut s) = h.session.lock() else { return 0 };
+        if !s.apply_neural_rescore(job.revision, &job.indices, &scores) {
+            return 0;
+        }
+
+        let ptr = match env.get_direct_buffer_address(&out_buf) {
+            Ok(p) => p,
+            Err(_) => {
+                clear_exc(&mut env);
+                return 0;
+            }
+        };
+        let cap = match env.get_direct_buffer_capacity(&out_buf) {
+            Ok(c) => c,
+            Err(_) => {
+                clear_exc(&mut env);
+                return 0;
+            }
+        };
+        if ptr.is_null() || cap < 32 {
+            return 0;
+        }
+        // SAFETY: Caller provides a valid writable DirectByteBuffer for the duration of this JNI call.
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+        encode_snapshot_to_buf(&mut s, max_cands.max(1) as usize, slice) as jint
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeUpdateConfig(
     _env: JNIEnv,
     _cls: JClass,
@@ -333,6 +402,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeUp
     enable_t9_mixed: jboolean,
     enable_en_comp: jboolean,
     enable_learning: jboolean,
+    enable_neural_rescore: jboolean,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let Some(h) = handle_ref(handle) else { return };
@@ -346,6 +416,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeUp
         cfg.enable_t9_mixed_english = enable_t9_mixed != 0;
         cfg.enable_english_completion = enable_en_comp != 0;
         cfg.enable_learning = enable_learning != 0;
+        cfg.enable_neural_rescore = enable_neural_rescore != 0;
         s.set_config(cfg);
     }));
 }

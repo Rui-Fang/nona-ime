@@ -25,6 +25,8 @@ import online.rayf.nonaime.data.theme.ThemeManager
 import online.rayf.nonaime.engine.T9SyllableOption
 import online.rayf.nonaime.input.keyboard.SidePanelSymbolConfig
 import online.rayf.nonaime.input.keyboard.T9PopupMapping
+import online.rayf.nonaime.input.keyboard.TouchDriftModel
+import online.rayf.nonaime.input.keyboard.TouchDriftStore
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -84,8 +86,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
     )
 
     interface Listener {
-        fun onT9Digit(digit: Char)
-        fun onAlphaChar(ch: Char)
+        fun onT9Digit(digit: Char, altsPacked: Long = 0L)
+        fun onAlphaChar(ch: Char, altsPacked: Long = 0L)
         fun onDirectCommit(text: String, fromLongPressPopup: Boolean = false)
         fun onBackspace()
         fun onBackspaceSwipeLeft()
@@ -136,6 +138,13 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private var numberSideSymbols: List<String> = SidePanelSymbolConfig.DEFAULT_NUMBER_SYMBOLS
 
     private val keys = ArrayList<KeyCell>(40)
+    private val charKeyGeoms = ArrayList<TouchDriftModel.KeyGeom>(26)
+    private val touchDrift: TouchDriftModel get() = TouchDriftStore.model
+    private val supervisedTaps = ArrayList<TouchDriftModel.RawTap>(32)
+    private var supervisedBucket: TouchDriftModel.BiasBucket? = null
+    private var supervisedIsT9: Boolean = false
+    private var supervisedSessionDirty: Boolean = false
+    var touchLearningEnabled: Boolean = true
     private val railRect = RectF()
     private var railScrollY = 0f
     private var railRowHeight = 0f
@@ -151,6 +160,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
         val inRail: Boolean,
         val downX: Float,
         val downY: Float,
+        var pressX: Float = downX,
+        var pressY: Float = downY,
         var lastX: Float,
         var lastY: Float,
         var consumed: Boolean = false,
@@ -380,6 +391,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     private fun rebuildGeometry() {
         keys.clear()
+        charKeyGeoms.clear()
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
@@ -393,6 +405,21 @@ class KeyboardCanvasView(context: Context) : View(context) {
             LayoutKind.NUMBER -> buildNumberGeometry(padH, padV, innerW, innerH)
             LayoutKind.QWERTY_ZH, LayoutKind.SHUANGPIN_ZH, LayoutKind.ENGLISH ->
                 buildQwertyGeometry(padH, padV, innerW, innerH)
+        }
+        for (k in keys) {
+            if ((k.role == KeyRole.T9_DIGIT && k.codeChar in '2'..'9') ||
+                (k.role == KeyRole.ALPHA && k.codeChar.lowercaseChar() in 'a'..'z')
+            ) {
+                charKeyGeoms.add(
+                    TouchDriftModel.KeyGeom(
+                        k.codeChar,
+                        k.rect.left,
+                        k.rect.top,
+                        k.rect.right,
+                        k.rect.bottom
+                    )
+                )
+            }
         }
     }
 
@@ -1249,15 +1276,129 @@ class KeyboardCanvasView(context: Context) : View(context) {
         return null
     }
 
-    private fun fireKeyAction(key: KeyCell) {
+    private fun currentBiasBucket(isT9: Boolean): TouchDriftModel.BiasBucket {
+        val isLandscape = resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        return when {
+            isT9 && isLandscape -> TouchDriftModel.BiasBucket.T9_LANDSCAPE
+            isT9 -> TouchDriftModel.BiasBucket.T9_PORTRAIT
+            isLandscape -> TouchDriftModel.BiasBucket.QWERTY_LANDSCAPE
+            else -> TouchDriftModel.BiasBucket.QWERTY_PORTRAIT
+        }
+    }
+
+    fun discardTouchSupervisionSession() {
+        supervisedTaps.clear()
+        supervisedBucket = null
+        supervisedSessionDirty = false
+    }
+
+    fun onSupervisedTop1Commit(preeditSpanTexts: List<String>) {
+        if (!touchLearningEnabled || supervisedSessionDirty || supervisedTaps.isEmpty()) {
+            discardTouchSupervisionSession()
+            return
+        }
+        val bucket = supervisedBucket
+        if (bucket == null || charKeyGeoms.isEmpty()) {
+            discardTouchSupervisionSession()
+            return
+        }
+        val expected = TouchDriftModel.pinyinSpansToExpectedKeys(preeditSpanTexts, isT9 = supervisedIsT9)
+        if (expected != null && expected.length == supervisedTaps.size) {
+            val accepted = touchDrift.recordSupervisedCommit(
+                bucket = bucket,
+                taps = supervisedTaps,
+                expectedKeys = expected,
+                allCharKeys = charKeyGeoms,
+                isT9 = supervisedIsT9
+            )
+            if (accepted > 0) {
+                TouchDriftStore.maybePersistAsync(context)
+            }
+        }
+        discardTouchSupervisionSession()
+    }
+
+    private fun recordSupervisedTapCandidate(
+        bucket: TouchDriftModel.BiasBucket,
+        rawX: Float,
+        rawY: Float,
+        isT9: Boolean
+    ) {
+        if (!touchLearningEnabled) {
+            supervisedSessionDirty = true
+            return
+        }
+        if (supervisedBucket == null) {
+            supervisedBucket = bucket
+            supervisedIsT9 = isT9
+        }
+        if (supervisedBucket == bucket && supervisedIsT9 == isT9 && supervisedTaps.size < 64) {
+            supervisedTaps.add(TouchDriftModel.RawTap(rawX, rawY))
+        } else {
+            supervisedSessionDirty = true
+        }
+    }
+
+    private fun fireKeyAction(key: KeyCell, touchX: Float = Float.NaN, touchY: Float = Float.NaN) {
+        TouchDriftStore.ensureLoaded(context)
+        val driftEnabled = !touchX.isNaN() && !touchY.isNaN() &&
+            charKeyGeoms.isNotEmpty() &&
+            NonaPrefs.getInstance().engine.touchDriftCorrection.getValue()
         when (key.role) {
             KeyRole.T9_DIGIT -> {
                 InputFeedbacks.soundEffect(InputFeedbacks.SoundEffect.Standard)
-                listener?.onT9Digit(key.codeChar)
+                if (driftEnabled && layoutKind == LayoutKind.T9_ZH && key.codeChar in '2'..'9') {
+                    val bucket = currentBiasBucket(isT9 = true)
+                    val res = touchDrift.resolveSpatialKey(
+                        bucket = bucket,
+                        rawX = touchX,
+                        rawY = touchY,
+                        pressedKey = TouchDriftModel.KeyGeom(
+                            key.codeChar,
+                            key.rect.left,
+                            key.rect.top,
+                            key.rect.right,
+                            key.rect.bottom
+                        ),
+                        allCharKeys = charKeyGeoms,
+                        isT9 = true,
+                        allowLearning = touchLearningEnabled
+                    )
+                    recordSupervisedTapCandidate(bucket, touchX, touchY, isT9 = true)
+                    TouchDriftStore.maybePersistAsync(context)
+                    listener?.onT9Digit(res.primaryChar, res.altsPacked)
+                } else {
+                    supervisedSessionDirty = true
+                    listener?.onT9Digit(key.codeChar, 0L)
+                }
             }
             KeyRole.ALPHA -> {
                 InputFeedbacks.soundEffect(InputFeedbacks.SoundEffect.Standard)
-                listener?.onAlphaChar(key.codeChar)
+                if (driftEnabled && layoutKind == LayoutKind.QWERTY_ZH && key.codeChar.lowercaseChar() in 'a'..'z') {
+                    val bucket = currentBiasBucket(isT9 = false)
+                    val res = touchDrift.resolveSpatialKey(
+                        bucket = bucket,
+                        rawX = touchX,
+                        rawY = touchY,
+                        pressedKey = TouchDriftModel.KeyGeom(
+                            key.codeChar,
+                            key.rect.left,
+                            key.rect.top,
+                            key.rect.right,
+                            key.rect.bottom
+                        ),
+                        allCharKeys = charKeyGeoms,
+                        isT9 = false,
+                        allowLearning = touchLearningEnabled
+                    )
+                    recordSupervisedTapCandidate(bucket, touchX, touchY, isT9 = false)
+                    TouchDriftStore.maybePersistAsync(context)
+                    listener?.onAlphaChar(res.primaryChar, res.altsPacked)
+                } else {
+                    supervisedSessionDirty = true
+                    listener?.onAlphaChar(key.codeChar, 0L)
+                }
             }
             KeyRole.NUMBER_CHAR -> {
                 InputFeedbacks.soundEffect(InputFeedbacks.SoundEffect.Standard)
@@ -1393,7 +1534,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
                     if (rolloverEligible) {
                         prev.consumed = true
                         handler.removeCallbacks(longPressRunnable)
-                        fireKeyAction(pk)
+                        // Use initial landing coordinates (pressX/Y), never lift-off slide (lastX/Y)
+                        fireKeyAction(pk, prev.pressX, prev.pressY)
                     }
                 }
 
@@ -1586,6 +1728,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
                                             drifted.role == KeyRole.NUMBER_CHAR)
                                     ) {
                                         ps.key = drifted
+                                        ps.pressX = x
+                                        ps.pressY = y
                                         invalidate()
                                     } else if (drifted == null) {
                                         // Dragged outside keyboard: cancel press cleanly
@@ -1672,7 +1816,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
                     } else if (!ps.consumed && ps.spaceMovedSteps == 0) {
                         ps.key?.let {
                             InputFeedbacks.hapticFeedback(this, keyUp = true)
-                            fireKeyAction(it)
+                            // Use initial landing coordinates (pressX/Y) so thumb lift-off roll toward
+                            // the next key never causes false edge/seam drift triggers
+                            fireKeyAction(it, ps.pressX, ps.pressY)
                         }
                     }
                 }

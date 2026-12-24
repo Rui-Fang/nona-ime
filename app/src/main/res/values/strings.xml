@@ -387,6 +387,14 @@
     <string name="enable_t9_mixed_english">T9 Chinese-English mixed candidates</string>
     <string name="enable_english_completion">26-key English word completion</string>
     <string name="enable_user_learning">Personal frequency &amp; bigram learning</string>
+    <string name="enable_touch_drift_correction">Touch-coordinate drift correction</string>
+    <string name="enable_touch_drift_correction_summary">Learn per-key thumb offset offline and recover edge-key slips with spatial decoding</string>
+    <string name="reset_touch_drift_memory">Reset touch-bias memory</string>
+    <string name="reset_touch_drift_memory_summary_fmt">Learned %1$d taps across %2$d keys · Tap to clear persistent per-key calibration</string>
+    <string name="reset_touch_drift_memory_summary_empty">No learned per-key calibration stored yet</string>
+    <string name="reset_touch_drift_memory_confirm">Clear all locally learned per-key touch offset statistics?</string>
+    <string name="enable_neural_rescore">On-device neural sentence rescoring</string>
+    <string name="enable_neural_rescore_summary">Asynchronously re-rank long sentence candidates offline with a quantized local neural LM</string>
     <string name="engine_group_general">Input &amp; Conversion</string>
     <string name="fuzzy_pinyin_category">Fuzzy Pinyin</string>
     <string name="fuzzy_z_zh">z ↔ zh</string>

@@ -51,7 +51,7 @@ android {
     androidResources {
         @Suppress("UnstableApiUsage")
         generateLocaleConfig = true
-        noCompress += listOf("ndict", "nlm", "ntab")
+        noCompress += listOf("ndict", "nlm", "nnlm", "ntab")
     }
 
     lint {

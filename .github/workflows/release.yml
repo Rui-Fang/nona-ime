@@ -79,8 +79,8 @@ jobs:
         with:
           packages: "platform-tools platforms;android-36 build-tools;36.1.0 ndk;28.0.13004108"
 
-      - name: Install zstd
-        run: sudo apt-get update && sudo apt-get install -y zstd
+      - name: Install zstd and python3-numpy
+        run: sudo apt-get update && sudo apt-get install -y zstd python3-numpy
 
       - name: Setup Rust stable & Android targets
         uses: dtolnay/rust-toolchain@stable

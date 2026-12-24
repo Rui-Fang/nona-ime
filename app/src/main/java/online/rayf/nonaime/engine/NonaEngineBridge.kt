@@ -66,6 +66,7 @@ object NonaEngineBridge {
         enFd: Int, enOff: Long, enLen: Long,
         twFd: Int, twOff: Long, twLen: Long,
         hkFd: Int, hkOff: Long, hkLen: Long,
+        nnFd: Int, nnOff: Long, nnLen: Long,
         userDir: String
     ): Long
 
@@ -83,6 +84,14 @@ object NonaEngineBridge {
     ): Int
 
     @JvmStatic
+    external fun nativeRescoreAsync(
+        handle: Long,
+        expectedRev: Long,
+        maxCands: Int,
+        outBuf: ByteBuffer
+    ): Int
+
+    @JvmStatic
     external fun nativeUpdateConfig(
         handle: Long,
         inputMode: Int,
@@ -92,7 +101,8 @@ object NonaEngineBridge {
         enablePrediction: Boolean,
         enableT9Mixed: Boolean,
         enableEnComp: Boolean,
-        enableLearning: Boolean
+        enableLearning: Boolean,
+        enableNeuralRescore: Boolean
     )
 
     @JvmStatic

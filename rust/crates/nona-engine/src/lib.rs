@@ -9,6 +9,6 @@ pub mod snapshot;
 pub use arena::{DecodeConfig, DecodedPath, IncrementalDecoder};
 pub use session::{
     CandidateItem, CandidateSource, EngineConfig, EngineResources, InputMode, NonaSession,
-    PreeditSpan, T9SideOption,
+    PreeditSpan, RescoreJob, T9SideOption,
 };
 pub use snapshot::{encode_snapshot_to_buf, SNAPSHOT_MAGIC};

@@ -50,8 +50,8 @@ jobs:
         with:
           packages: "platform-tools platforms;android-36 build-tools;36.1.0 ndk;28.0.13004108"
 
-      - name: Install zstd
-        run: sudo apt-get update && sudo apt-get install -y zstd
+      - name: Install zstd and python3-numpy
+        run: sudo apt-get update && sudo apt-get install -y zstd python3-numpy
 
       - name: Setup Rust stable & Android targets
         uses: dtolnay/rust-toolchain@stable
@@ -84,7 +84,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/assets/nona
-          key: nona-v2-assets-${{ hashFiles('scripts/fetch_v2_data.sh', 'scripts/build_v2_rust_and_assets.sh', 'data/**', 'rust/Cargo.lock', 'rust/crates/nona-pinyin/**', 'rust/crates/nona-dict/**', 'rust/crates/nona-lm/**', 'rust/crates/nona-text/**', 'rust/crates/nona-cli/**') }}
+          key: nona-v2-assets-${{ hashFiles('scripts/fetch_v2_data.sh', 'scripts/build_v2_rust_and_assets.sh', 'scripts/build_nnlm.py', 'data/**', 'rust/Cargo.lock', 'rust/crates/nona-pinyin/**', 'rust/crates/nona-dict/**', 'rust/crates/nona-lm/**', 'rust/crates/nona-nn/**', 'rust/crates/nona-text/**', 'rust/crates/nona-cli/**') }}
 
       - name: Build Rust JNI libraries and mmap assets
         env:

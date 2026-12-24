@@ -4,12 +4,14 @@
  */
 package online.rayf.nonaime.ui.main.settings.behavior
 
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import online.rayf.nonaime.R
 import online.rayf.nonaime.data.prefs.NonaPrefs
 import online.rayf.nonaime.engine.ShuangpinSchemeOption
 import online.rayf.nonaime.engine.SimplifiedVariantOption
 import online.rayf.nonaime.engine.TraditionalVariantOption
 import online.rayf.nonaime.input.keyboard.ChineseLayoutMode
+import online.rayf.nonaime.input.keyboard.TouchDriftStore
 import online.rayf.nonaime.ui.common.SettingsScreenFragment
 
 class EngineSettingsFragment : SettingsScreenFragment() {
@@ -37,6 +39,34 @@ class EngineSettingsFragment : SettingsScreenFragment() {
         switch(R.string.enable_t9_mixed_english, eng.enableT9MixedEnglish)
         switch(R.string.enable_english_completion, eng.enableEnglishCompletion)
         switch(R.string.enable_user_learning, eng.enableLearning)
+        switch(R.string.enable_touch_drift_correction, eng.touchDriftCorrection, R.string.enable_touch_drift_correction_summary)
+        TouchDriftStore.ensureLoaded(context)
+        val driftStats = TouchDriftStore.model.stats()
+        val driftSummary = if (driftStats.totalSamples > 0) {
+            context.getString(
+                R.string.reset_touch_drift_memory_summary_fmt,
+                driftStats.totalSamples,
+                driftStats.learnedKeys
+            )
+        } else {
+            context.getString(R.string.reset_touch_drift_memory_summary_empty)
+        }
+        action(
+            titleRes = R.string.reset_touch_drift_memory,
+            summaryText = driftSummary,
+            enabled = driftStats.totalSamples > 0
+        ) {
+            MaterialAlertDialogBuilder(requireContext())
+                .setTitle(R.string.reset_touch_drift_memory)
+                .setMessage(R.string.reset_touch_drift_memory_confirm)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    TouchDriftStore.clearAndPersist(requireContext())
+                    refreshScreen()
+                }
+                .show()
+        }
+        switch(R.string.enable_neural_rescore, eng.enableNeuralRescore, R.string.enable_neural_rescore_summary)
 
         section(R.string.fuzzy_pinyin_category)
         switch(R.string.fuzzy_z_zh, eng.fuzzyZZh)

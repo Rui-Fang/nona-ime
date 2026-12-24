@@ -291,4 +291,12 @@
     <string name="enable_shuangpin">啟用雙拼輸入</string>
     <string name="enable_shuangpin_summary">關閉後將從版面配置切換與快速設定中隱藏雙拼</string>
     <string name="external_dict_import_confirm_fmt">確定匯入並編譯外掛詞庫「%1$s」嗎？</string>
+    <string name="enable_touch_drift_correction">觸控座標漂移糾偏</string>
+    <string name="enable_touch_drift_correction_summary">離線記憶逐鍵落點偏移並結合快慢雙層校準與鄰鍵語言模型糾偏</string>
+    <string name="reset_touch_drift_memory">重置觸控偏移記憶</string>
+    <string name="reset_touch_drift_memory_summary_fmt">已學習 %1$d 次落點（覆蓋 %2$d 個鍵位）· 點擊清除持久化逐鍵校準</string>
+    <string name="reset_touch_drift_memory_summary_empty">尚未記錄持久化逐鍵偏移記憶</string>
+    <string name="reset_touch_drift_memory_confirm">確定清除本地學習保存的逐鍵觸控偏移記憶嗎？</string>
+    <string name="enable_neural_rescore">端側神經長句重排</string>
+    <string name="enable_neural_rescore_summary">輸入長句時在背景非同步執行本地量化神經語言模型，提升整句首選準確率</string>
 </resources>

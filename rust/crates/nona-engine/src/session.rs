@@ -4,7 +4,8 @@
 use std::sync::Arc;
 use nona_dict::NdictView;
 use nona_lm::{LmState, NlmView};
-use nona_pinyin::graph::SyllableLock;
+use nona_nn::NnlmView;
+use nona_pinyin::graph::{KeyAlts, SyllableLock};
 use nona_pinyin::{FuzzyFlags, ShuangpinScheme, SyllableId};
 use nona_text::{ChaiziTable, EnglishTable, OpenCcMode, OpenCcTable, StrokeTable};
 use nona_user::UserStore;
@@ -59,6 +60,8 @@ pub struct CandidateItem {
     pub consume_end: u16,
     pub syllables: SmallVec<[SyllableId; 6]>,
     pub is_user_word: bool,
+    /// First-pass lattice log10 score in q1000 units (for neural rescoring & diagnostics).
+    pub score_q1000: i32,
     /// Word-level segments for `CandidateSource::Sentence` (for per-word learning and LM context).
     pub segments: Vec<DecodedSegment>,
 }
@@ -87,6 +90,7 @@ pub struct EngineConfig {
     pub enable_t9_mixed_english: bool,
     pub enable_english_completion: bool,
     pub enable_learning: bool,
+    pub enable_neural_rescore: bool,
     pub decode: DecodeConfig,
 }
 
@@ -101,6 +105,7 @@ impl Default for EngineConfig {
             enable_t9_mixed_english: true,
             enable_english_completion: true,
             enable_learning: true,
+            enable_neural_rescore: true,
             decode: DecodeConfig::default(),
         }
     }
@@ -115,10 +120,21 @@ pub struct EngineResources {
     pub hk_dict: Option<Arc<NdictView>>,
     pub extra_dicts: Vec<(String, Arc<NdictView>, bool)>, // (id, view, enabled)
     pub lm: Arc<NlmView>,
+    /// Optional zero-copy mmap quantized neural LM rescorer (`base.nnlm`).
+    pub nnlm: Option<Arc<NnlmView>>,
     pub opencc: Option<Arc<OpenCcTable>>,
     pub chaizi: Option<Arc<ChaiziTable>>,
     pub stroke: Option<Arc<StrokeTable>>,
     pub english: Option<Arc<EnglishTable>>,
+}
+
+/// Self-contained snapshot extracted under lock so neural rescoring runs 100% lock-free.
+pub struct RescoreJob {
+    pub revision: u64,
+    pub nnlm: Arc<NnlmView>,
+    pub context: String,
+    pub indices: Vec<usize>,
+    pub texts: Vec<String>,
 }
 
 impl EngineResources {
@@ -154,6 +170,8 @@ pub struct NonaSession {
     decoder: IncrementalDecoder,
     /// Complete raw key string for the current utterance (including bytes consumed by `committed_prefix`).
     full_input: String,
+    /// Spatial touch-drift alternatives parallel to `full_input` (one entry per byte).
+    full_alts: Vec<KeyAlts>,
     /// Selected prefix segments within the current utterance: `(simplified_word, syllables, end_byte_in_full_input)`.
     committed_prefix: Vec<(String, SmallVec<[SyllableId; 6]>, usize)>,
     /// Current raw input for English or `u`-mode Chaizi.
@@ -184,6 +202,7 @@ impl NonaSession {
             config,
             decoder: IncrementalDecoder::new(dmode, bos),
             full_input: String::new(),
+            full_alts: Vec::new(),
             committed_prefix: Vec::new(),
             raw_buffer: String::new(),
             stroke_filter: Vec::new(),
@@ -308,6 +327,7 @@ impl NonaSession {
         let dmode = decoder_mode_for(&self.config);
         self.decoder.reset(dmode, bos, self.surrounding_word.clone());
         self.full_input.clear();
+        self.full_alts.clear();
         self.committed_prefix.clear();
         self.raw_buffer.clear();
         self.stroke_filter.clear();
@@ -349,16 +369,18 @@ impl NonaSession {
     fn rebuild_decoder_from_frontier(&mut self, locks: Vec<SyllableLock>) {
         let frontier = self.frontier_offset();
         let rem = self.full_input.get(frontier..).unwrap_or("").to_string();
+        let rem_alts: Vec<KeyAlts> = self.full_alts.get(frontier..).unwrap_or(&[]).to_vec();
         let (bos, prev_w) = self.prefix_lm_state_and_prev();
         let dmode = decoder_mode_for(&self.config);
         let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
         let mut dcfg = self.config.decode;
         dcfg.fuzzy = self.config.fuzzy;
-        self.decoder.reset_with_input(
+        self.decoder.reset_with_input_and_alts(
             dmode,
             bos,
             prev_w,
             &rem,
+            &rem_alts,
             locks,
             &dicts,
             &self.resources.lm,
@@ -369,6 +391,11 @@ impl NonaSession {
 
     /// Handle a character input (T9 `'1'..='9'`, QWERTY/Shuangpin/English ASCII letter or `'`).
     pub fn push_char(&mut self, ch: char) {
+        self.push_char_with_alts(ch, KeyAlts::NONE);
+    }
+
+    /// Handle a character input with optional spatial touch-drift alternatives from keyboard coordinates.
+    pub fn push_char_with_alts(&mut self, ch: char, alts: KeyAlts) {
         self.stroke_filter.clear();
         self.revision = self.revision.wrapping_add(1);
 
@@ -441,11 +468,14 @@ impl NonaSession {
             return;
         }
         self.full_input.push(norm_ch);
+        while self.full_alts.len() < self.full_input.len() {
+            self.full_alts.push(alts);
+        }
         let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
         let mut dcfg = self.config.decode;
         dcfg.fuzzy = self.config.fuzzy;
         self.decoder
-            .push_char(norm_ch, &dicts, &self.resources.lm, &self.user, &dcfg);
+            .push_char_with_alts(norm_ch, alts, &dicts, &self.resources.lm, &self.user, &dcfg);
         self.refresh_outputs();
     }
 
@@ -482,6 +512,7 @@ impl NonaSession {
 
         if dec_len > 0 {
             self.full_input.pop();
+            self.full_alts.truncate(self.full_input.len());
             let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
             let mut dcfg = self.config.decode;
             dcfg.fuzzy = self.config.fuzzy;
@@ -852,6 +883,7 @@ impl NonaSession {
                     consume_end: self.raw_buffer.len() as u16,
                     syllables: SmallVec::new(),
                     is_user_word: false,
+                    score_q1000: 0,
                     segments: Vec::new(),
                 });
             }
@@ -879,6 +911,7 @@ impl NonaSession {
             consume_end: self.raw_buffer.len() as u16,
             syllables: SmallVec::new(),
             is_user_word: false,
+            score_q1000: 0,
             segments: Vec::new(),
         });
         if let Some(ref en) = self.resources.english {
@@ -892,6 +925,7 @@ impl NonaSession {
                         consume_end: self.raw_buffer.len() as u16,
                         syllables: SmallVec::new(),
                         is_user_word: false,
+                        score_q1000: 0,
                         segments: Vec::new(),
                     });
                 }
@@ -928,6 +962,7 @@ impl NonaSession {
                 consume_end: 0,
                 syllables: SmallVec::new(),
                 is_user_word: false,
+                score_q1000: 0,
                 segments: Vec::new(),
             });
         };
@@ -966,6 +1001,203 @@ impl NonaSession {
         }
     }
 
+    fn rebuild_preedit_from_segments(&mut self, segments: &[DecodedSegment]) {
+        self.preedit_spans.clear();
+        for (w, _, _) in &self.committed_prefix {
+            self.preedit_spans.push(PreeditSpan {
+                text: self.apply_opencc(w),
+                locked: true,
+            });
+        }
+        let input = self.decoder.input();
+        if input.is_empty() {
+            return;
+        }
+        if segments.is_empty() {
+            self.preedit_spans.push(PreeditSpan {
+                text: input.to_string(),
+                locked: false,
+            });
+            return;
+        }
+        let locks = self.decoder.locks();
+        let bytes = input.as_bytes();
+        let is_shuangpin = self.config.input_mode == InputMode::ChineseShuangpin;
+        let is_qwerty = self.config.input_mode == InputMode::ChineseQwerty;
+        let is_t9 = self.config.input_mode == InputMode::ChineseT9;
+        let mut covered_end = 0usize;
+        for seg in segments {
+            let mut cur_byte = seg.start as usize;
+            for (si, &syl) in seg.syllables.iter().enumerate() {
+                while cur_byte < seg.end as usize
+                    && (bytes[cur_byte] == b'\'' || (is_t9 && bytes[cur_byte] == b'1'))
+                {
+                    cur_byte += 1;
+                }
+                let raw_py = syl.to_pinyin_string();
+                let consumed = seg
+                    .syl_lens
+                    .get(si)
+                    .copied()
+                    .map(|v| v as usize)
+                    .unwrap_or(raw_py.len());
+                let next_byte = (cur_byte + consumed).min(seg.end as usize);
+                let display = if is_shuangpin {
+                    if consumed == 1 {
+                        let init = syl.initial().as_str();
+                        if !init.is_empty() {
+                            init.to_string()
+                        } else if next_byte > cur_byte {
+                            input[cur_byte..next_byte].to_string()
+                        } else {
+                            raw_py
+                        }
+                    } else {
+                        raw_py
+                    }
+                } else if is_qwerty && next_byte > cur_byte {
+                    let typed = &input[cur_byte..next_byte];
+                    if self.decoder.has_spatial_alts_in(cur_byte, next_byte)
+                        && !typed.eq_ignore_ascii_case(&raw_py)
+                        && raw_py.len() == typed.len()
+                    {
+                        raw_py
+                    } else {
+                        typed.to_string()
+                    }
+                } else {
+                    let clamp = raw_py.len().min(consumed);
+                    raw_py[..clamp].to_string()
+                };
+                let is_locked = locks
+                    .iter()
+                    .any(|lk| lk.begin as usize == cur_byte && lk.end as usize == next_byte);
+                if !display.is_empty() {
+                    self.preedit_spans.push(PreeditSpan {
+                        text: display,
+                        locked: is_locked,
+                    });
+                }
+                cur_byte = next_byte;
+            }
+            covered_end = covered_end.max(seg.end as usize);
+        }
+        if covered_end < input.len() {
+            self.preedit_spans.push(PreeditSpan {
+                text: input[covered_end..].to_string(),
+                locked: false,
+            });
+        }
+    }
+
+    /// Extract a lock-free neural rescoring job for the current composing state if eligible.
+    /// Gated strictly to multi-char sentences (`char_len >= 5`, >= 2 full-span sentence hypotheses)
+    /// so short 1-4 char words, standalone OOV terms, custom phrases, and short T9 abbreviations
+    /// keep instant zero-latency Phase 1 ranking untouched.
+    pub fn prepare_neural_rescore(&self, expected_rev: u64) -> Option<RescoreJob> {
+        if !self.config.enable_neural_rescore {
+            return None;
+        }
+        let nnlm = self.resources.nnlm.as_ref()?.clone();
+        if expected_rev != 0 && self.revision != expected_rev {
+            return None;
+        }
+        if !self.is_composing() || !self.raw_buffer.is_empty() || !self.stroke_filter.is_empty() {
+            return None;
+        }
+        let first = self.candidates.first()?;
+        if first.source != CandidateSource::Sentence || first.is_user_word {
+            return None;
+        }
+        // On exact-syllable QWERTY/Shuangpin, preserve single whole-phrase lexical entries (e.g. OOV entities/idioms)
+        if self.config.input_mode != InputMode::ChineseT9 && first.segments.len() <= 1 {
+            return None;
+        }
+        if first.raw_simplified.chars().count() < 5 {
+            return None;
+        }
+        let target_end = first.consume_end;
+        let mut indices = Vec::with_capacity(8);
+        let mut texts = Vec::with_capacity(8);
+        for (i, c) in self.candidates.iter().enumerate() {
+            if c.source == CandidateSource::Sentence && c.consume_end == target_end {
+                indices.push(i);
+                texts.push(c.raw_simplified.clone());
+                if indices.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        if indices.len() < 2 {
+            return None;
+        }
+        let mut context = String::new();
+        if let Some(ref sw) = self.surrounding_word {
+            context.push_str(sw);
+        }
+        for (w, _, _) in &self.committed_prefix {
+            context.push_str(w);
+        }
+        Some(RescoreJob {
+            revision: self.revision,
+            nnlm,
+            context,
+            indices,
+            texts,
+        })
+    }
+
+    /// Apply neural log10 probabilities to the candidate slots captured in `RescoreJob`,
+    /// rejecting stale revisions cleanly so rapid typing is never overwritten by old results.
+    /// Returns `true` only when candidate order actually changed.
+    pub fn apply_neural_rescore(
+        &mut self,
+        revision: u64,
+        indices: &[usize],
+        nn_scores: &[f32],
+    ) -> bool {
+        const NEURAL_BETA_Q1000: f64 = 700.0; // 0.70 unified fusion weight on log10 scale
+        if self.revision != revision || indices.len() < 2 || indices.len() != nn_scores.len() {
+            return false;
+        }
+        if indices.iter().any(|&idx| idx >= self.candidates.len()) {
+            return false;
+        }
+        let old_top_text = self.candidates[indices[0]].raw_simplified.clone();
+        let mut scored: Vec<(f64, usize, CandidateItem)> = Vec::with_capacity(indices.len());
+        for (&idx, &nn_lp) in indices.iter().zip(nn_scores.iter()) {
+            let item = self.candidates[idx].clone();
+            let fused = (item.score_q1000 as f64) + NEURAL_BETA_Q1000 * (nn_lp as f64);
+            scored.push((fused, idx, item));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let changed = indices
+            .iter()
+            .zip(scored.iter())
+            .any(|(&slot_idx, &(_, orig_idx, _))| slot_idx != orig_idx);
+        if !changed {
+            return false;
+        }
+        for (&slot_idx, (_, _, item)) in indices.iter().zip(scored.into_iter()) {
+            self.candidates[slot_idx] = item;
+        }
+        if indices[0] == 0 && self.candidates[0].raw_simplified != old_top_text {
+            let segs = self.candidates[0].segments.clone();
+            self.rebuild_preedit_from_segments(&segs);
+        }
+        true
+    }
+
+    /// Synchronous neural rescore helper (used by CLI benchmark and tests).
+    pub fn rescore_sync(&mut self) -> bool {
+        let Some(job) = self.prepare_neural_rescore(0) else {
+            return false;
+        };
+        let refs: Vec<&str> = job.texts.iter().map(|s| s.as_str()).collect();
+        let scores = job.nnlm.score_candidates(&job.context, &refs);
+        self.apply_neural_rescore(job.revision, &job.indices, &scores)
+    }
+
     fn refresh_outputs(&mut self) {
         self.candidates.clear();
         self.preedit_spans.clear();
@@ -984,80 +1216,10 @@ impl NonaSession {
         let mut seen_display: FxHashSet<String> = FxHashSet::default();
 
         // 1. Build preedit spans (committed prefix + locked syllables + best-path pinyin segments)
-        for (w, _, _) in &self.committed_prefix {
-            self.preedit_spans.push(PreeditSpan {
-                text: self.apply_opencc(w),
-                locked: true,
-            });
-        }
         if let Some(best) = nbest.first() {
-            let locks = self.decoder.locks();
-            let bytes = input.as_bytes();
-            let is_shuangpin = self.config.input_mode == InputMode::ChineseShuangpin;
-            let is_qwerty = self.config.input_mode == InputMode::ChineseQwerty;
-            let is_t9 = self.config.input_mode == InputMode::ChineseT9;
-            let mut covered_end = 0usize;
-            for seg in &best.segments {
-                let mut cur_byte = seg.start as usize;
-                for (si, &syl) in seg.syllables.iter().enumerate() {
-                    while cur_byte < seg.end as usize
-                        && (bytes[cur_byte] == b'\'' || (is_t9 && bytes[cur_byte] == b'1'))
-                    {
-                        cur_byte += 1;
-                    }
-                    let raw_py = syl.to_pinyin_string();
-                    let consumed = seg
-                        .syl_lens
-                        .get(si)
-                        .copied()
-                        .map(|v| v as usize)
-                        .unwrap_or(raw_py.len());
-                    let next_byte = (cur_byte + consumed).min(seg.end as usize);
-                    // In QWERTY mode, show the user's exact typed slice so fuzzy matches (`zong`->`zhong`)
-                    // stay as `zong` rather than truncating `"zhong"` to `"zhon"`.
-                    let display = if is_shuangpin {
-                        if consumed == 1 {
-                            let init = syl.initial().as_str();
-                            if !init.is_empty() {
-                                init.to_string()
-                            } else if next_byte > cur_byte {
-                                input[cur_byte..next_byte].to_string()
-                            } else {
-                                raw_py
-                            }
-                        } else {
-                            raw_py
-                        }
-                    } else if is_qwerty && next_byte > cur_byte {
-                        input[cur_byte..next_byte].to_string()
-                    } else {
-                        let clamp = raw_py.len().min(consumed);
-                        raw_py[..clamp].to_string()
-                    };
-                    let is_locked = locks
-                        .iter()
-                        .any(|lk| lk.begin as usize == cur_byte && lk.end as usize == next_byte);
-                    if !display.is_empty() {
-                        self.preedit_spans.push(PreeditSpan {
-                            text: display,
-                            locked: is_locked,
-                        });
-                    }
-                    cur_byte = next_byte;
-                }
-                covered_end = covered_end.max(seg.end as usize);
-            }
-            if covered_end < input.len() {
-                self.preedit_spans.push(PreeditSpan {
-                    text: input[covered_end..].to_string(),
-                    locked: false,
-                });
-            }
+            self.rebuild_preedit_from_segments(&best.segments);
         } else {
-            self.preedit_spans.push(PreeditSpan {
-                text: input.clone(),
-                locked: false,
-            });
+            self.rebuild_preedit_from_segments(&[]);
         }
 
         // 2. Custom phrases matching full input (only when no partial prefix has been committed)
@@ -1082,6 +1244,7 @@ impl NonaSession {
                         consume_end: input.len() as u16,
                         syllables: SmallVec::new(),
                         is_user_word: true,
+                        score_q1000: 0,
                         segments: Vec::new(),
                     });
                 }
@@ -1112,6 +1275,7 @@ impl NonaSession {
                         consume_end: path.end_col,
                         syllables: rem_syls,
                         is_user_word: is_user,
+                        score_q1000: path.score,
                         segments: path.segments.clone(),
                     });
                 }
@@ -1139,6 +1303,7 @@ impl NonaSession {
                             consume_end: path.end_col,
                             syllables: rem_syls,
                             is_user_word: is_user,
+                            score_q1000: path.score,
                             segments: path.segments,
                         });
                     }
@@ -1157,7 +1322,7 @@ impl NonaSession {
             &self.user,
             usize::MAX,
         );
-        for (word, end_pos, _, syls, is_user) in prefix_cands {
+        for (word, end_pos, p_score, syls, is_user) in prefix_cands {
             let display = self.apply_opencc(&word);
             if seen.insert(word.clone()) && seen_display.insert(display.clone()) {
                 self.candidates.push(CandidateItem {
@@ -1168,6 +1333,7 @@ impl NonaSession {
                     consume_end: end_pos,
                     syllables: syls,
                     is_user_word: is_user,
+                    score_q1000: p_score,
                     segments: Vec::new(),
                 });
             }
@@ -1196,6 +1362,7 @@ impl NonaSession {
                                     consume_end: input.len() as u16,
                                     syllables: SmallVec::new(),
                                     is_user_word: false,
+                                    score_q1000: 0,
                                     segments: Vec::new(),
                                 },
                             );
@@ -1483,6 +1650,7 @@ ngram 3=0
             hk_dict,
             extra_dicts: Vec::new(),
             lm,
+            nnlm: None,
             opencc: None,
             chaizi: None,
             stroke: None,

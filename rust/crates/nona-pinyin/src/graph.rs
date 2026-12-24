@@ -32,6 +32,96 @@ pub struct SyllableLock {
     pub syllable: SyllableId,
 }
 
+/// Up to 2 physically adjacent alternative keys at a single input byte position,
+/// paired with a negative log10 spatial penalty in `q1000` units (e.g. `-650`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct KeyAlts {
+    pub alts: [(u8, i16); 2],
+    pub len: u8,
+}
+
+impl KeyAlts {
+    pub const NONE: KeyAlts = KeyAlts {
+        alts: [(0, 0), (0, 0)],
+        len: 0,
+    };
+
+    #[inline]
+    pub fn from_slice(items: &[(u8, i16)]) -> Self {
+        let mut out = Self::NONE;
+        for &(ch, pen) in items {
+            if out.len >= 2 {
+                break;
+            }
+            if ch != 0 && pen < 0 {
+                out.alts[out.len as usize] = (ch.to_ascii_lowercase(), pen);
+                out.len += 1;
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[(u8, i16)] {
+        &self.alts[..self.len.min(2) as usize]
+    }
+
+    /// Pack up to 2 `(alt_ascii, penalty_magnitude_u16)` entries into a 64-bit integer for zero-alloc JNI transport.
+    /// Format: `[alt0_ch:8][alt0_mag:16][alt1_ch:8][alt1_mag:16][reserved:16]`. `0u64` means `KeyAlts::NONE`.
+    #[inline]
+    pub fn pack_u64(self) -> u64 {
+        let mut raw = 0u64;
+        if self.len >= 1 {
+            let (c0, p0) = self.alts[0];
+            let m0 = (-p0).clamp(1, 30_000) as u64;
+            raw |= (c0 as u64) | (m0 << 8);
+        }
+        if self.len >= 2 {
+            let (c1, p1) = self.alts[1];
+            let m1 = (-p1).clamp(1, 30_000) as u64;
+            raw |= ((c1 as u64) << 24) | (m1 << 32);
+        }
+        raw
+    }
+
+    #[inline]
+    pub fn unpack_u64(raw: u64) -> Self {
+        if raw == 0 {
+            return Self::NONE;
+        }
+        let mut out = Self::NONE;
+        let c0 = (raw & 0xFF) as u8;
+        let m0 = ((raw >> 8) & 0xFFFF) as u16;
+        if c0 != 0 && m0 > 0 {
+            out.alts[0] = (c0.to_ascii_lowercase(), -(m0.min(30_000) as i16));
+            out.len = 1;
+        }
+        let c1 = ((raw >> 24) & 0xFF) as u8;
+        let m1 = ((raw >> 32) & 0xFFFF) as u16;
+        if c1 != 0 && m1 > 0 && out.len < 2 {
+            out.alts[out.len as usize] = (c1.to_ascii_lowercase(), -(m1.min(30_000) as i16));
+            out.len += 1;
+        }
+        out
+    }
+}
+
+#[inline]
+fn merge_syl_pen(list: &mut SmallVec<[(SyllableId, i16); 8]>, syl: SyllableId, pen: i16) {
+    if let Some(existing) = list.iter_mut().find(|(id, _)| *id == syl) {
+        if pen > existing.1 {
+            existing.1 = pen;
+        }
+    } else {
+        list.push((syl, pen));
+    }
+}
+
 /// Compact flat DAG over byte positions `0..=len`.
 #[derive(Clone, Debug, Default)]
 pub struct SegmentGraph {
@@ -71,6 +161,19 @@ impl SegmentGraph {
 /// Build a deduplicated T9 segmentation DAG over digit string `digits` (characters `'2'..='9'` and `'1'`/`'\''` separators).
 pub fn build_t9_graph(
     digits: &str,
+    locks: &[SyllableLock],
+    fuzzy: FuzzyFlags,
+    allow_abbrev: bool,
+    max_abbr_len: usize,
+) -> SegmentGraph {
+    build_t9_graph_with_alts(digits, &[], locks, fuzzy, allow_abbrev, max_abbr_len)
+}
+
+/// Build a deduplicated T9 segmentation DAG with optional strict seam-only alternative digits per position.
+/// When `key_alts` is empty (or all entries are `KeyAlts::NONE`), output is identical to `build_t9_graph`.
+pub fn build_t9_graph_with_alts(
+    digits: &str,
+    key_alts: &[KeyAlts],
     locks: &[SyllableLock],
     fuzzy: FuzzyFlags,
     allow_abbrev: bool,
@@ -137,24 +240,46 @@ pub fn build_t9_graph(
             }
             let span = &digits[start..end];
             let exact = t9_exact_syllables(span);
-            if !exact.is_empty() {
-                let mut syls: SmallVec<[(SyllableId, i16); 8]> = SmallVec::new();
-                for &s in exact {
-                    for (fs, pen) in expand_fuzzy(s, fuzzy) {
-                        if let Some(existing) = syls.iter_mut().find(|(id, _)| *id == fs) {
-                            if pen > existing.1 {
-                                existing.1 = pen;
+            let mut full_syls: SmallVec<[(SyllableId, i16); 8]> = SmallVec::new();
+            for &s in exact {
+                for (fs, pen) in expand_fuzzy(s, fuzzy) {
+                    merge_syl_pen(&mut full_syls, fs, pen);
+                }
+            }
+            // Strict seam-only spatial drift on T9: allow at most 1 drifted digit and ONLY on spans >= 3 digits
+            // so 1–2 digit short syllables (e.g. `ni`, `wo`, `de`) never get polluted by neighbor keys.
+            if key_alts.len() >= end && (end - start) >= 3 {
+                let mut buf = [0u8; 6];
+                let slen = end - start;
+                buf[..slen].copy_from_slice(&bytes[start..end]);
+                for pos in start..end {
+                    let ka = key_alts[pos];
+                    if ka.is_empty() {
+                        continue;
+                    }
+                    let orig = buf[pos - start];
+                    for &(alt_d, alt_pen) in ka.as_slice() {
+                        if !(b'2'..=b'9').contains(&alt_d) || alt_d == orig {
+                            continue;
+                        }
+                        buf[pos - start] = alt_d;
+                        if let Ok(alt_span) = std::str::from_utf8(&buf[..slen]) {
+                            for &s in t9_exact_syllables(alt_span) {
+                                for (fs, fpen) in expand_fuzzy(s, fuzzy) {
+                                    merge_syl_pen(&mut full_syls, fs, fpen.saturating_add(alt_pen));
+                                }
                             }
-                        } else {
-                            syls.push((fs, pen));
                         }
                     }
+                    buf[pos - start] = orig;
                 }
+            }
+            if !full_syls.is_empty() {
                 g.push_edge(SegEdge {
                     begin: start as u16,
                     end: end as u16,
                     kind: SegEdgeKind::Full,
-                    syllables: syls,
+                    syllables: full_syls,
                 });
                 reachable[end] = true;
                 added_any = true;
@@ -231,7 +356,7 @@ pub fn build_t9_graph(
     // Full-input abbrev rescue when `n > max_abbr_len` and exact full syllables failed to reach `n`
     // (matches v0.1 libime `canReachEnd` fallback).
     if allow_abbrev && n > max_abbr_len && !reachable[n] {
-        return build_t9_graph(digits, locks, fuzzy, true, n);
+        return build_t9_graph_with_alts(digits, key_alts, locks, fuzzy, true, n);
     }
 
     g
@@ -239,6 +364,16 @@ pub fn build_t9_graph(
 
 /// Build a deduplicated 26-key Full Pinyin segmentation DAG.
 pub fn build_qwerty_graph(input: &str, fuzzy: FuzzyFlags) -> SegmentGraph {
+    build_qwerty_graph_with_alts(input, &[], fuzzy)
+}
+
+/// Build a deduplicated 26-key Full Pinyin segmentation DAG with optional spatial touch-drift alternatives.
+/// When `key_alts` is empty (or all entries are `KeyAlts::NONE`), output is identical to `build_qwerty_graph`.
+pub fn build_qwerty_graph_with_alts(
+    input: &str,
+    key_alts: &[KeyAlts],
+    fuzzy: FuzzyFlags,
+) -> SegmentGraph {
     let lower = input.to_ascii_lowercase();
     let mut g = SegmentGraph::new(&lower);
     let bytes = lower.as_bytes();
@@ -273,13 +408,93 @@ pub fn build_qwerty_graph(input: &str, fuzzy: FuzzyFlags) -> SegmentGraph {
             }
             let span = &lower[start..end];
             let parsed_full = SyllableId::parse(span);
+            let mut full_syls: SmallVec<[(SyllableId, i16); 8]> = SmallVec::new();
             if let Some(id) = parsed_full {
-                let syls = expand_fuzzy(id, fuzzy);
+                for (fs, pen) in expand_fuzzy(id, fuzzy) {
+                    merge_syl_pen(&mut full_syls, fs, pen);
+                }
+            }
+
+            // Spatial touch-drift expansion for QWERTY: pick up to 2 drifted positions in `start..end`
+            // (with smallest penalty magnitude) and emit valid Mandarin full syllables with summed spatial penalty.
+            if key_alts.len() >= end {
+                let slen = end - start;
+                let mut drifted: SmallVec<[(usize, i16); 6]> = SmallVec::new();
+                for pos in start..end {
+                    let ka = key_alts[pos];
+                    if !ka.is_empty() {
+                        drifted.push((pos - start, ka.alts[0].1));
+                    }
+                }
+                if !drifted.is_empty() {
+                    if drifted.len() > 2 {
+                        drifted.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                        drifted.truncate(2);
+                    }
+                    let mut buf = [0u8; 6];
+                    buf[..slen].copy_from_slice(&bytes[start..end]);
+                    // 1-position substitutions
+                    for &(rel, _) in &drifted {
+                        let ka = key_alts[start + rel];
+                        let orig = buf[rel];
+                        for &(alt_c, alt_p) in ka.as_slice() {
+                            if !alt_c.is_ascii_lowercase() || alt_c == orig {
+                                continue;
+                            }
+                            buf[rel] = alt_c;
+                            if let Ok(alt_s) = std::str::from_utf8(&buf[..slen]) {
+                                if let Some(id) = SyllableId::parse(alt_s) {
+                                    for (fs, fpen) in expand_fuzzy(id, fuzzy) {
+                                        merge_syl_pen(&mut full_syls, fs, fpen.saturating_add(alt_p));
+                                    }
+                                }
+                            }
+                        }
+                        buf[rel] = orig;
+                    }
+                    // 2-position substitutions (only when 2 positions drifted in the same syllable)
+                    if drifted.len() == 2 {
+                        let r0 = drifted[0].0;
+                        let r1 = drifted[1].0;
+                        let ka0 = key_alts[start + r0];
+                        let ka1 = key_alts[start + r1];
+                        let orig0 = buf[r0];
+                        let orig1 = buf[r1];
+                        for &(c0, p0) in ka0.as_slice() {
+                            if !c0.is_ascii_lowercase() || c0 == orig0 {
+                                continue;
+                            }
+                            buf[r0] = c0;
+                            for &(c1, p1) in ka1.as_slice() {
+                                if !c1.is_ascii_lowercase() || c1 == orig1 {
+                                    continue;
+                                }
+                                let sum_p = p0.saturating_add(p1);
+                                if sum_p < -2800 {
+                                    continue;
+                                }
+                                buf[r1] = c1;
+                                if let Ok(alt_s) = std::str::from_utf8(&buf[..slen]) {
+                                    if let Some(id) = SyllableId::parse(alt_s) {
+                                        for (fs, fpen) in expand_fuzzy(id, fuzzy) {
+                                            merge_syl_pen(&mut full_syls, fs, fpen.saturating_add(sum_p));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let _ = orig0;
+                        let _ = orig1;
+                    }
+                }
+            }
+
+            if !full_syls.is_empty() {
                 g.push_edge(SegEdge {
                     begin: start as u16,
                     end: end as u16,
                     kind: SegEdgeKind::Full,
-                    syllables: syls,
+                    syllables: full_syls,
                 });
                 reachable[end] = true;
                 added_any = true;
@@ -288,12 +503,12 @@ pub fn build_qwerty_graph(input: &str, fuzzy: FuzzyFlags) -> SegmentGraph {
             // as rare interjection/alias syllables) so `nh` -> 你好, `rm` -> 人民, `my` -> 没有 work!
             // Single-letter `z`, `c`, `s` also match retroflex initials `zh`, `ch`, `sh` (matching
             // standard Chinese IME abbreviation UX: `wsm` -> 为什么, `ssm` -> 是什么, `zgr` -> 中国人, `cfl` -> 吃饭了).
+            let mut abbr_syls: SmallVec<[(SyllableId, i16); 8]> = SmallVec::new();
             if parsed_full.is_none() || (span.len() == 1 && matches!(span, "m" | "n" | "r")) {
                 if let Some(ini) = Initial::from_str(span).filter(|&i| i != Initial::Zero) {
                     let ab = SyllableId::new(ini, Final::Zero);
-                    let mut syls: SmallVec<[(SyllableId, i16); 8]> = SmallVec::new();
                     for (fs, pen) in expand_fuzzy(ab, fuzzy) {
-                        syls.push((fs, pen - 1000));
+                        merge_syl_pen(&mut abbr_syls, fs, pen - 1000);
                     }
                     if span.len() == 1 {
                         let retroflex = match ini {
@@ -303,21 +518,51 @@ pub fn build_qwerty_graph(input: &str, fuzzy: FuzzyFlags) -> SegmentGraph {
                             _ => None,
                         };
                         if let Some(rf) = retroflex {
-                            let rf_ab = SyllableId::new(rf, Final::Zero);
-                            if !syls.iter().any(|(id, _)| *id == rf_ab) {
-                                syls.push((rf_ab, -1040));
+                            merge_syl_pen(&mut abbr_syls, SyllableId::new(rf, Final::Zero), -1040);
+                        }
+                    }
+                }
+            }
+            // Single-letter spatial drift for initial abbreviations (e.g. drifted `wsm`)
+            if span.len() == 1 && key_alts.len() > start {
+                for &(alt_c, alt_p) in key_alts[start].as_slice() {
+                    if !alt_c.is_ascii_lowercase() || alt_c == bytes[start] {
+                        continue;
+                    }
+                    let one = [alt_c];
+                    if let Ok(as_str) = std::str::from_utf8(&one) {
+                        if let Some(ini) = Initial::from_str(as_str).filter(|&i| i != Initial::Zero) {
+                            let ab = SyllableId::new(ini, Final::Zero);
+                            let base_p = alt_p.saturating_sub(1000);
+                            for (fs, pen) in expand_fuzzy(ab, fuzzy) {
+                                merge_syl_pen(&mut abbr_syls, fs, pen.saturating_add(base_p));
+                            }
+                            let retroflex = match ini {
+                                Initial::Z => Some(Initial::ZH),
+                                Initial::C => Some(Initial::CH),
+                                Initial::S => Some(Initial::SH),
+                                _ => None,
+                            };
+                            if let Some(rf) = retroflex {
+                                merge_syl_pen(
+                                    &mut abbr_syls,
+                                    SyllableId::new(rf, Final::Zero),
+                                    alt_p.saturating_sub(1040),
+                                );
                             }
                         }
                     }
-                    g.push_edge(SegEdge {
-                        begin: start as u16,
-                        end: end as u16,
-                        kind: SegEdgeKind::Abbrev,
-                        syllables: syls,
-                    });
-                    reachable[end] = true;
-                    added_any = true;
                 }
+            }
+            if !abbr_syls.is_empty() {
+                g.push_edge(SegEdge {
+                    begin: start as u16,
+                    end: end as u16,
+                    kind: SegEdgeKind::Abbrev,
+                    syllables: abbr_syls,
+                });
+                reachable[end] = true;
+                added_any = true;
             }
         }
 
@@ -564,5 +809,48 @@ mod tests {
             .iter()
             .any(|e| e.kind == SegEdgeKind::Abbrev
                 && e.syllables.iter().any(|(s, _)| s.initial() == Initial::SH)));
+    }
+
+    #[test]
+    fn test_spatial_key_alts_qwerty_and_t9() {
+        // Pack / unpack roundtrip
+        let ka = KeyAlts::from_slice(&[(b'I', -650), (b'o', -1200)]);
+        assert_eq!(KeyAlts::unpack_u64(ka.pack_u64()), ka);
+        assert_eq!(KeyAlts::unpack_u64(0), KeyAlts::NONE);
+
+        // QWERTY drift: `nuhap` with `u`->`i` (-650) and `p`->`o` (-600) recovers `ni` + `hao`
+        let alts = [
+            KeyAlts::NONE,
+            KeyAlts::from_slice(&[(b'i', -650)]),
+            KeyAlts::NONE,
+            KeyAlts::NONE,
+            KeyAlts::from_slice(&[(b'o', -600)]),
+        ];
+        let g = build_qwerty_graph_with_alts("nuhap", &alts, FuzzyFlags::empty());
+        assert!(g.edges_ending_at[2]
+            .iter()
+            .any(|e| e.begin == 0
+                && e.kind == SegEdgeKind::Full
+                && e.syllables.iter().any(|&(s, p)| s == SyllableId::parse("ni").unwrap() && p == -650)));
+        assert!(g.edges_ending_at[5]
+            .iter()
+            .any(|e| e.begin == 2
+                && e.kind == SegEdgeKind::Full
+                && e.syllables.iter().any(|&(s, p)| s == SyllableId::parse("hao").unwrap() && p == -600)));
+
+        // T9 strict seam drift: `64423` with pos 4 (`3` -> `6`, -1800) recovers `hao` at 2..5
+        let t9_alts = [
+            KeyAlts::NONE,
+            KeyAlts::NONE,
+            KeyAlts::NONE,
+            KeyAlts::NONE,
+            KeyAlts::from_slice(&[(b'6', -1800)]),
+        ];
+        let gt = build_t9_graph_with_alts("64423", &t9_alts, &[], FuzzyFlags::empty(), true, 6);
+        assert!(gt.edges_ending_at[5]
+            .iter()
+            .any(|e| e.begin == 2
+                && e.kind == SegEdgeKind::Full
+                && e.syllables.iter().any(|&(s, p)| s == SyllableId::parse("hao").unwrap() && p == -1800)));
     }
 }

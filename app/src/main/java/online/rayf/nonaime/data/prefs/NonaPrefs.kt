@@ -67,6 +67,8 @@ class NonaPrefs(private val sp: SharedPreferences) {
         val enableT9MixedEnglish = bool("engine_enable_t9_mixed", true)
         val enableEnglishCompletion = bool("engine_enable_en_comp", true)
         val enableLearning = bool("engine_enable_learning", true)
+        val touchDriftCorrection = bool("engine_touch_drift_correction", true)
+        val enableNeuralRescore = bool("engine_enable_neural_rescore", true)
 
         val fuzzyZZh = bool("engine_fuzzy_z_zh", false)
         val fuzzyCCh = bool("engine_fuzzy_c_ch", false)

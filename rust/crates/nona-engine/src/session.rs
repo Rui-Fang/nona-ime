@@ -2160,7 +2160,13 @@ ngram 3=0
 
 \\end\\
 ";
-        let tmp = std::env::temp_dir().join("nona_engine_regional_test.arpa");
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!(
+            "nona_engine_regional_test_{}_{}.arpa",
+            std::process::id(),
+            seq
+        ));
         std::fs::write(&tmp, arpa).unwrap();
         let lm_bytes = compile_arpa_to_bytes(&tmp, &ArpaCompileOptions::default()).unwrap();
         let _ = std::fs::remove_file(&tmp);
@@ -2314,7 +2320,10 @@ ngram 2=2
 
 \\end\\
 ";
-        let tmp = std::env::temp_dir().join("nona_session_cache_parity.arpa");
+        let tmp = std::env::temp_dir().join(format!(
+            "nona_session_cache_parity_{}.arpa",
+            std::process::id()
+        ));
         std::fs::write(&tmp, arpa).unwrap();
         let lm_bytes = compile_arpa_to_bytes(&tmp, &ArpaCompileOptions::default()).unwrap();
         let _ = std::fs::remove_file(&tmp);

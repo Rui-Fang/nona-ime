@@ -109,6 +109,9 @@ object NonaEngineBridge {
     external fun nativeSetSurroundingContext(handle: Long, textBefore: String)
 
     @JvmStatic
+    external fun nativeResolvePendingLearning(handle: Long, confirm: Boolean)
+
+    @JvmStatic
     external fun nativeConvertOpenCc(handle: Long, text: String): String?
 
     @JvmStatic
@@ -149,9 +152,10 @@ object NonaEngineBridge {
     external fun nativeExportVoiceHotwords(handle: Long, maxCount: Int): Array<String>?
 
     fun decodeSnapshot(buf: ByteBuffer, writtenBytes: Int, scratchBytes: ByteArray): EngineSnapshot {
-        if (writtenBytes < 32) return EngineSnapshot.EMPTY
+        if (writtenBytes < 32 || writtenBytes > buf.capacity()) return EngineSnapshot.EMPTY
+        buf.clear()
+        buf.limit(writtenBytes)
         buf.order(ByteOrder.LITTLE_ENDIAN)
-        buf.position(0)
         val magic = buf.int
         if (magic != SNAPSHOT_MAGIC) return EngineSnapshot.EMPTY
         val flags = buf.int
@@ -161,11 +165,13 @@ object NonaEngineBridge {
         val t9Count = buf.short.toInt() and 0xFFFF
         val strokeLen = buf.short.toInt() and 0xFFFF
         val commitLen = buf.int
-        @Suppress("UNUSED_VARIABLE")
         val totalBytes = buf.int
+        if (totalBytes < 32 || totalBytes > writtenBytes || commitLen < 0) return EngineSnapshot.EMPTY
+        buf.limit(totalBytes)
 
         fun readUtf8(len: Int): String {
             if (len <= 0) return ""
+            if (len > buf.remaining()) throw java.nio.BufferUnderflowException()
             return if (len <= scratchBytes.size) {
                 buf.get(scratchBytes, 0, len)
                 String(scratchBytes, 0, len, StandardCharsets.UTF_8)
@@ -176,48 +182,50 @@ object NonaEngineBridge {
             }
         }
 
-        val commitText = readUtf8(commitLen)
-        val strokeFilter = readUtf8(strokeLen)
+        return runCatching {
+            val commitText = readUtf8(commitLen)
+            val strokeFilter = readUtf8(strokeLen)
 
-        val preeditSpans = if (preeditCount == 0) emptyList() else ArrayList<PreeditSpan>(preeditCount).apply {
-            repeat(preeditCount) {
-                val locked = buf.get().toInt() != 0
-                val len = buf.short.toInt() and 0xFFFF
-                add(PreeditSpan(readUtf8(len), locked))
+            val preeditSpans = if (preeditCount == 0) emptyList() else ArrayList<PreeditSpan>(preeditCount).apply {
+                repeat(preeditCount) {
+                    val locked = buf.get().toInt() != 0
+                    val len = buf.short.toInt() and 0xFFFF
+                    add(PreeditSpan(readUtf8(len), locked))
+                }
             }
-        }
 
-        val t9Options = if (t9Count == 0) emptyList() else ArrayList<T9SyllableOption>(t9Count).apply {
-            repeat(t9Count) {
-                val begin = buf.short.toInt() and 0xFFFF
-                val end = buf.short.toInt() and 0xFFFF
-                val sylId = buf.short.toInt() and 0xFFFF
-                val len = buf.get().toInt() and 0xFF
-                add(T9SyllableOption(begin, end, sylId, readUtf8(len)))
+            val t9Options = if (t9Count == 0) emptyList() else ArrayList<T9SyllableOption>(t9Count).apply {
+                repeat(t9Count) {
+                    val begin = buf.short.toInt() and 0xFFFF
+                    val end = buf.short.toInt() and 0xFFFF
+                    val sylId = buf.short.toInt() and 0xFFFF
+                    val len = buf.get().toInt() and 0xFF
+                    add(T9SyllableOption(begin, end, sylId, readUtf8(len)))
+                }
             }
-        }
 
-        val candidates = if (candCount == 0) emptyList() else ArrayList<EngineCandidate>(candCount).apply {
-            repeat(candCount) {
-                val source = buf.get().toInt() and 0xFF
-                val dLen = buf.short.toInt() and 0xFFFF
-                val cLen = buf.short.toInt() and 0xFFFF
-                val display = readUtf8(dLen)
-                val comment = readUtf8(cLen)
-                add(EngineCandidate(display, comment, source))
+            val candidates = if (candCount == 0) emptyList() else ArrayList<EngineCandidate>(candCount).apply {
+                repeat(candCount) {
+                    val source = buf.get().toInt() and 0xFF
+                    val dLen = buf.short.toInt() and 0xFFFF
+                    val cLen = buf.short.toInt() and 0xFFFF
+                    val display = readUtf8(dLen)
+                    val comment = readUtf8(cLen)
+                    add(EngineCandidate(display, comment, source))
+                }
             }
-        }
 
-        return EngineSnapshot(
-            composing = (flags and FLAG_COMPOSING) != 0,
-            hasLocks = (flags and FLAG_HAS_LOCKS) != 0,
-            isChaizi = (flags and FLAG_IS_CHAIZI) != 0,
-            revision = revision,
-            commitText = commitText,
-            strokeFilter = strokeFilter,
-            preeditSpans = preeditSpans,
-            t9Options = t9Options,
-            candidates = candidates
-        )
+            EngineSnapshot(
+                composing = (flags and FLAG_COMPOSING) != 0,
+                hasLocks = (flags and FLAG_HAS_LOCKS) != 0,
+                isChaizi = (flags and FLAG_IS_CHAIZI) != 0,
+                revision = revision,
+                commitText = commitText,
+                strokeFilter = strokeFilter,
+                preeditSpans = preeditSpans,
+                t9Options = t9Options,
+                candidates = candidates
+            )
+        }.getOrDefault(EngineSnapshot.EMPTY)
     }
 }

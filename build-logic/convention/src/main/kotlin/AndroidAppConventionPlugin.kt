@@ -74,6 +74,7 @@ class AndroidAppConventionPlugin : AndroidBaseConventionPlugin() {
                         "/META-INF/*.version",
                         "/META-INF/*.kotlin_module",
                         "/META-INF/androidx/**",
+                        "/META-INF/org/jetbrains/**",
                         "/DebugProbesKt.bin",
                         "/kotlin-tooling-metadata.json"
                     )

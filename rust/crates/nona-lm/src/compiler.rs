@@ -724,4 +724,78 @@ ngram 3=0
         assert_eq!(preds[0], "晚上", "content word 晚上 should outrank 的: {preds:?}");
         assert_eq!(preds[1], "天气", "content word 天气 should outrank 的: {preds:?}");
     }
+
+    #[test]
+    fn test_prepared_state_monotonic_matches_score_and_max_hit_bound() {
+        let arpa = "\
+\\data\\
+ngram 1=8
+ngram 2=6
+ngram 3=2
+
+\\1-grams:
+-6.0\t<unk>\t0
+-1.0\t<s>\t0.15
+-1.5\t</s>\t0
+-2.0\t我\t-0.25
+-2.2\t们\t0.20
+-2.5\t去\t-0.10
+-2.8\t北\t0.0
+-3.0\t京\t0.0
+
+\\2-grams:
+-0.5\t<s> 我\t0.10
+-0.4\t我 们\t-0.20
+-0.6\t我 去\t0.0
+-0.3\t们 去\t0.12
+-0.2\t去 北\t0.0
+-0.1\t北 京\t0.0
+
+\\3-grams:
+-0.15\t<s> 我 们
+-0.12\t我 们 去
+
+\\end\\
+";
+        let tmp = std::env::temp_dir().join("nona_lm_prepared_monotonic_test.arpa");
+        std::fs::write(&tmp, arpa).unwrap();
+        let bytes = compile_arpa_to_bytes(&tmp, &ArpaCompileOptions::default()).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let lm = NlmView::from_bytes(bytes).unwrap();
+        let vocab = lm.vocab_count();
+        let mut states = vec![crate::LmState::EMPTY, lm.bos_state()];
+        for a in 0..vocab {
+            states.push(crate::LmState {
+                prev2: crate::format::NONE_WORD,
+                prev1: a,
+            });
+            for b in 0..vocab {
+                states.push(crate::LmState { prev2: a, prev1: b });
+            }
+        }
+        // Sorted query stream including duplicates, unk_id, and out-of-range word IDs
+        let mut queries: Vec<u32> = (0..vocab).flat_map(|w| [w, w]).collect();
+        queries.push(vocab);
+        queries.push(vocab + 100);
+
+        for st in states {
+            let prep = lm.prepare_state(st);
+            let mut tri_lo = prep.tri_start;
+            let mut bi_lo = prep.bi_start;
+            for &w in &queries {
+                let uni = lm.unigram_score(w);
+                let (exact, _) = lm.score(st, w);
+                let mono = lm.score_prepared_monotonic(&prep, w, uni, &mut tri_lo, &mut bi_lo);
+                let single = lm.score_prepared(&prep, w, uni);
+                assert_eq!(mono, exact, "monotonic mismatch for state={st:?}, w={w}");
+                assert_eq!(single, exact, "single mismatch for state={st:?}, w={w}");
+                let upper = prep.max_hit_q1000.max(prep.bi_bow_q1000 + uni);
+                assert!(
+                    exact <= upper,
+                    "upper bound violated for state={st:?}, w={w}: exact={exact} > upper={upper}"
+                );
+            }
+        }
+    }
 }

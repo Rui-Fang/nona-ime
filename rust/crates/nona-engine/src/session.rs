@@ -163,6 +163,65 @@ impl EngineResources {
     }
 }
 
+#[derive(Clone, Debug)]
+struct PendingLearning {
+    prev_word: Option<String>,
+    first_word: Option<String>,
+    learn_segs: Vec<(String, String, bool)>,
+    coined_phrase: Option<(String, String)>,
+    now_ms: i64,
+}
+
+#[derive(Clone, Eq, PartialEq, Debug)]
+struct ShortColKey {
+    prefix: SmallVec<[u8; 6]>,
+    mode: InputMode,
+    shuangpin: ShuangpinScheme,
+    opencc: OpenCcMode,
+    fuzzy_bits: u32,
+    locks_sig: u64,
+    dicts_sig: u64,
+    user_rev: u64,
+    prev_word: Option<SmallVec<[u8; 16]>>,
+    col_from0_sig: u64,
+    alts_sig: u64,
+}
+
+#[derive(Clone, Eq, PartialEq, Debug)]
+struct ShortTailState {
+    short_max_end: usize,
+    col_keys: SmallVec<[ShortColKey; 6]>,
+    excluded_raw: Vec<String>,
+    excluded_disp: Vec<String>,
+}
+
+const MAX_SURROUNDING_CONTEXT_CHARS: usize = 32;
+
+fn sanitize_surrounding_text(raw: &str) -> String {
+    // Only keep text on the current line after the last line/paragraph separator,
+    // scanning backwards so oversized host buffers remain O(MAX_SURROUNDING_CONTEXT_CHARS).
+    let line = raw
+        .rsplit(['\n', '\r', '\u{2028}', '\u{2029}'])
+        .next()
+        .unwrap_or("");
+    let mut rev_chars: SmallVec<[char; MAX_SURROUNDING_CONTEXT_CHARS]> = SmallVec::new();
+    for c in line.chars().rev() {
+        if c == '\t' {
+            rev_chars.push(' ');
+        } else if !c.is_control()
+            && !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}')
+        {
+            rev_chars.push(c);
+        }
+        if rev_chars.len() >= MAX_SURROUNDING_CONTEXT_CHARS {
+            break;
+        }
+    }
+    rev_chars.reverse();
+    let trimmed: String = rev_chars.into_iter().collect();
+    trimmed.trim_start().to_string()
+}
+
 pub struct NonaSession {
     pub resources: EngineResources,
     pub user: UserStore,
@@ -178,10 +237,25 @@ pub struct NonaSession {
     raw_buffer: String,
     /// Active stroke filter digits (`b'1'..=b'5'`).
     stroke_filter: Vec<u8>,
-    /// Transient surrounding context word before cursor (cleared in sensitive fields).
+    /// Transient surrounding context word before cursor (1-4 CJK chars for 3-gram LM & bigram prediction).
     surrounding_word: Option<String>,
+    /// Transient richer surrounding text before cursor (up to 32 chars incl. punctuation/digits/English for neural rescoring).
+    surrounding_text: String,
+    /// Whether `surrounding_word` originated while `enable_learning` was true (prevents incognito -> normal bigram leak).
+    surrounding_learnable: bool,
+    /// Deferred learning record from the most recent commit; flushed on forward action or discarded on immediate delete.
+    pending_learning: Option<PendingLearning>,
     /// Cached candidates for the current state.
     candidates: Vec<CandidateItem>,
+    /// Per-column (`end_col = 1..=6`) cache of sorted single-syllable/short prefix candidates.
+    /// Avoids recomputing `end_col < input.len()` during keystrokes 1..=6 and all backspaces.
+    short_col_cache: [Option<(ShortColKey, Vec<CandidateItem>)>; 6],
+    /// In-place tail cache for `self.candidates[cached_tail_start..]` (`end_col = 1..=min(n, 6)`),
+    /// supporting collision-tolerant `splice(0..cached_tail_start, head)` with zero allocations.
+    cached_tail_state: Option<ShortTailState>,
+    cached_tail_start: usize,
+    cached_tail_raw: FxHashSet<String>,
+    cached_tail_disp: FxHashSet<String>,
     /// Cached preedit spans.
     preedit_spans: Vec<PreeditSpan>,
     /// Cached left-panel T9 options.
@@ -207,7 +281,15 @@ impl NonaSession {
             raw_buffer: String::new(),
             stroke_filter: Vec::new(),
             surrounding_word: None,
+            surrounding_text: String::new(),
+            surrounding_learnable: false,
+            pending_learning: None,
             candidates: Vec::new(),
+            short_col_cache: std::array::from_fn(|_| None),
+            cached_tail_state: None,
+            cached_tail_start: 0,
+            cached_tail_raw: FxHashSet::default(),
+            cached_tail_disp: FxHashSet::default(),
             preedit_spans: Vec::new(),
             t9_options: Vec::new(),
             pending_commit: None,
@@ -254,8 +336,21 @@ impl NonaSession {
             || cfg.shuangpin_scheme != self.config.shuangpin_scheme;
         let fuzzy_changed = cfg.fuzzy != self.config.fuzzy;
         let opencc_changed = cfg.opencc_mode != self.config.opencc_mode;
+        let was_learning = self.config.enable_learning;
         let had_predictions = !self.is_composing() && !self.candidates.is_empty();
         self.config = cfg;
+        if !self.config.enable_learning {
+            self.pending_learning = None;
+            self.surrounding_learnable = false;
+            if !self.config.enable_prediction {
+                self.surrounding_word = None;
+                self.surrounding_text.clear();
+            }
+        } else if !was_learning && !self.surrounding_learnable {
+            // Leaving a sensitive/no-learning field: never retain its surrounding text into a learnable field
+            self.surrounding_word = None;
+            self.surrounding_text.clear();
+        }
         if mode_changed {
             self.reset();
         } else if self.is_composing() {
@@ -284,13 +379,33 @@ impl NonaSession {
     }
 
     pub fn set_surrounding_context(&mut self, text_before_cursor: &str) {
-        if text_before_cursor.is_empty() {
+        if text_before_cursor.is_empty()
+            || (!self.config.enable_learning && !self.config.enable_prediction)
+        {
             self.surrounding_word = None;
+            self.surrounding_text.clear();
+            self.surrounding_learnable = false;
             return;
         }
-        // Extract trailing 1-4 CJK characters as transient LM prefix context (works even when learning is off;
-        // convert Traditional surrounding context to Simplified via OpenCC T2S before looking up base.nlm).
-        let raw_tail: String = text_before_cursor
+        let cleaned = sanitize_surrounding_text(text_before_cursor);
+        if cleaned.is_empty() {
+            self.surrounding_word = None;
+            self.surrounding_text.clear();
+            self.surrounding_learnable = false;
+            return;
+        }
+        // Normalize Traditional surrounding context to Simplified for both neural rescoring and base.nlm lookup
+        let norm_text = if let Some(ref occ) = self.resources.opencc {
+            occ.convert(&cleaned, OpenCcMode::T2S)
+        } else {
+            cleaned
+        };
+        self.surrounding_text = norm_text;
+        self.surrounding_learnable = self.config.enable_learning;
+
+        // Extract trailing 1-4 CJK characters as transient 3-gram / bigram LM prefix context
+        let tail: String = self
+            .surrounding_text
             .chars()
             .rev()
             .take_while(|c| is_cjk(*c))
@@ -299,27 +414,68 @@ impl NonaSession {
             .into_iter()
             .rev()
             .collect();
-        if raw_tail.is_empty() {
+        if tail.is_empty() {
             self.surrounding_word = None;
             return;
         }
-        let tail = if let Some(ref occ) = self.resources.opencc {
-            occ.convert(&raw_tail, OpenCcMode::T2S)
-        } else {
-            raw_tail
-        };
-        // Longest suffix present in LM vocab (or user bigram history)
+        // Longest suffix present in LM vocab (or user bigram history when learning is enabled)
         let chars: Vec<char> = tail.chars().collect();
         for start in 0..chars.len() {
             let slice: String = chars[start..].iter().collect();
             if self.resources.lm.word_id(&slice).is_some()
-                || !self.user.predict_next_words(&slice, 1).is_empty()
+                || (self.config.enable_learning
+                    && !self.user.predict_next_words(&slice, 1).is_empty())
             {
                 self.surrounding_word = Some(slice);
                 return;
             }
         }
         self.surrounding_word = None;
+    }
+
+    fn append_surrounding_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut combined = String::with_capacity(self.surrounding_text.len() + text.len());
+        combined.push_str(&self.surrounding_text);
+        combined.push_str(text);
+        self.surrounding_text = sanitize_surrounding_text(&combined);
+    }
+
+    /// Commit any deferred learning staged by the previous `select_candidate` into `UserStore`.
+    pub fn confirm_pending_learning(&mut self) -> bool {
+        let Some(pl) = self.pending_learning.take() else {
+            return false;
+        };
+        if !self.config.enable_learning {
+            return false;
+        }
+        if let (Some(prev), Some(first)) = (pl.prev_word.as_deref(), pl.first_word.as_deref()) {
+            if !prev.is_empty() && !first.is_empty() {
+                self.user.learn_bigram(prev, first, pl.now_ms);
+            }
+        }
+        if !pl.learn_segs.is_empty() {
+            self.user.learn_sentence(&pl.learn_segs, pl.now_ms);
+        }
+        if let Some((py, word)) = pl.coined_phrase {
+            let _ = self.user.add_user_word(&py, &word, pl.now_ms);
+        }
+        true
+    }
+
+    /// Discard deferred learning when the user immediately deletes the just-committed text.
+    pub fn cancel_pending_learning(&mut self) -> bool {
+        self.pending_learning.take().is_some()
+    }
+
+    pub fn has_pending_learning(&self) -> bool {
+        self.pending_learning.is_some()
+    }
+
+    pub fn surrounding_text(&self) -> &str {
+        &self.surrounding_text
     }
 
     pub fn reset(&mut self) {
@@ -332,6 +488,9 @@ impl NonaSession {
         self.raw_buffer.clear();
         self.stroke_filter.clear();
         self.candidates.clear();
+        self.short_col_cache = std::array::from_fn(|_| None);
+        self.cached_tail_state = None;
+        self.cached_tail_start = 0;
         self.preedit_spans.clear();
         self.t9_options.clear();
         self.revision = self.revision.wrapping_add(1);
@@ -396,6 +555,10 @@ impl NonaSession {
 
     /// Handle a character input with optional spatial touch-drift alternatives from keyboard coordinates.
     pub fn push_char_with_alts(&mut self, ch: char, alts: KeyAlts) {
+        if self.full_input.is_empty() && self.raw_buffer.is_empty() {
+            // Starting a new composing utterance confirms the previous commit was kept (not deleted)
+            self.confirm_pending_learning();
+        }
         self.stroke_filter.clear();
         self.revision = self.revision.wrapping_add(1);
 
@@ -410,6 +573,13 @@ impl NonaSession {
                 // Commit pending English word + punctuation directly
                 let mut out = std::mem::take(&mut self.raw_buffer);
                 out.push(ch);
+                if self.config.enable_learning || self.config.enable_prediction {
+                    self.append_surrounding_text(&out);
+                } else {
+                    self.surrounding_text.clear();
+                }
+                self.surrounding_word = None;
+                self.surrounding_learnable = false;
                 self.pending_commit = Some(out);
                 self.candidates.clear();
                 self.preedit_spans.clear();
@@ -625,20 +795,43 @@ impl NonaSession {
             | CandidateSource::Chaizi
             | CandidateSource::CustomPhrase
             | CandidateSource::MixedEnglish => {
+                // Selecting another candidate confirms any prior un-deleted commit
+                self.confirm_pending_learning();
                 let committed = item.display.clone();
                 let triggers_predict = matches!(
                     item.source,
                     CandidateSource::Prediction | CandidateSource::Chaizi | CandidateSource::CustomPhrase
                 );
-                if item.source == CandidateSource::Prediction && self.config.enable_learning {
+                if item.source == CandidateSource::Prediction
+                    && self.config.enable_learning
+                    && self.surrounding_learnable
+                {
                     if let Some(prev) = self.surrounding_word.clone() {
                         if !prev.is_empty() && !item.raw_simplified.is_empty() {
-                            self.user.learn_bigram(&prev, &item.raw_simplified, now_ms);
+                            self.pending_learning = Some(PendingLearning {
+                                prev_word: Some(prev),
+                                first_word: Some(item.raw_simplified.clone()),
+                                learn_segs: Vec::new(),
+                                coined_phrase: None,
+                                now_ms,
+                            });
                         }
                     }
                 }
-                if triggers_predict {
-                    self.set_surrounding_context(&item.raw_simplified);
+                if self.config.enable_learning || self.config.enable_prediction {
+                    self.append_surrounding_text(&item.raw_simplified);
+                    if triggers_predict {
+                        // Refresh `surrounding_word` from trailing CJK while keeping accumulated `surrounding_text`
+                        let combined = self.surrounding_text.clone();
+                        self.set_surrounding_context(&combined);
+                    } else {
+                        self.surrounding_word = None;
+                        self.surrounding_learnable = false;
+                    }
+                } else {
+                    self.surrounding_text.clear();
+                    self.surrounding_word = None;
+                    self.surrounding_learnable = false;
                 }
                 self.reset();
                 if self.config.enable_prediction && triggers_predict {
@@ -704,38 +897,54 @@ impl NonaSession {
             }
 
             let display = self.apply_opencc(&full_raw);
+            // Confirm any prior un-deleted commit before staging this commit's deferred learning
+            self.confirm_pending_learning();
             if self.config.enable_learning {
-                if let (Some(prev), Some((first_w, _, _))) =
-                    (self.surrounding_word.clone(), learn_segs.first())
-                {
-                    if !prev.is_empty() && !first_w.is_empty() {
-                        self.user.learn_bigram(&prev, first_w, now_ms);
-                    }
-                }
-                self.user.learn_sentence(&learn_segs, now_ms);
-                // Coin manually assembled multi-part phrases (2..=8 chars) into UserDict
                 let char_cnt = full_raw.chars().count();
-                if had_prefix && (2..=8).contains(&char_cnt) && !full_syls.is_empty() {
+                let coined_phrase = if had_prefix && (2..=8).contains(&char_cnt) && !full_syls.is_empty() {
                     let full_py = full_syls
                         .iter()
                         .map(|s| s.to_pinyin_string())
                         .collect::<Vec<_>>()
                         .join("'");
-                    let _ = self.user.add_user_word(&full_py, &full_raw, now_ms);
-                }
+                    Some((full_py, full_raw.clone()))
+                } else {
+                    None
+                };
+                self.pending_learning = Some(PendingLearning {
+                    prev_word: if self.surrounding_learnable {
+                        self.surrounding_word.clone()
+                    } else {
+                        None
+                    },
+                    first_word: learn_segs.first().map(|(w, _, _)| w.clone()),
+                    learn_segs,
+                    coined_phrase,
+                    now_ms,
+                });
             }
-            // Prefer full committed phrase (<=4 chars) as surrounding context if known to LM/user,
-            // falling back to the final segment so next-word prediction sees "你好" instead of just "好".
-            let next_ctx = if (2..=4).contains(&full_raw.chars().count())
-                && (self.resources.lm.word_id(&full_raw).is_some()
-                    || !self.user.predict_next_words(&full_raw, 1).is_empty())
-            {
-                full_raw.clone()
+            if self.config.enable_learning || self.config.enable_prediction {
+                self.append_surrounding_text(&full_raw);
+                // Prefer full committed phrase (<=4 chars) as surrounding context if known to LM/user,
+                // falling back to the final segment so next-word prediction sees "你好" instead of just "好".
+                let next_ctx = if (2..=4).contains(&full_raw.chars().count())
+                    && (self.resources.lm.word_id(&full_raw).is_some()
+                        || (self.config.enable_learning
+                            && !self.user.predict_next_words(&full_raw, 1).is_empty()))
+                {
+                    full_raw.clone()
+                } else {
+                    last_word
+                };
+                // Keep transient surrounding word for static LM next-word prediction when prediction is enabled,
+                // while marking `surrounding_learnable` strictly from `enable_learning`.
+                self.surrounding_word = if next_ctx.is_empty() { None } else { Some(next_ctx) };
+                self.surrounding_learnable = self.config.enable_learning;
             } else {
-                last_word
-            };
-            // Keep transient surrounding word for static LM next-word prediction even if learning is disabled
-            self.surrounding_word = if next_ctx.is_empty() { None } else { Some(next_ctx) };
+                self.surrounding_text.clear();
+                self.surrounding_word = None;
+                self.surrounding_learnable = false;
+            }
             self.reset();
             if self.config.enable_prediction {
                 self.populate_predictions();
@@ -774,6 +983,38 @@ impl NonaSession {
             return false;
         };
         let mut changed = false;
+
+        // Scrub matching words from any unconfirmed `pending_learning` so a subsequent forward action
+        // cannot re-persist a word the user just explicitly forgot.
+        if let Some(ref mut pl) = self.pending_learning {
+            let matches_forgotten = |w: &str| -> bool {
+                w == item.raw_simplified || item.segments.iter().any(|s| s.word == w)
+            };
+            if pl.first_word.as_deref().is_some_and(matches_forgotten) {
+                pl.first_word = None;
+                changed = true;
+            }
+            if pl.prev_word.as_deref().is_some_and(matches_forgotten) {
+                pl.prev_word = None;
+                changed = true;
+            }
+            if pl.coined_phrase.as_ref().is_some_and(|(_, w)| matches_forgotten(w)) {
+                pl.coined_phrase = None;
+                changed = true;
+            }
+            let before_len = pl.learn_segs.len();
+            pl.learn_segs.retain(|(w, _, _)| !matches_forgotten(w));
+            if pl.learn_segs.len() != before_len {
+                changed = true;
+            }
+            if pl.learn_segs.is_empty()
+                && pl.coined_phrase.is_none()
+                && (pl.prev_word.is_none() || pl.first_word.is_none())
+            {
+                self.pending_learning = None;
+            }
+        }
+
         if !item.segments.is_empty() {
             for seg in &item.segments {
                 let seg_py = seg
@@ -829,6 +1070,14 @@ impl NonaSession {
         } else {
             return None;
         };
+        self.confirm_pending_learning();
+        if self.config.enable_learning || self.config.enable_prediction {
+            self.append_surrounding_text(&raw);
+        } else {
+            self.surrounding_text.clear();
+        }
+        self.surrounding_word = None;
+        self.surrounding_learnable = false;
         self.reset();
         self.pending_commit = Some(raw.clone());
         Some(raw)
@@ -852,6 +1101,8 @@ impl NonaSession {
 
     fn refresh_chaizi_outputs(&mut self) {
         self.candidates.clear();
+        self.cached_tail_state = None;
+        self.cached_tail_start = 0;
         self.t9_options.clear();
         self.preedit_spans = vec![PreeditSpan {
             text: self.raw_buffer.clone(),
@@ -892,6 +1143,8 @@ impl NonaSession {
 
     fn refresh_english_outputs(&mut self) {
         self.candidates.clear();
+        self.cached_tail_state = None;
+        self.cached_tail_start = 0;
         self.t9_options.clear();
         self.preedit_spans = vec![PreeditSpan {
             text: self.raw_buffer.clone(),
@@ -935,6 +1188,8 @@ impl NonaSession {
 
     fn populate_predictions(&mut self) {
         self.candidates.clear();
+        self.cached_tail_state = None;
+        self.cached_tail_start = 0;
         let Some(prev) = self.surrounding_word.clone() else {
             return;
         };
@@ -1132,7 +1387,9 @@ impl NonaSession {
             return None;
         }
         let mut context = String::new();
-        if let Some(ref sw) = self.surrounding_word {
+        if !self.surrounding_text.is_empty() {
+            context.push_str(&self.surrounding_text);
+        } else if let Some(ref sw) = self.surrounding_word {
             context.push_str(sw);
         }
         for (w, _, _) in &self.committed_prefix {
@@ -1194,26 +1451,30 @@ impl NonaSession {
             return false;
         };
         let refs: Vec<&str> = job.texts.iter().map(|s| s.as_str()).collect();
-        let scores = job.nnlm.score_candidates(&job.context, &refs);
+        let scores = job.nnlm.score_candidates_for_ranking(&job.context, &refs);
         self.apply_neural_rescore(job.revision, &job.indices, &scores)
     }
 
     fn refresh_outputs(&mut self) {
-        self.candidates.clear();
         self.preedit_spans.clear();
         self.t9_options.clear();
 
         let input = self.decoder.input().to_string();
         if input.is_empty() {
+            self.candidates.clear();
+            self.cached_tail_state = None;
+            self.cached_tail_start = 0;
             return;
         }
         let has_committed_prefix = !self.committed_prefix.is_empty();
+        let use_opencc = self.config.opencc_mode != OpenCcMode::Off && self.resources.opencc.is_some();
 
         let nbest = self
             .decoder
             .nbest_sentences(&self.resources.lm, &self.user, self.config.decode.nbest);
         let mut seen: FxHashSet<String> = FxHashSet::default();
         let mut seen_display: FxHashSet<String> = FxHashSet::default();
+        let mut head: Vec<CandidateItem> = Vec::with_capacity(nbest.len() + 16);
 
         // 1. Build preedit spans (committed prefix + locked syllables + best-path pinyin segments)
         if let Some(best) = nbest.first() {
@@ -1235,8 +1496,13 @@ impl NonaSession {
             };
             for cp in custom_hits {
                 let display = self.apply_opencc(&cp.value);
-                if seen.insert(cp.value.clone()) && seen_display.insert(display.clone()) {
-                    self.candidates.push(CandidateItem {
+                let ok = if use_opencc {
+                    seen.insert(cp.value.clone()) && seen_display.insert(display.clone())
+                } else {
+                    seen.insert(cp.value.clone())
+                };
+                if ok {
+                    head.push(CandidateItem {
                         display,
                         raw_simplified: cp.value,
                         comment: String::new(),
@@ -1251,17 +1517,17 @@ impl NonaSession {
             }
         }
 
-        // 3. Full N-best sentence candidates with Mozc-style Multi-Channel Rewriter:
-        //    (a) Prefix diversity cap inside Top-5: prevent 3+ multi-segment variants with identical
-        //        first word (e.g. `我也/我在/我想/我要/我有`) from crowding out distinct words/segmentations;
-        //    (b) T9 2-4 digit unlocked short-input channel: when exact single-char homophones dominate
-        //        the top slots (`你/米/拟/密/谜`), surface top 2 whole-word pure-abbrev words (`你好`, `现在`)
-        //        within slots #2..#4 while preserving #1 unchanged.
+        // 3. Full N-best sentence candidates with Mozc-style Multi-Channel Rewriter
         let mut sentence_items: Vec<CandidateItem> = Vec::with_capacity(nbest.len());
         for path in &nbest {
             if !path.sentence.is_empty() {
                 let display = self.apply_opencc(&path.sentence);
-                if seen.insert(path.sentence.clone()) && seen_display.insert(display.clone()) {
+                let ok = if use_opencc {
+                    seen.insert(path.sentence.clone()) && seen_display.insert(display.clone())
+                } else {
+                    seen.insert(path.sentence.clone())
+                };
+                if ok {
                     let mut rem_syls = SmallVec::new();
                     for seg in &path.segments {
                         rem_syls.extend_from_slice(&seg.syllables);
@@ -1289,7 +1555,12 @@ impl NonaSession {
             for path in self.decoder.top_t9_pure_abbrevs(&self.resources.lm, &self.user, 4) {
                 if !path.sentence.is_empty() {
                     let display = self.apply_opencc(&path.sentence);
-                    if seen.insert(path.sentence.clone()) && seen_display.insert(display.clone()) {
+                    let ok = if use_opencc {
+                        seen.insert(path.sentence.clone()) && seen_display.insert(display.clone())
+                    } else {
+                        seen.insert(path.sentence.clone())
+                    };
+                    if ok {
                         let mut rem_syls = SmallVec::new();
                         for seg in &path.segments {
                             rem_syls.extend_from_slice(&seg.syllables);
@@ -1311,31 +1582,270 @@ impl NonaSession {
             }
         }
         rewrite_sentence_candidates(&mut sentence_items, is_short_t9_unlocked);
-        self.candidates.extend(sentence_items);
+        head.extend(sentence_items);
 
-        // 4. Prefix words & ALL single characters from decoder start (0) without frame_size truncation
+        // 4. Prefix words & ALL single characters from decoder start (0) without frame_size truncation.
+        //    Split into long prefixes (`end_col > 6`, only a few lattice words) and short prefixes (`1..=min(n, 6)`,
+        //    containing all uncapped single-syllable characters), reusing `self.candidates[cached_tail_start..]`
+        //    in-place across keystrokes 7..=N and backspaces N..=7 with zero allocations or dict rescans!
+        const SHORT_PREFIX_MAX: usize = 6;
         let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
-        let prefix_cands = self.decoder.prefix_candidates_from(
-            0,
-            &dicts,
-            &self.resources.lm,
-            &self.user,
-            usize::MAX,
-        );
-        for (word, end_pos, p_score, syls, is_user) in prefix_cands {
-            let display = self.apply_opencc(&word);
-            if seen.insert(word.clone()) && seen_display.insert(display.clone()) {
-                self.candidates.push(CandidateItem {
-                    display,
-                    raw_simplified: word,
-                    comment: String::new(),
-                    source: CandidateSource::PrefixWord,
-                    consume_end: end_pos,
-                    syllables: syls,
-                    is_user_word: is_user,
-                    score_q1000: p_score,
-                    segments: Vec::new(),
+
+        // 4a. Long multi-char prefixes (`end_col = 7..=n`)
+        if input.len() > SHORT_PREFIX_MAX {
+            let long_prefixes = self.decoder.prefix_candidates_range(
+                0,
+                SHORT_PREFIX_MAX + 1,
+                input.len(),
+                &dicts,
+                &self.resources.lm,
+                &self.user,
+                usize::MAX,
+            );
+            for (word, end_pos, p_score, syls, is_user) in long_prefixes {
+                let display = self.apply_opencc(&word);
+                let ok = if use_opencc {
+                    seen.insert(word.clone()) && seen_display.insert(display.clone())
+                } else {
+                    seen.insert(word.clone())
+                };
+                if ok {
+                    head.push(CandidateItem {
+                        display,
+                        raw_simplified: word,
+                        comment: String::new(),
+                        source: CandidateSource::PrefixWord,
+                        consume_end: end_pos,
+                        syllables: syls,
+                        is_user_word: is_user,
+                        score_q1000: p_score,
+                        segments: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        // Compute exact per-column keys for `end_col = 1..=min(n, 6)`
+        let mut dicts_sig = 0xcbf29ce484222325u64;
+        for d in &dicts {
+            dicts_sig ^= (d.header_crc32() as u64) | ((d.entry_count() as u64) << 32);
+            dicts_sig = dicts_sig.wrapping_mul(0x100000001b3);
+        }
+        let short_end = input.len().min(SHORT_PREFIX_MAX);
+        let prev_word_for_key: Option<SmallVec<[u8; 16]>> = self
+            .committed_prefix
+            .last()
+            .map(|(w, _, _)| w.as_str())
+            .or(self.surrounding_word.as_deref())
+            .map(|s| SmallVec::from_slice(s.as_bytes()));
+        let dec_locks = self.decoder.locks();
+        let input_bytes = input.as_bytes();
+        let dec_alts = self.decoder.key_alts();
+
+        let mut col_keys: SmallVec<[ShortColKey; 6]> = SmallVec::with_capacity(short_end);
+        let mut running_alts_sig = 0u64;
+        for k in 1..=short_end {
+            if let Some(&ka) = dec_alts.get(k - 1) {
+                running_alts_sig = running_alts_sig.wrapping_mul(0x100000001b3) ^ ka.pack_u64();
+            }
+            let mut locks_sig = 0xcbf29ce484222325u64;
+            for lk in dec_locks {
+                if (lk.begin as usize) < k {
+                    let packed = ((lk.begin as u64) << 32)
+                        | ((lk.end as u64) << 16)
+                        | (lk.syllable.0 as u64);
+                    locks_sig ^= packed;
+                    locks_sig = locks_sig.wrapping_mul(0x100000001b3);
+                }
+            }
+            col_keys.push(ShortColKey {
+                prefix: SmallVec::from_slice(&input_bytes[..k]),
+                mode: self.config.input_mode,
+                shuangpin: self.config.shuangpin_scheme,
+                opencc: self.config.opencc_mode,
+                fuzzy_bits: self.config.fuzzy.bits(),
+                locks_sig,
+                dicts_sig,
+                user_rev: self.user.revision(),
+                prev_word: prev_word_for_key.clone(),
+                col_from0_sig: self.decoder.col_from0_sig(k),
+                alts_sig: running_alts_sig,
+            });
+        }
+
+        // Fast collision-tolerant in-place tail reuse: works across ALL lengths `1..=96` and even
+        // when words in `head` (e.g. QWERTY full-pinyin word matching an earlier abbrev) shadow
+        // entries in the `1..=6` tail, as long as the shadowed subset is unchanged!
+        let mut can_reuse_tail = false;
+        if self.stroke_filter.is_empty() && self.cached_tail_start <= self.candidates.len() {
+            if let Some(ref prev_state) = self.cached_tail_state {
+                if prev_state.short_max_end == short_end && prev_state.col_keys == col_keys {
+                    let mut cur_ex_raw: Vec<&str> = Vec::new();
+                    let mut cur_ex_disp: Vec<&str> = Vec::new();
+                    for h in &head {
+                        if self.cached_tail_raw.contains(&h.raw_simplified) {
+                            cur_ex_raw.push(h.raw_simplified.as_str());
+                        }
+                        if use_opencc && self.cached_tail_disp.contains(&h.display) {
+                            cur_ex_disp.push(h.display.as_str());
+                        }
+                    }
+                    cur_ex_raw.sort_unstable();
+                    cur_ex_raw.dedup();
+                    if use_opencc {
+                        cur_ex_disp.sort_unstable();
+                        cur_ex_disp.dedup();
+                    }
+                    let raw_same = cur_ex_raw.len() == prev_state.excluded_raw.len()
+                        && cur_ex_raw
+                            .iter()
+                            .zip(prev_state.excluded_raw.iter())
+                            .all(|(a, b)| *a == b.as_str());
+                    let disp_same = !use_opencc
+                        || (cur_ex_disp.len() == prev_state.excluded_disp.len()
+                            && cur_ex_disp
+                                .iter()
+                                .zip(prev_state.excluded_disp.iter())
+                                .all(|(a, b)| *a == b.as_str()));
+                    can_reuse_tail = raw_same && disp_same;
+                }
+            }
+        }
+
+        if can_reuse_tail {
+            let new_head_len = head.len();
+            self.candidates.splice(0..self.cached_tail_start, head);
+            self.cached_tail_start = new_head_len;
+        } else {
+            // Populate only missing `end_col` buckets in `short_col_cache[0..short_end]`
+            for k in 1..=short_end {
+                let key_k = &col_keys[k - 1];
+                let hit = self.short_col_cache[k - 1]
+                    .as_ref()
+                    .map(|(ck, _)| ck == key_k)
+                    .unwrap_or(false);
+                if !hit {
+                    let raw_items = self.decoder.prefix_candidates_range(
+                        0,
+                        k,
+                        k,
+                        &dicts,
+                        &self.resources.lm,
+                        &self.user,
+                        usize::MAX,
+                    );
+                    let mut bucket = Vec::with_capacity(raw_items.len());
+                    for (word, end_pos, p_score, syls, is_user) in raw_items {
+                        let display = if use_opencc {
+                            self.apply_opencc(&word)
+                        } else {
+                            word.clone()
+                        };
+                        bucket.push(CandidateItem {
+                            display,
+                            raw_simplified: word,
+                            comment: String::new(),
+                            source: CandidateSource::PrefixWord,
+                            consume_end: end_pos,
+                            syllables: syls,
+                            is_user_word: is_user,
+                            score_q1000: p_score,
+                            segments: Vec::new(),
+                        });
+                    }
+                    self.short_col_cache[k - 1] = Some((key_k.clone(), bucket));
+                }
+            }
+
+            let tail_start = head.len();
+            let track_cache = self.stroke_filter.is_empty();
+            if track_cache {
+                self.cached_tail_raw.clear();
+                self.cached_tail_disp.clear();
+            }
+            let mut ex_raw: Vec<String> = Vec::new();
+            let mut ex_disp: Vec<String> = Vec::new();
+            let mut seen_short_raw: FxHashSet<&str> = FxHashSet::default();
+            let mut seen_short_disp: FxHashSet<&str> = FxHashSet::default();
+            let mut head_raw_set: FxHashSet<&str> = FxHashSet::default();
+            let mut head_disp_set: FxHashSet<&str> = FxHashSet::default();
+            for h in &head {
+                head_raw_set.insert(h.raw_simplified.as_str());
+                if use_opencc {
+                    head_disp_set.insert(h.display.as_str());
+                }
+            }
+
+            // Assemble descending `end_col = short_end..=1` from per-column cache
+            let mut tail_items: Vec<CandidateItem> = Vec::new();
+            for k in (1..=short_end).rev() {
+                if let Some((_, ref bucket)) = self.short_col_cache[k - 1] {
+                    for item in bucket {
+                        let first_in_short = if use_opencc {
+                            seen_short_raw.insert(item.raw_simplified.as_str())
+                                && seen_short_disp.insert(item.display.as_str())
+                        } else {
+                            seen_short_raw.insert(item.raw_simplified.as_str())
+                        };
+                        if !first_in_short {
+                            continue;
+                        }
+                        if track_cache {
+                            self.cached_tail_raw.insert(item.raw_simplified.clone());
+                            if use_opencc {
+                                self.cached_tail_disp.insert(item.display.clone());
+                            }
+                        }
+                        let shadowed_raw = head_raw_set.contains(item.raw_simplified.as_str());
+                        let shadowed_disp =
+                            use_opencc && head_disp_set.contains(item.display.as_str());
+                        if shadowed_raw || shadowed_disp {
+                            if track_cache {
+                                if shadowed_raw {
+                                    ex_raw.push(item.raw_simplified.clone());
+                                }
+                                if shadowed_disp {
+                                    ex_disp.push(item.display.clone());
+                                }
+                            }
+                            continue;
+                        }
+                        tail_items.push(item.clone());
+                    }
+                }
+            }
+
+            // Re-sync `seen` only if T9 mixed English runs next
+            if self.config.input_mode == InputMode::ChineseT9
+                && self.config.enable_t9_mixed_english
+                && !has_committed_prefix
+            {
+                if !track_cache {
+                    for item in &tail_items {
+                        seen.insert(item.raw_simplified.clone());
+                    }
+                }
+            }
+
+            head.extend(tail_items);
+            self.candidates = head;
+            if track_cache {
+                ex_raw.sort_unstable();
+                ex_raw.dedup();
+                if use_opencc {
+                    ex_disp.sort_unstable();
+                    ex_disp.dedup();
+                }
+                self.cached_tail_state = Some(ShortTailState {
+                    short_max_end: short_end,
+                    col_keys,
+                    excluded_raw: ex_raw,
+                    excluded_disp: ex_disp,
                 });
+                self.cached_tail_start = tail_start;
+            } else {
+                self.cached_tail_state = None;
+                self.cached_tail_start = 0;
             }
         }
 
@@ -1350,7 +1860,9 @@ impl NonaSession {
                     let insert_pos = self.candidates.len().min(4);
                     let mut inserted = 0usize;
                     for w in mixed {
-                        if seen.insert(w.to_string()) {
+                        let dup = seen.contains(w)
+                            || (self.cached_tail_state.is_some() && self.cached_tail_raw.contains(w));
+                        if !dup && seen.insert(w.to_string()) {
                             let target = (insert_pos + inserted).min(self.candidates.len());
                             self.candidates.insert(
                                 target,
@@ -1369,12 +1881,22 @@ impl NonaSession {
                             inserted += 1;
                         }
                     }
+                    if inserted > 0 && self.cached_tail_state.is_some() {
+                        if insert_pos <= self.cached_tail_start {
+                            self.cached_tail_start += inserted;
+                        } else {
+                            self.cached_tail_state = None;
+                            self.cached_tail_start = 0;
+                        }
+                    }
                 }
             }
         }
 
         // 6. Apply active stroke filter to candidate first character
         if !self.stroke_filter.is_empty() {
+            self.cached_tail_state = None;
+            self.cached_tail_start = 0;
             if let Some(ref stroke_tbl) = self.resources.stroke {
                 let filt = &self.stroke_filter;
                 self.candidates.retain(|c| {
@@ -1692,5 +2214,248 @@ ngram 3=0
         cfg.opencc_mode = OpenCcMode::Off;
         session.set_config(cfg);
         assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("巴达通"));
+    }
+
+    #[test]
+    fn test_deferred_learning_cancels_on_immediate_delete_and_commits_on_forward_input() {
+        let res = make_mini_resources();
+        let mut cfg = EngineConfig::default();
+        cfg.input_mode = InputMode::ChineseQwerty;
+        cfg.enable_learning = true;
+        let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg);
+
+        // 1. Commit `乐色`, then simulate immediate delete (reset for prediction dismiss + cancel_pending_learning)
+        for ch in "lese".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.select_candidate(0, 10_000).as_deref(), Some("乐色"));
+        assert!(session.has_pending_learning());
+        // Not yet persisted into UserStore before confirmation
+        assert!(session.user.snapshot(&session.resources.lm, 10_000).entries.is_empty());
+
+        // First Backspace dismissing predictions calls reset() — must NOT prematurely flush or lose pending_learning
+        session.reset();
+        assert!(session.has_pending_learning());
+        assert!(session.user.snapshot(&session.resources.lm, 10_000).entries.is_empty());
+
+        // Second Backspace deleting committed text cancels pending learning -> UserStore stays empty
+        assert!(session.cancel_pending_learning());
+        assert!(!session.has_pending_learning());
+        assert!(session.user.snapshot(&session.resources.lm, 10_000).entries.is_empty());
+
+        // 2. Commit `乐色` again and start typing the next word -> automatically confirms learning into UserStore
+        for ch in "lese".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.select_candidate(0, 20_000).as_deref(), Some("乐色"));
+        assert!(session.has_pending_learning());
+        session.push_char('r');
+        assert!(!session.has_pending_learning());
+        let snap = session.user.snapshot(&session.resources.lm, 20_000);
+        assert!(
+            snap.entries.iter().any(|e| e.word == "乐色"),
+            "Confirmed commit must be recorded in UserStore, got {:?}",
+            snap.entries
+        );
+    }
+
+    #[test]
+    fn test_rich_surrounding_context_preserves_clause_for_neural_and_tail_word_for_lm() {
+        let res = make_mini_resources();
+        let mut cfg = EngineConfig::default();
+        cfg.input_mode = InputMode::ChineseQwerty;
+        let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg);
+
+        // Newline isolates previous paragraph; punctuation and digits stay in `surrounding_text`
+        session.set_surrounding_context("上一行内容\n今天买了3个，乐色");
+        assert_eq!(session.surrounding_text(), "今天买了3个，乐色");
+        assert_eq!(session.surrounding_word.as_deref(), Some("乐色"));
+
+        // Trailing comma keeps rich clause for neural rescorer while clearing 3-gram word boundary
+        session.set_surrounding_context("今天天气很好，");
+        assert_eq!(session.surrounding_text(), "今天天气很好，");
+        assert_eq!(session.surrounding_word, None);
+    }
+
+    #[test]
+    fn test_push_pop_full_candidate_list_parity_with_tail_and_abbrev_collisions() {
+        let entries = vec![
+            DictEntryInput { word: "中".into(), syllables: encode_pinyin_sequence("zhong").unwrap(), log10_prob: -0.5 },
+            DictEntryInput { word: "重".into(), syllables: encode_pinyin_sequence("zhong").unwrap(), log10_prob: -0.9 },
+            DictEntryInput { word: "国".into(), syllables: encode_pinyin_sequence("guo").unwrap(), log10_prob: -0.6 },
+            DictEntryInput { word: "人".into(), syllables: encode_pinyin_sequence("ren").unwrap(), log10_prob: -0.5 },
+            DictEntryInput { word: "中国".into(), syllables: encode_pinyin_sequence("zhong'guo").unwrap(), log10_prob: -0.3 },
+            DictEntryInput { word: "中国人".into(), syllables: encode_pinyin_sequence("zhong'guo'ren").unwrap(), log10_prob: -0.2 },
+            DictEntryInput { word: "你".into(), syllables: encode_pinyin_sequence("ni").unwrap(), log10_prob: -0.5 },
+            DictEntryInput { word: "好".into(), syllables: encode_pinyin_sequence("hao").unwrap(), log10_prob: -0.5 },
+            DictEntryInput { word: "你好".into(), syllables: encode_pinyin_sequence("ni'hao").unwrap(), log10_prob: -0.3 },
+        ];
+        let arpa = "\
+\\data\\
+ngram 1=11
+ngram 2=2
+
+\\1-grams:
+-6.0\t<unk>\t0
+-1.0\t<s>\t-0.1
+-1.5\t</s>\t0
+-2.0\t中\t-0.1
+-2.8\t重\t-0.1
+-2.2\t国\t-0.1
+-2.1\t人\t-0.1
+-1.4\t中国\t-0.1
+-1.2\t中国人\t0
+-2.0\t你\t-0.1
+-2.1\t好\t-0.1
+
+\\2-grams:
+-0.3\t中国 人\t0
+-0.4\t你 好\t0
+
+\\end\\
+";
+        let tmp = std::env::temp_dir().join("nona_session_cache_parity.arpa");
+        std::fs::write(&tmp, arpa).unwrap();
+        let lm_bytes = compile_arpa_to_bytes(&tmp, &ArpaCompileOptions::default()).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let lm = Arc::new(NlmView::from_bytes(lm_bytes).unwrap());
+        let wid_fn = |w: &str| lm.word_id_or_unk(w);
+        let rank_fn = |_w: &str, wid: u32| lm.unigram_score(wid);
+        let dict = Arc::new(
+            NdictView::from_bytes(
+                nona_dict::compile_entries_to_bytes_with_lm(
+                    &entries,
+                    lm.header_crc32(),
+                    lm.vocab_count(),
+                    &wid_fn,
+                    &rank_fn,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        // 1. QWERTY: `zhongguoren` exercises `zhong'g` (end_col=6) colliding with `zhong'guo` (end_col=8)
+        //    plus stray `i`/`u` invariant edges (`niuvzhongguoren`)
+        for &(mode, seq) in &[
+            (InputMode::ChineseQwerty, "zhongguoren"),
+            (InputMode::ChineseQwerty, "niuvzhongguoren"),
+            (InputMode::ChineseT9, "94664486736"),
+        ] {
+            let res = EngineResources {
+                base_dict: dict.clone(),
+                tw_dict: None,
+                hk_dict: None,
+                extra_dicts: Vec::new(),
+                lm: lm.clone(),
+                opencc: None,
+                chaizi: None,
+                stroke: None,
+                english: None,
+                nnlm: None,
+            };
+            let mut cfg = EngineConfig::default();
+            cfg.input_mode = mode;
+            cfg.enable_learning = false;
+            let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg);
+            let mut snaps: Vec<Vec<(String, u16)>> = Vec::new();
+            for ch in seq.chars() {
+                session.push_char(ch);
+                snaps.push(
+                    session
+                        .candidates()
+                        .iter()
+                        .map(|c| (c.display.clone(), c.consume_end))
+                        .collect(),
+                );
+            }
+            for step in (0..seq.len() - 1).rev() {
+                assert!(session.backspace());
+                let cur: Vec<(String, u16)> = session
+                    .candidates()
+                    .iter()
+                    .map(|c| (c.display.clone(), c.consume_end))
+                    .collect();
+                assert_eq!(
+                    cur, snaps[step],
+                    "full candidate list mismatch on backspace for mode={mode:?} seq={seq} step={}",
+                    step + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_incognito_isolation_and_forget_scrubs_pending_learning() {
+        let res = make_mini_resources();
+        let mut cfg = EngineConfig::default();
+        cfg.input_mode = InputMode::ChineseQwerty;
+        cfg.enable_learning = false;
+        cfg.enable_prediction = true;
+        let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg.clone());
+
+        // 1. Commit in no-learning mode -> surrounding_word is NOT learnable; re-enabling learning must clear/ignore it
+        for ch in "lese".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.select_candidate(0, 10_000).as_deref(), Some("乐色"));
+        assert!(!session.has_pending_learning());
+
+        cfg.enable_learning = true;
+        session.set_config(cfg.clone());
+        assert_eq!(session.surrounding_text(), "");
+        assert_eq!(session.surrounding_word, None);
+
+        for ch in "badatong".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.select_candidate(0, 20_000).as_deref(), Some("巴达通"));
+        assert!(session.confirm_pending_learning());
+        assert!(
+            session.user.predict_next_words("乐色", 4).is_empty(),
+            "Incognito surrounding word must never leak into user bigrams"
+        );
+
+        // 2. Sensitive mode with both learning & prediction disabled retains zero surrounding text
+        cfg.enable_learning = false;
+        cfg.enable_prediction = false;
+        session.set_config(cfg.clone());
+        for ch in "lese".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.select_candidate(0, 30_000).as_deref(), Some("乐色"));
+        assert_eq!(session.surrounding_text(), "");
+        assert_eq!(session.surrounding_word, None);
+
+        // 3. forget_candidate scrubs matching word from unconfirmed pending_learning
+        cfg.enable_learning = true;
+        cfg.enable_prediction = true;
+        session.set_config(cfg);
+        for ch in "lese".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.select_candidate(0, 40_000).as_deref(), Some("乐色"));
+        assert!(session.has_pending_learning());
+        // Stage a synthetic candidate matching the just-committed word and forget it before confirmation
+        session.candidates.insert(
+            0,
+            CandidateItem {
+                display: "乐色".into(),
+                raw_simplified: "乐色".into(),
+                comment: String::new(),
+                source: CandidateSource::Prediction,
+                consume_end: 0,
+                syllables: SmallVec::new(),
+                is_user_word: false,
+                score_q1000: 0,
+                segments: Vec::new(),
+            },
+        );
+        assert!(session.forget_candidate(0));
+        session.confirm_pending_learning();
+        let snap = session.user.snapshot(&session.resources.lm, 40_000);
+        assert!(
+            !snap.entries.iter().any(|e| e.word == "乐色"),
+            "Forgotten word must not be re-persisted from pending_learning"
+        );
     }
 }

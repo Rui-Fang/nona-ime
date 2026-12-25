@@ -9,6 +9,8 @@ import org.gradle.api.NamedDomainObjectContainer
 import org.gradle.api.Project
 import org.gradle.kotlin.dsl.the
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -68,15 +70,61 @@ val Project.signKey: File?
                 println(e.localizedMessage ?: e.stackTraceToString())
                 return null
             }
-            val shaPrefix = MessageDigest.getInstance("SHA-256")
-                .digest(decoded)
+            val expectedDigest = MessageDigest.getInstance("SHA-256").digest(decoded)
+            val shaPrefix = expectedDigest
                 .take(8)
                 .joinToString("") { "%02x".format(it) }
-            // Keep temp keystore outside app/build so `./gradlew clean assembleRelease` never deletes it
-            val dir = File(System.getProperty("java.io.tmpdir"), "nona-ime-signing").apply { mkdirs() }
+            // Keep decoded keystore in Gradle's user-private cache (outside app/build and world-writable /tmp)
+            val dir = File(gradle.gradleUserHomeDir, "caches/nona-ime-signing")
+            if (Files.isSymbolicLink(dir.toPath())) {
+                throw IllegalStateException("Refusing to use symlinked signing directory: ${dir.absolutePath}")
+            }
+            if (!dir.exists() && !dir.mkdirs()) {
+                throw IllegalStateException("Failed to create private signing directory: ${dir.absolutePath}")
+            }
+            runCatching {
+                Files.setPosixFilePermissions(dir.toPath(), PosixFilePermissions.fromString("rwx------"))
+            }.onFailure {
+                dir.setReadable(false, false)
+                dir.setReadable(true, true)
+                dir.setWritable(false, false)
+                dir.setWritable(true, true)
+                dir.setExecutable(false, false)
+                dir.setExecutable(true, true)
+            }
             val file = File(dir, "sign-$shaPrefix.ks")
-            if (!file.exists() || file.length() != decoded.size.toLong()) {
-                file.writeBytes(decoded)
+            if (Files.isSymbolicLink(file.toPath())) {
+                throw IllegalStateException("Refusing to write to symlinked signing keystore: ${file.absolutePath}")
+            }
+            val matchesExisting = file.isFile && runCatching {
+                MessageDigest.getInstance("SHA-256").digest(file.readBytes()).contentEquals(expectedDigest)
+            }.getOrDefault(false)
+            if (!matchesExisting) {
+                val tmp = File(dir, "sign-$shaPrefix.ks.tmp")
+                if (Files.isSymbolicLink(tmp.toPath())) {
+                    throw IllegalStateException("Refusing to write to symlinked temp keystore: ${tmp.absolutePath}")
+                }
+                tmp.writeBytes(decoded)
+                runCatching {
+                    Files.setPosixFilePermissions(tmp.toPath(), PosixFilePermissions.fromString("rw-------"))
+                }.onFailure {
+                    tmp.setReadable(false, false)
+                    tmp.setReadable(true, true)
+                    tmp.setWritable(false, false)
+                    tmp.setWritable(true, true)
+                }
+                if (!tmp.renameTo(file)) {
+                    file.writeBytes(decoded)
+                    tmp.delete()
+                }
+            }
+            runCatching {
+                Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rw-------"))
+            }.onFailure {
+                file.setReadable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(false, false)
+                file.setWritable(true, true)
             }
             return file
         }
@@ -97,5 +145,8 @@ fun NamedDomainObjectContainer<out ApkSigningConfig>.fromProjectEnv(project: Pro
         storePassword = project.signKeyPwd
         keyAlias = project.signKeyAlias
         keyPassword = project.signKeyPwd
+        enableV1Signing = true
+        enableV2Signing = true
+        enableV3Signing = true
     }
 }

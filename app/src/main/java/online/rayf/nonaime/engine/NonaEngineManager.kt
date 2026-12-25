@@ -294,6 +294,15 @@ object NonaEngineManager {
         }
     }
 
+    fun resolvePendingLearning(confirm: Boolean) {
+        handleRwLock.read {
+            synchronized(lock) {
+                if (handle == 0L) return
+                NonaEngineBridge.nativeResolvePendingLearning(handle, confirm)
+            }
+        }
+    }
+
     /**
      * Converts text (such as offline ASR partial/final output) using the engine's active
      * OpenCC Simplified/Traditional mode and regional variant (`S2T`, `S2TW`, `S2TWP`, `S2HK`, `T2S`, `Off`).

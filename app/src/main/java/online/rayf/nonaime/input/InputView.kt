@@ -113,6 +113,8 @@ class InputView(
     private var rescoreRequestedRevision: Long = -1L
     private var pendingRescoreRunnable: Runnable? = null
     private val rescoreCadence = AdaptiveRescoreCadence()
+    private var hasPendingCommitLearning: Boolean = false
+    private var surroundingContextDirty: Boolean = false
     private var voiceLoadJob: Job? = null
     private var voiceTimerJob: Job? = null
     private var voiceFinishJob: Job? = null
@@ -383,6 +385,7 @@ class InputView(
             enableLearning = !sensitiveField && prefs.engine.enableLearning.getValue(),
             enableNeuralRescore = !sensitiveField && prefs.engine.enableNeuralRescore.getValue()
         )
+        keyboardView.refreshTouchDriftSetting()
     }
 
     fun refreshClipboardPrefState() {
@@ -421,6 +424,8 @@ class InputView(
     ) {
         sensitiveField = isSensitive
         passwordField = isPassword
+        confirmPendingCommitLearning()
+        surroundingContextDirty = false
         TouchDriftStore.ensureLoaded(context)
         keyboardView.touchLearningEnabled = !isSensitive && !isPassword
         keyboardView.discardTouchSupervisionSession()
@@ -484,6 +489,8 @@ class InputView(
     }
 
     fun onFinishInput() {
+        confirmPendingCommitLearning()
+        surroundingContextDirty = false
         cancelPendingNeuralRescore()
         rescoreCadence.resetBurst()
         keyboardView.discardTouchSupervisionSession()
@@ -497,6 +504,32 @@ class InputView(
         renderSnapshot(snap)
     }
 
+    private fun confirmPendingCommitLearning() {
+        if (hasPendingCommitLearning) {
+            hasPendingCommitLearning = false
+            NonaEngineManager.resolvePendingLearning(confirm = true)
+            keyboardView.confirmPendingTouchSupervision()
+        }
+    }
+
+    private fun cancelPendingCommitLearning() {
+        if (hasPendingCommitLearning) {
+            hasPendingCommitLearning = false
+            NonaEngineManager.resolvePendingLearning(confirm = false)
+            keyboardView.cancelPendingTouchSupervision()
+        }
+    }
+
+    private fun refreshSurroundingContextIfNeeded() {
+        if (!surroundingContextDirty) return
+        surroundingContextDirty = false
+        if (sensitiveField || passwordField) {
+            NonaEngineManager.setSurroundingContext("")
+        } else {
+            NonaEngineManager.setSurroundingContext(service.readSurroundingContextBeforeCursor())
+        }
+    }
+
     fun onExternalCursorJump(fromOwnCommit: Boolean = false) {
         if (voiceActive) {
             if (!fromOwnCommit && !voiceHoldActive && !voiceFinishing) {
@@ -504,7 +537,9 @@ class InputView(
             }
             return
         }
-        if (lastSnapshot.composing || (!fromOwnCommit && lastSnapshot.candidates.isNotEmpty())) {
+        if (fromOwnCommit) return
+        surroundingContextDirty = true
+        if (lastSnapshot.composing || lastSnapshot.candidates.isNotEmpty()) {
             NonaEngineManager.setSurroundingContext("")
             renderSnapshot(NonaEngineManager.reset())
             if (activePanel == ActivePanel.EXPANDED_CANDIDATES) {
@@ -515,7 +550,6 @@ class InputView(
 
     private fun clearStalePredictions() {
         if (!lastSnapshot.composing && lastSnapshot.candidates.isNotEmpty()) {
-            NonaEngineManager.setSurroundingContext("")
             renderSnapshot(NonaEngineManager.reset())
         }
     }
@@ -683,7 +717,12 @@ class InputView(
                             showPanel(ActivePanel.KEYBOARD)
                         }
                     },
-                    onBackspace = { service.sendBackspaceKey() },
+                    onBackspace = {
+                        cancelPendingCommitLearning()
+                        surroundingContextDirty = true
+                        clearStalePredictions()
+                        service.sendBackspaceKey()
+                    },
                     onClose = { showPanel(ActivePanel.KEYBOARD) },
                     onModeChanged = { kind ->
                         topBar.showPanelTitle(kind.title)
@@ -701,6 +740,29 @@ class InputView(
             }
             ActivePanel.TEXT_EDIT -> {
                 val p = textEditPanel ?: TextEditingPanelView(context) { act ->
+                    when (act) {
+                        TextEditingPanelView.EditAction.BACKSPACE,
+                        TextEditingPanelView.EditAction.CUT -> {
+                            cancelPendingCommitLearning()
+                            surroundingContextDirty = true
+                            clearStalePredictions()
+                        }
+                        TextEditingPanelView.EditAction.PASTE -> {
+                            confirmPendingCommitLearning()
+                            surroundingContextDirty = true
+                            clearStalePredictions()
+                        }
+                        TextEditingPanelView.EditAction.UP,
+                        TextEditingPanelView.EditAction.DOWN,
+                        TextEditingPanelView.EditAction.LEFT,
+                        TextEditingPanelView.EditAction.RIGHT,
+                        TextEditingPanelView.EditAction.HOME,
+                        TextEditingPanelView.EditAction.END -> {
+                            surroundingContextDirty = true
+                            clearStalePredictions()
+                        }
+                        else -> {}
+                    }
                     service.handleTextEditAction(act)
                 }.also { textEditPanel = it }
                 p.applyTheme(theme)
@@ -734,6 +796,7 @@ class InputView(
         } else {
             NonaEngineManager.DEFAULT_STRIP_CANDS
         }
+        val requestedFull = maxC == NonaEngineManager.UNLIMITED_CANDS
         val runnable = Runnable {
             pendingRescoreRunnable = null
             if (lastSnapshot.revision != targetRev || !lastSnapshot.composing || voiceActive) return@Runnable
@@ -742,9 +805,16 @@ class InputView(
                 if (updated == null) return@submitNeuralRescore
                 post {
                     if (updated.revision == lastSnapshot.revision && lastSnapshot.composing && !voiceActive) {
+                        val needsFull = fullCandidatesLoadedRevision == updated.revision ||
+                            activePanel == ActivePanel.EXPANDED_CANDIDATES
+                        val toRender = if (needsFull && !requestedFull) {
+                            NonaEngineManager.refreshSnapshot(maxCands = NonaEngineManager.UNLIMITED_CANDS)
+                        } else {
+                            updated
+                        }
                         renderSnapshot(
-                            updated,
-                            fullLoaded = fullCandidatesLoadedRevision == updated.revision,
+                            toRender,
+                            fullLoaded = needsFull || requestedFull,
                             fromNeuralRescore = true
                         )
                     }
@@ -802,6 +872,7 @@ class InputView(
         val popup = PopupMenu(context, anchor)
         popup.menu.add(0, 1, 0, "遗忘「${candidate.display}」")
         popup.setOnMenuItemClickListener {
+            confirmPendingCommitLearning()
             val isExpanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
             val maxC = if (isExpanded) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
             val snap = NonaEngineManager.forgetCandidate(engineIndex, maxCands = maxC)
@@ -821,9 +892,15 @@ class InputView(
         if (index == 0 && prevSnapshot.composing && !snap.composing && snap.commitText.isNotEmpty() &&
             !sensitiveField && !passwordField && !wasEnglish
         ) {
-            keyboardView.onSupervisedTop1Commit(prevSnapshot.preeditSpans.map { it.text })
+            keyboardView.stageSupervisedTop1Commit(prevSnapshot.preeditSpans.map { it.text })
         } else {
+            if (snap.commitText.isNotEmpty()) {
+                keyboardView.confirmPendingTouchSupervision()
+            }
             keyboardView.discardTouchSupervisionSession()
+        }
+        if (snap.commitText.isNotEmpty() && !wasEnglish && !sensitiveField && !passwordField) {
+            hasPendingCommitLearning = true
         }
         renderSnapshot(snap, fullLoaded = isExpanded)
         if (wasEnglish && appendEnglishSpace && snap.commitText.isNotEmpty()) {
@@ -840,6 +917,7 @@ class InputView(
             renderSnapshot(NonaEngineManager.reset())
             return
         }
+        val wasEnglish = keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH
         var guard = 0
         while (lastSnapshot.composing && guard < 16) {
             guard++
@@ -847,6 +925,9 @@ class InputView(
                 NonaEngineManager.selectCandidate(primaryDisplayedCandidateIndex())
             } else {
                 NonaEngineManager.commitRawInput()
+            }
+            if (snap.commitText.isNotEmpty() && !wasEnglish && !sensitiveField && !passwordField) {
+                hasPendingCommitLearning = true
             }
             renderSnapshot(snap)
         }
@@ -857,8 +938,10 @@ class InputView(
 
     private fun commitTextDirect(text: String, checkPairedCursor: Boolean = false) {
         flushComposingBeforeDirectCommit(clearOnly = false)
+        confirmPendingCommitLearning()
         topBar.clearClipboardSuggestion()
         service.commitText(text)
+        surroundingContextDirty = true
         clearStalePredictions()
         if (checkPairedCursor && PairedSymbols.isPaired(text)) {
             service.moveCursorBy(-1)
@@ -891,8 +974,17 @@ class InputView(
                         }
                     }
                     is ToolbarItem.BuiltinItem -> when (item.builtin) {
-                        ToolbarItem.Builtin.Undo -> service.sendCtrlKey(android.view.KeyEvent.KEYCODE_Z)
-                        ToolbarItem.Builtin.Redo -> service.sendRedoKey()
+                        ToolbarItem.Builtin.Undo -> {
+                            cancelPendingCommitLearning()
+                            surroundingContextDirty = true
+                            clearStalePredictions()
+                            service.sendCtrlKey(android.view.KeyEvent.KEYCODE_Z)
+                        }
+                        ToolbarItem.Builtin.Redo -> {
+                            surroundingContextDirty = true
+                            clearStalePredictions()
+                            service.sendRedoKey()
+                        }
                         ToolbarItem.Builtin.TextEditing -> showPanel(ActivePanel.TEXT_EDIT, "文本编辑")
                         ToolbarItem.Builtin.Clipboard -> showPanel(ActivePanel.CLIPBOARD, "剪贴板与常用语")
                         ToolbarItem.Builtin.Emoji -> showPanel(ActivePanel.SYMBOLS, "表情")
@@ -970,6 +1062,10 @@ class InputView(
                     clearStalePredictions()
                     return
                 }
+                if (!lastSnapshot.composing) {
+                    confirmPendingCommitLearning()
+                    refreshSurroundingContextIfNeeded()
+                }
                 rescoreCadence.onKeystroke(SystemClock.uptimeMillis())
                 renderSnapshot(NonaEngineManager.pushChar(digit, altsPacked = altsPacked))
             }
@@ -978,9 +1074,11 @@ class InputView(
                 if (voiceActive) finalizeVoiceImmediatelyForTyping()
                 if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
                     // Static read-only en_words.ntab works everywhere except password fields
+                    confirmPendingCommitLearning()
                     if (!NonaPrefs.getInstance().engine.enableEnglishCompletion.getValue() || passwordField) {
                         topBar.clearClipboardSuggestion()
                         service.commitText(ch.toString())
+                        surroundingContextDirty = true
                     } else {
                         renderSnapshot(NonaEngineManager.pushChar(ch))
                     }
@@ -988,6 +1086,10 @@ class InputView(
                         keyboardView.setLayout(KeyboardCanvasView.LayoutKind.ENGLISH, KeyboardCanvasView.ShiftState.LOWER)
                     }
                 } else {
+                    if (!lastSnapshot.composing) {
+                        confirmPendingCommitLearning()
+                        refreshSurroundingContextIfNeeded()
+                    }
                     rescoreCadence.onKeystroke(SystemClock.uptimeMillis())
                     renderSnapshot(NonaEngineManager.pushChar(ch.lowercaseChar(), altsPacked = altsPacked))
                 }
@@ -1000,8 +1102,10 @@ class InputView(
                     NonaPrefs.getInstance().keyboard.t9LongPressComposingBehavior.getValue() ==
                     T9LongPressComposingBehavior.ClearAndCommit
                 flushComposingBeforeDirectCommit(clearOnly = clearOnly)
+                confirmPendingCommitLearning()
                 topBar.clearClipboardSuggestion()
                 service.commitText(text)
+                surroundingContextDirty = true
                 clearStalePredictions()
                 if (PairedSymbols.isPaired(text)) {
                     service.moveCursorBy(-1)
@@ -1020,9 +1124,13 @@ class InputView(
                     val maxC = if (isExpanded) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
                     renderSnapshot(NonaEngineManager.backspace(maxCands = maxC), fullLoaded = isExpanded)
                 } else if (lastSnapshot.candidates.isNotEmpty()) {
-                    // Match fcitx5 two-stage Backspace: 1st tap dismisses next-word predictions without deleting text
+                    // Match fcitx5 two-stage Backspace: 1st tap dismisses next-word predictions without deleting text;
+                    // preserve pending commit learning until a subsequent tap actually deletes the committed text.
                     clearStalePredictions()
                 } else {
+                    // Deleting host text immediately after a commit cancels deferred learning so mistakes aren't learned
+                    cancelPendingCommitLearning()
+                    surroundingContextDirty = true
                     service.sendBackspaceKey()
                 }
             }
@@ -1033,10 +1141,15 @@ class InputView(
                     cancelVoiceIfRunning()
                     return
                 }
-                if (lastSnapshot.composing || lastSnapshot.candidates.isNotEmpty()) {
+                if (lastSnapshot.composing) {
+                    surroundingContextDirty = true
                     NonaEngineManager.setSurroundingContext("")
                     renderSnapshot(NonaEngineManager.reset())
+                } else if (lastSnapshot.candidates.isNotEmpty()) {
+                    clearStalePredictions()
                 } else {
+                    cancelPendingCommitLearning()
+                    surroundingContextDirty = true
                     service.sendBackspaceKey()
                 }
             }
@@ -1066,8 +1179,10 @@ class InputView(
                         }
                     }
                 } else {
+                    confirmPendingCommitLearning()
                     topBar.clearClipboardSuggestion()
                     service.sendEnterKey()
+                    surroundingContextDirty = true
                     clearStalePredictions()
                 }
             }
@@ -1084,8 +1199,10 @@ class InputView(
                         renderSnapshot(NonaEngineManager.commitRawInput())
                     }
                 } else {
+                    confirmPendingCommitLearning()
                     topBar.clearClipboardSuggestion()
                     service.commitText(" ")
+                    surroundingContextDirty = true
                     clearStalePredictions()
                 }
             }
@@ -1104,6 +1221,8 @@ class InputView(
 
             override fun onSpaceSwipeCursor(steps: Int) {
                 if (!lastSnapshot.composing) {
+                    surroundingContextDirty = true
+                    clearStalePredictions()
                     service.moveCursorBy(steps)
                 }
             }
@@ -1120,7 +1239,7 @@ class InputView(
 
             override fun onToggleNumberLayout() {
                 if (lastSnapshot.composing) {
-                    renderSnapshot(NonaEngineManager.selectCandidate(primaryDisplayedCandidateIndex()))
+                    flushComposingBeforeDirectCommit(clearOnly = false)
                 } else {
                     clearStalePredictions()
                 }
@@ -1134,7 +1253,7 @@ class InputView(
             override fun onToggleLang() {
                 if (lastSnapshot.composing) {
                     if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.T9_ZH && lastSnapshot.candidates.isNotEmpty()) {
-                        renderSnapshot(NonaEngineManager.selectCandidate(primaryDisplayedCandidateIndex()))
+                        flushComposingBeforeDirectCommit(clearOnly = false)
                     } else {
                         renderSnapshot(NonaEngineManager.commitRawInput())
                     }
@@ -1180,7 +1299,7 @@ class InputView(
                         if (lastSnapshot.composing) {
                             renderSnapshot(NonaEngineManager.pushChar('\''))
                         } else {
-                            service.commitText("'")
+                            commitTextDirect("'")
                         }
                     }
                     KeyboardCanvasView.LayoutKind.SHUANGPIN_ZH -> {
@@ -1385,8 +1504,9 @@ class InputView(
         }
         // Commit any active composing preedit (not predictions) before recording
         if (lastSnapshot.composing) {
-            renderSnapshot(NonaEngineManager.selectCandidate(primaryDisplayedCandidateIndex()))
+            flushComposingBeforeDirectCommit(clearOnly = false)
         }
+        confirmPendingCommitLearning()
         renderSnapshot(NonaEngineManager.reset())
 
         // Keep keyboard visible (return from any sub-panel such as Quick Settings)
@@ -1713,11 +1833,11 @@ class InputView(
                 val displayCommit = NonaEngineManager.convertOpenCc(text)
                 topBar.clearClipboardSuggestion()
                 service.commitText(displayCommit)
-                if (!sensitiveField) {
-                    val clause = SurroundingContextExtractor.extract(text)
-                    if (clause.isNotEmpty()) {
-                        NonaEngineManager.setSurroundingContext(clause)
-                    }
+                if (!sensitiveField && !passwordField) {
+                    surroundingContextDirty = true
+                } else {
+                    NonaEngineManager.setSurroundingContext("")
+                    surroundingContextDirty = false
                 }
             } else if (voiceComposingWritten) {
                 service.setComposingText("")

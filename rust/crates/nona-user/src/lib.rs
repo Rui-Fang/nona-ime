@@ -759,6 +759,18 @@ impl UserStore {
         !self.user_words.is_empty()
     }
 
+    /// Check whether any user history unigram/bigram exists (O(1) fast path for cold/disabled learning).
+    #[inline]
+    pub fn has_history(&self) -> bool {
+        self.unigram_total > 0
+    }
+
+    /// Fast O(1) check whether `word` has any user unigram frequency before entering inner beam loop.
+    #[inline]
+    pub fn has_unigram(&self, word: &str) -> bool {
+        self.unigram_total > 0 && self.unigram_freq.contains_key(word)
+    }
+
     /// Check whether `prefix` is a valid syllable prefix of at least one personal word.
     #[inline]
     pub fn has_user_syllable_prefix(&self, prefix: &[SyllableId]) -> bool {

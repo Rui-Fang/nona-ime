@@ -4,17 +4,19 @@
 //! - On-device LM-ranked `.ndict` compiler (`.dict.yaml`, `.scel`, `.dict`, TSV) + dynamic mount/unmount
 //! - Personal dictionary snapshot, WAL compaction, custom phrases, and voice hotword export
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use jni::objects::{JByteBuffer, JClass, JObjectArray, JString};
 use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
 use nona_dict::{
-    compile_entries_to_file, compile_entries_to_file_ranked, load_libime_binary_dict,
+    compile_entries_to_file, compile_entries_to_file_with_lm, load_libime_binary_dict,
     load_libime_text_dict, load_rime_yaml_dict, load_scel_dict, NdictView,
 };
 use nona_engine::{
@@ -34,6 +36,47 @@ pub struct EngineHandle {
     session: Mutex<NonaSession>,
 }
 
+static NEXT_HANDLE_ID: AtomicI64 = AtomicI64::new(1);
+static HANDLE_REGISTRY: OnceLock<Mutex<HashMap<jlong, Arc<EngineHandle>>>> = OnceLock::new();
+
+fn handle_registry() -> &'static Mutex<HashMap<jlong, Arc<EngineHandle>>> {
+    HANDLE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_handle(session: NonaSession) -> jlong {
+    let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+    let arc = Arc::new(EngineHandle {
+        session: Mutex::new(session),
+    });
+    let mut reg = handle_registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.insert(id, arc);
+    id
+}
+
+fn handle_arc(id: jlong) -> Option<Arc<EngineHandle>> {
+    if id <= 0 {
+        return None;
+    }
+    let reg = handle_registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.get(&id).cloned()
+}
+
+fn remove_handle(id: jlong) -> Option<Arc<EngineHandle>> {
+    if id <= 0 {
+        return None;
+    }
+    let mut reg = handle_registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.remove(&id)
+}
+
+fn lock_session(h: &EngineHandle) -> MutexGuard<'_, NonaSession> {
+    h.session.lock().unwrap_or_else(|e| {
+        let mut g = e.into_inner();
+        g.reset();
+        g
+    })
+}
+
 fn clear_exc(env: &mut JNIEnv) {
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
@@ -50,15 +93,6 @@ fn jstr(env: &mut JNIEnv, s: &JString) -> String {
             clear_exc(env);
             String::new()
         }
-    }
-}
-
-fn handle_ref<'a>(ptr: jlong) -> Option<&'a EngineHandle> {
-    if ptr == 0 {
-        None
-    } else {
-        // SAFETY: Handle pointer was created via `Box::into_raw` in `nativeCreate*` and freed in `nativeDestroy`.
-        Some(unsafe { &*(ptr as *const EngineHandle) })
     }
 }
 
@@ -118,9 +152,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
             english,
         };
         let session = NonaSession::new(res, user, EngineConfig::default());
-        Box::into_raw(Box::new(EngineHandle {
-            session: Mutex::new(session),
-        })) as jlong
+        register_handle(session)
     }))
     .unwrap_or(0)
 }
@@ -224,9 +256,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
             english,
         };
         let session = NonaSession::new(res, user, EngineConfig::default());
-        Box::into_raw(Box::new(EngineHandle {
-            session: Mutex::new(session),
-        })) as jlong
+        register_handle(session)
     }))
     .unwrap_or(0)
 }
@@ -239,12 +269,11 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeDe
     flush_before_destroy: jboolean,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if handle != 0 {
-            let boxed = unsafe { Box::from_raw(handle as *mut EngineHandle) };
+        if let Some(arc) = remove_handle(handle) {
             if flush_before_destroy != 0 {
-                if let Ok(mut s) = boxed.session.lock() {
-                    let _ = s.user.compact_snapshot();
-                }
+                let mut s = lock_session(&arc);
+                s.confirm_pending_learning();
+                let _ = s.user.compact_snapshot();
             }
         }
     }));
@@ -262,12 +291,30 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativePr
     out_buf: JByteBuffer,
 ) -> jint {
     catch_unwind(AssertUnwindSafe(move || {
-        let Some(h) = handle_ref(handle) else { return 0 };
-        let Ok(mut s) = h.session.lock() else { return 0 };
+        let Some(h) = handle_arc(handle) else { return 0 };
+        let ptr = match env.get_direct_buffer_address(&out_buf) {
+            Ok(p) => p,
+            Err(_) => {
+                clear_exc(&mut env);
+                return 0;
+            }
+        };
+        let cap = match env.get_direct_buffer_capacity(&out_buf) {
+            Ok(c) => c,
+            Err(_) => {
+                clear_exc(&mut env);
+                return 0;
+            }
+        };
+        if ptr.is_null() || cap < 32 {
+            return 0;
+        }
+
+        let mut s = lock_session(&h);
 
         match event_code {
             1 => {
-                if let Some(ch) = char::from_u32(arg0 as u32) {
+                if let Some(ch) = u32::try_from(arg0).ok().and_then(char::from_u32) {
                     let alts = KeyAlts::unpack_u64(arg1 as u64);
                     if alts.is_empty() {
                         s.push_char(ch);
@@ -280,7 +327,9 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativePr
                 s.backspace();
             }
             3 => {
-                s.select_candidate(arg0 as usize, arg1);
+                if let Ok(idx) = usize::try_from(arg0) {
+                    s.select_candidate(idx, arg1);
+                }
             }
             4 => {
                 s.reset();
@@ -299,35 +348,22 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativePr
                 s.unlock_last_t9_syllable();
             }
             8 => {
-                s.push_stroke_filter(arg0 as u8);
+                if let Ok(digit) = u8::try_from(arg0) {
+                    s.push_stroke_filter(digit);
+                }
             }
             9 => {
                 s.clear_stroke_filter();
             }
             10 => {}
             11 => {
-                s.forget_candidate(arg0 as usize);
+                if let Ok(idx) = usize::try_from(arg0) {
+                    s.forget_candidate(idx);
+                }
             }
             _ => return 0,
         }
 
-        let ptr = match env.get_direct_buffer_address(&out_buf) {
-            Ok(p) => p,
-            Err(_) => {
-                clear_exc(&mut env);
-                return 0;
-            }
-        };
-        let cap = match env.get_direct_buffer_capacity(&out_buf) {
-            Ok(c) => c,
-            Err(_) => {
-                clear_exc(&mut env);
-                return 0;
-            }
-        };
-        if ptr.is_null() || cap < 32 {
-            return 0;
-        }
         // SAFETY: Caller provides a valid writable DirectByteBuffer for the duration of this JNI call.
         let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
         encode_snapshot_to_buf(&mut s, max_cands.max(1) as usize, slice) as jint
@@ -345,26 +381,10 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeRe
     out_buf: JByteBuffer,
 ) -> jint {
     catch_unwind(AssertUnwindSafe(move || {
-        let Some(h) = handle_ref(handle) else { return 0 };
+        let Some(h) = handle_arc(handle) else { return 0 };
         if expected_rev < 0 {
             return 0;
         }
-        let job = {
-            let Ok(s) = h.session.lock() else { return 0 };
-            s.prepare_neural_rescore(expected_rev as u64)
-        };
-        let Some(job) = job else { return 0 };
-
-        // Lock-free neural inference: session mutex is NOT held during forward pass
-        // so foreground keystrokes stay completely unblocked.
-        let refs: Vec<&str> = job.texts.iter().map(|t| t.as_str()).collect();
-        let scores = job.nnlm.score_candidates(&job.context, &refs);
-
-        let Ok(mut s) = h.session.lock() else { return 0 };
-        if !s.apply_neural_rescore(job.revision, &job.indices, &scores) {
-            return 0;
-        }
-
         let ptr = match env.get_direct_buffer_address(&out_buf) {
             Ok(p) => p,
             Err(_) => {
@@ -382,6 +402,23 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeRe
         if ptr.is_null() || cap < 32 {
             return 0;
         }
+
+        let job = {
+            let s = lock_session(&h);
+            s.prepare_neural_rescore(expected_rev as u64)
+        };
+        let Some(job) = job else { return 0 };
+
+        // Lock-free neural inference: session mutex is NOT held during forward pass
+        // while `h: Arc<EngineHandle>` keeps the handle alive even across concurrent `nativeDestroy`.
+        let refs: Vec<&str> = job.texts.iter().map(|t| t.as_str()).collect();
+        let scores = job.nnlm.score_candidates_for_ranking(&job.context, &refs);
+
+        let mut s = lock_session(&h);
+        if !s.apply_neural_rescore(job.revision, &job.indices, &scores) {
+            return 0;
+        }
+
         // SAFETY: Caller provides a valid writable DirectByteBuffer for the duration of this JNI call.
         let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
         encode_snapshot_to_buf(&mut s, max_cands.max(1) as usize, slice) as jint
@@ -405,8 +442,8 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeUp
     enable_neural_rescore: jboolean,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let Some(h) = handle_ref(handle) else { return };
-        let Ok(mut s) = h.session.lock() else { return };
+        let Some(h) = handle_arc(handle) else { return };
+        let mut s = lock_session(&h);
         let mut cfg = s.config.clone();
         cfg.input_mode = InputMode::from_u8(input_mode as u8);
         cfg.shuangpin_scheme = ShuangpinScheme::from_u8(shuangpin_scheme as u8);
@@ -429,11 +466,10 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeSe
     text_before: JString,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(move || {
-        let Some(h) = handle_ref(handle) else { return };
+        let Some(h) = handle_arc(handle) else { return };
         let text = jstr(&mut env, &text_before);
-        if let Ok(mut s) = h.session.lock() {
-            s.set_surrounding_context(&text);
-        }
+        let mut s = lock_session(&h);
+        s.set_surrounding_context(&text);
     }));
 }
 
@@ -445,12 +481,11 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCo
     text: JString,
 ) -> jstring {
     catch_unwind(AssertUnwindSafe(move || {
-        let Some(h) = handle_ref(handle) else { return std::ptr::null_mut() };
+        let Some(h) = handle_arc(handle) else { return std::ptr::null_mut() };
         let raw = jstr(&mut env, &text);
-        let converted = if let Ok(s) = h.session.lock() {
+        let converted = {
+            let s = lock_session(&h);
             s.convert_opencc(&raw)
-        } else {
-            raw
         };
         match env.new_string(&converted) {
             Ok(js) => js.into_raw(),
@@ -464,16 +499,34 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCo
 }
 
 #[no_mangle]
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeResolvePendingLearning(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    confirm: jboolean,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle_arc(handle) else { return };
+        let mut s = lock_session(&h);
+        if confirm != 0 {
+            s.confirm_pending_learning();
+        } else {
+            s.cancel_pending_learning();
+        }
+    }));
+}
+
+#[no_mangle]
 pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeFlushUserStore(
     _env: JNIEnv,
     _cls: JClass,
     handle: jlong,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let Some(h) = handle_ref(handle) else { return };
-        if let Ok(mut s) = h.session.lock() {
-            let _ = s.user.compact_snapshot();
-        }
+        let Some(h) = handle_arc(handle) else { return };
+        let mut s = lock_session(&h);
+        s.confirm_pending_learning();
+        let _ = s.user.compact_snapshot();
     }));
 }
 
@@ -489,8 +542,9 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCo
     catch_unwind(AssertUnwindSafe(move || {
         let inp = jstr(&mut env, &input_path);
         let out = jstr(&mut env, &output_path);
-        let lm_arc: Option<Arc<NlmView>> = handle_ref(handle).and_then(|h| {
-            h.session.lock().ok().map(|s| Arc::clone(&s.resources.lm))
+        let lm_arc: Option<Arc<NlmView>> = handle_arc(handle).map(|h| {
+            let s = lock_session(&h);
+            Arc::clone(&s.resources.lm)
         });
         let p = Path::new(&inp);
         let lower = inp.to_ascii_lowercase();
@@ -504,16 +558,19 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCo
             load_libime_text_dict(p)
         };
         match res.and_then(|e| {
-            let count = e.len() as jint;
             if let Some(ref lm) = lm_arc {
-                let rank_fn = |w: &str| -> i32 {
-                    lm.word_id(w)
-                        .map(|id| lm.unigram_score(id))
-                        .unwrap_or(-6200)
-                };
-                compile_entries_to_file_ranked(&e, Path::new(&out), rank_fn).map(|_| count)
+                let unk = lm.unk_id();
+                compile_entries_to_file_with_lm(
+                    &e,
+                    Path::new(&out),
+                    lm.header_crc32(),
+                    lm.vocab_count(),
+                    |w| lm.word_id_or_unk(w),
+                    |_w, wid| if wid != unk { lm.unigram_score(wid) } else { -6200 },
+                )
+                .map(|n| n as jint)
             } else {
-                compile_entries_to_file(&e, Path::new(&out)).map(|_| count)
+                compile_entries_to_file(&e, Path::new(&out)).map(|n| n as jint)
             }
         }) {
             Ok(n) => n,
@@ -549,7 +606,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeMo
     paths: JObjectArray,
 ) -> jint {
     catch_unwind(AssertUnwindSafe(move || {
-        let Some(h) = handle_ref(handle) else { return 0 };
+        let Some(h) = handle_arc(handle) else { return 0 };
         let paths_len = match env.get_array_length(&paths) {
             Ok(n) => n,
             Err(_) => {
@@ -602,10 +659,9 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeMo
             }
         }
         let count = mounted.len() as jint;
-        if let Ok(mut s) = h.session.lock() {
-            s.resources.extra_dicts = mounted;
-            s.reset();
-        }
+        let mut s = lock_session(&h);
+        s.resources.extra_dicts = mounted;
+        s.reset();
         count
     }))
     .unwrap_or(0)
@@ -622,10 +678,10 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeUs
     ts_ms: jlong,
 ) -> jint {
     catch_unwind(AssertUnwindSafe(move || {
-        let Some(h) = handle_ref(handle) else { return -1 };
+        let Some(h) = handle_arc(handle) else { return -1 };
         let a = jstr(&mut env, &arg_a);
         let b = jstr(&mut env, &arg_b);
-        let Ok(mut s) = h.session.lock() else { return -1 };
+        let mut s = lock_session(&h);
         match op {
             // 1: add_user_word(pinyin, word, now_ms)
             1 => if s.user.add_user_word(&a, &b, ts_ms).is_ok() { 1 } else { 0 },
@@ -661,8 +717,9 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeGe
     now_ms: jlong,
 ) -> jstring {
     catch_unwind(AssertUnwindSafe(move || {
-        let Some(h) = handle_ref(handle) else { return std::ptr::null_mut() };
-        let Ok(s) = h.session.lock() else { return std::ptr::null_mut() };
+        let Some(h) = handle_arc(handle) else { return std::ptr::null_mut() };
+        let mut s = lock_session(&h);
+        s.confirm_pending_learning();
         let snap = s.user.snapshot(&s.resources.lm, now_ms);
         let mut out = String::with_capacity(snap.entries.len() * 48 + 64);
         out.push_str(&format!(
@@ -703,7 +760,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeSe
     tsv: JString,
 ) -> jboolean {
     catch_unwind(AssertUnwindSafe(move || {
-        let Some(h) = handle_ref(handle) else { return JNI_FALSE };
+        let Some(h) = handle_arc(handle) else { return JNI_FALSE };
         let raw = jstr(&mut env, &tsv);
         let mut phrases = Vec::new();
         for line in raw.lines() {
@@ -721,12 +778,9 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeSe
                 }
             }
         }
-        if let Ok(mut s) = h.session.lock() {
-            s.user.set_custom_phrases(phrases);
-            JNI_TRUE
-        } else {
-            JNI_FALSE
-        }
+        let mut s = lock_session(&h);
+        s.user.set_custom_phrases(phrases);
+        JNI_TRUE
     }))
     .unwrap_or(JNI_FALSE)
 }
@@ -738,8 +792,8 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeGe
     handle: jlong,
 ) -> jstring {
     catch_unwind(AssertUnwindSafe(move || {
-        let Some(h) = handle_ref(handle) else { return std::ptr::null_mut() };
-        let Ok(s) = h.session.lock() else { return std::ptr::null_mut() };
+        let Some(h) = handle_arc(handle) else { return std::ptr::null_mut() };
+        let s = lock_session(&h);
         let mut out = String::new();
         for p in s.user.custom_phrases() {
             let val = escape_tsv_field(&p.value);
@@ -770,8 +824,8 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeEx
     max_count: jint,
 ) -> jobjectArray {
     catch_unwind(AssertUnwindSafe(move || {
-        let Some(h) = handle_ref(handle) else { return std::ptr::null_mut() };
-        let Ok(mut s) = h.session.lock() else { return std::ptr::null_mut() };
+        let Some(h) = handle_arc(handle) else { return std::ptr::null_mut() };
+        let mut s = lock_session(&h);
         let words: Vec<String> = s.user.export_voice_hotwords(max_count.max(0) as usize).to_vec();
         let str_cls = match env.find_class("java/lang/String") {
             Ok(c) => c,

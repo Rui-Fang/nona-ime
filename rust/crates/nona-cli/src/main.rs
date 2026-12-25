@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nona_dict::{
-    compile_entries_to_file, compile_entries_to_file_ranked, load_chewing_csv_raw,
+    compile_entries_to_file, compile_entries_to_file_with_lm, load_chewing_csv_raw,
     load_libime_binary_dict, load_libime_text_dict, load_rime_yaml_dict, load_rime_yaml_single_raw,
     load_scel_dict, DictEntryInput, NdictView,
 };
@@ -1042,14 +1042,17 @@ fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path, cfg: &Build
         );
     }
 
-    let ndict_sz = compile_entries_to_file_ranked(
+    let ndict_sz = compile_entries_to_file_with_lm(
         &entries,
         out_dir.join("base.ndict"),
-        |word| lm_view.unigram_score(lm_view.word_id_or_unk(word)),
+        lm_view.header_crc32(),
+        lm_view.vocab_count(),
+        |word| lm_view.word_id_or_unk(word),
+        |_word, wid| lm_view.unigram_score(wid),
     )
     .expect("compile base.ndict");
     println!(
-        "Built base.ndict (LM-presorted): {} entries -> {:.2} MB in {:.2}s",
+        "Built base.ndict (v2 LM-presorted + pre-resolved IDs): {} entries -> {:.2} MB in {:.2}s",
         entries.len(),
         ndict_sz as f64 / 1_048_576.0,
         t_dict.elapsed().as_secs_f64()
@@ -1071,10 +1074,13 @@ fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path, cfg: &Build
         &seen_base_keys,
         &char_syl_flat,
     );
-    let tw_sz = compile_entries_to_file_ranked(
+    let tw_sz = compile_entries_to_file_with_lm(
         &tw_entries,
         out_dir.join("tw_extra.ndict"),
-        |word| lm_view.unigram_score(lm_view.word_id_or_unk(word)),
+        lm_view.header_crc32(),
+        lm_view.vocab_count(),
+        |word| lm_view.word_id_or_unk(word),
+        |_word, wid| lm_view.unigram_score(wid),
     )
     .expect("compile tw_extra.ndict");
     println!(
@@ -1093,10 +1099,13 @@ fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path, cfg: &Build
         &lm_view,
         &char_syl_flat,
     );
-    let hk_sz = compile_entries_to_file_ranked(
+    let hk_sz = compile_entries_to_file_with_lm(
         &hk_entries,
         out_dir.join("hk_extra.ndict"),
-        |word| lm_view.unigram_score(lm_view.word_id_or_unk(word)),
+        lm_view.header_crc32(),
+        lm_view.vocab_count(),
+        |word| lm_view.word_id_or_unk(word),
+        |_word, wid| lm_view.unigram_score(wid),
     )
     .expect("compile hk_extra.ndict");
     println!(

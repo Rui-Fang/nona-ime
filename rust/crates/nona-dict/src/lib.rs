@@ -7,10 +7,10 @@ pub mod importers;
 pub mod reader;
 
 pub use compiler::{
-    compile_entries_to_bytes, compile_entries_to_file, compile_entries_to_file_ranked,
-    DictEntryInput,
+    compile_entries_to_bytes, compile_entries_to_bytes_with_lm, compile_entries_to_file,
+    compile_entries_to_file_ranked, compile_entries_to_file_with_lm, DictEntryInput,
 };
-pub use format::{FLAG_LM_PRESORTED, NDICT_MAGIC};
+pub use format::{FLAG_HAS_LM_IDS, FLAG_LM_PRESORTED, NDICT_MAGIC, NDICT_MAGIC_V2};
 pub use importers::{
     load_chewing_csv_raw, load_libime_binary_dict, load_libime_text_dict, load_rime_yaml_dict,
     load_rime_yaml_single_raw, load_scel_dict,

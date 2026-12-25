@@ -615,4 +615,77 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_ndict_v2_lm_ids_roundtrip_and_v1_compat() {
+        let entries = vec![
+            DictEntryInput {
+                word: "你好".into(),
+                syllables: encode_pinyin_sequence("ni'hao").unwrap(),
+                log10_prob: -0.5,
+            },
+            DictEntryInput {
+                word: "西安".into(),
+                syllables: encode_pinyin_sequence("xi'an").unwrap(),
+                log10_prob: -0.8,
+            },
+            DictEntryInput {
+                word: "先".into(),
+                syllables: encode_pinyin_sequence("xian").unwrap(),
+                log10_prob: -0.4,
+            },
+        ];
+
+        // v2 with pre-resolved LM IDs
+        let lm_crc = 0xDEAD_BEEFu32;
+        let lm_vocab = 12_345u32;
+        let map_id = |w: &str| match w {
+            "你好" => 42,
+            "西安" => 99,
+            "先" => 7,
+            _ => 0,
+        };
+        let rank_fn = |_w: &str, _wid: u32| 0i32;
+        let v2_bytes = crate::compiler::compile_entries_to_bytes_with_lm(
+            &entries,
+            lm_crc,
+            lm_vocab,
+            &map_id,
+            &rank_fn,
+        )
+        .unwrap();
+        let v2 = NdictView::from_bytes(v2_bytes).unwrap();
+        v2.validate_integrity().unwrap();
+        assert!(v2.has_lm_ids());
+        assert!(v2.matches_lm(lm_crc, lm_vocab));
+        assert!(!v2.matches_lm(lm_crc ^ 1, lm_vocab));
+        assert!(!v2.matches_lm(lm_crc, lm_vocab + 1));
+
+        let mut t9_ids = Vec::new();
+        v2.lookup_t9_exact("64426", |e| {
+            t9_ids.push((e.word.to_string(), e.lm_word_id));
+            true
+        });
+        assert_eq!(t9_ids, vec![("你好".to_string(), 42)]);
+
+        let mut syl_ids = Vec::new();
+        v2.lookup_syllables(&encode_pinyin_sequence("xi'an").unwrap(), |e| {
+            syl_ids.push((e.word.to_string(), e.lm_word_id));
+            true
+        });
+        assert_eq!(syl_ids, vec![("西安".to_string(), 99)]);
+
+        // v1 backward compatibility (external dicts without LM IDs)
+        let v1_bytes = compile_entries_to_bytes(&entries).unwrap();
+        let v1 = NdictView::from_bytes(v1_bytes).unwrap();
+        v1.validate_integrity().unwrap();
+        assert!(!v1.has_lm_ids());
+        assert!(!v1.matches_lm(lm_crc, lm_vocab));
+        let mut v1_ids = Vec::new();
+        v1.lookup_t9_exact("64426", |e| {
+            v1_ids.push((e.word.to_string(), e.lm_word_id));
+            true
+        });
+        assert_eq!(v1_ids, vec![("你好".to_string(), u32::MAX)]);
+    }
 }

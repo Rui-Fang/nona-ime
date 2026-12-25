@@ -5,7 +5,8 @@ use std::path::Path;
 use rustc_hash::FxHashMap;
 use nona_pinyin::{pinyin_to_t9_digits, SyllableId};
 use crate::format::{
-    NdictHeader, Posting, SylNode, T9Node, FLAG_LM_PRESORTED, HEADER_SIZE, NDICT_MAGIC,
+    NdictHeader, Posting, SylNode, T9Node, FLAG_HAS_LM_IDS, FLAG_LM_PRESORTED, HEADER_SIZE,
+    HEADER_SIZE_V2, NDICT_MAGIC, NDICT_MAGIC_V2,
 };
 use crate::DictError;
 
@@ -48,6 +49,30 @@ pub fn compile_entries_to_file_ranked<F: Fn(&str) -> i32>(
     write_atomic(&bytes, out_path)
 }
 
+/// Compile entries into `.ndict` v2, embedding pre-resolved LM word IDs tied to `(lm_crc32, lm_vocab_count)`
+/// and pre-sorting every node's postings by `(dict_cost + rank_fn(word, lm_word_id))` descending.
+pub fn compile_entries_to_file_with_lm<W, R>(
+    entries: &[DictEntryInput],
+    out_path: impl AsRef<Path>,
+    lm_crc32: u32,
+    lm_vocab_count: u32,
+    word_id_fn: W,
+    rank_fn: R,
+) -> Result<usize, DictError>
+where
+    W: Fn(&str) -> u32,
+    R: Fn(&str, u32) -> i32,
+{
+    let bytes = compile_entries_to_bytes_with_lm(
+        entries,
+        lm_crc32,
+        lm_vocab_count,
+        &word_id_fn,
+        &rank_fn,
+    )?;
+    write_atomic(&bytes, out_path)
+}
+
 fn write_atomic(bytes: &[u8], out_path: impl AsRef<Path>) -> Result<usize, DictError> {
     let tmp = out_path.as_ref().with_extension("ndict.tmp");
     {
@@ -68,6 +93,40 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
     entries: &[DictEntryInput],
     rank_fn: Option<&F>,
 ) -> Result<Vec<u8>, DictError> {
+    compile_entries_internal(
+        entries,
+        None::<(u32, u32, &fn(&str) -> u32)>,
+        rank_fn.map(|f| move |w: &str, _wid: u32| f(w)),
+    )
+}
+
+pub fn compile_entries_to_bytes_with_lm<W, R>(
+    entries: &[DictEntryInput],
+    lm_crc32: u32,
+    lm_vocab_count: u32,
+    word_id_fn: &W,
+    rank_fn: &R,
+) -> Result<Vec<u8>, DictError>
+where
+    W: Fn(&str) -> u32,
+    R: Fn(&str, u32) -> i32,
+{
+    compile_entries_internal(
+        entries,
+        Some((lm_crc32, lm_vocab_count, word_id_fn)),
+        Some(move |w: &str, wid: u32| rank_fn(w, wid)),
+    )
+}
+
+fn compile_entries_internal<W, R>(
+    entries: &[DictEntryInput],
+    lm_meta: Option<(u32, u32, &W)>,
+    rank_fn: Option<R>,
+) -> Result<Vec<u8>, DictError>
+where
+    W: Fn(&str) -> u32,
+    R: Fn(&str, u32) -> i32,
+{
     // 1. Deduplicate identical `(syllables, word)` keeping best log10_prob.
     let mut dedup: FxHashMap<(Vec<SyllableId>, String), i16> = FxHashMap::default();
     dedup.reserve(entries.len());
@@ -104,28 +163,44 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
         cost_q1000: i16,
         sort_score: i32,
         syl_seq_off: u32,
+        lm_word_id: u32,
         t9_digits: String,
     }
     let mut raw_posts: Vec<RawPost> = Vec::with_capacity(dedup.len());
+    let mut word_id_cache: FxHashMap<u32, u32> = FxHashMap::default();
 
     // Group entries by syllable sequence to insert cleanly into syllable trie.
     for ((syls, word), cost_q1000) in dedup {
-        let sort_score = (cost_q1000 as i32) + rank_fn.map(|f| f(&word)).unwrap_or(0);
-        let (word_off, word_len) = if let Some(&loc) = string_map.get(&word) {
-            loc
+        let (word_off, word_len, lm_word_id) = if let Some(&loc) = string_map.get(&word) {
+            let wid = word_id_cache.get(&loc.0).copied().unwrap_or(u32::MAX);
+            (loc.0, loc.1, wid)
         } else {
-            let off = strings_pool.len() as u32;
-            let len = word.len() as u16;
+            let off = u32::try_from(strings_pool.len())
+                .map_err(|_| DictError::Corrupted("string pool exceeds u32"))?;
+            let len = u16::try_from(word.len())
+                .map_err(|_| DictError::Corrupted("word length exceeds u16"))?;
+            let wid = lm_meta.map(|(_, _, f)| f(&word)).unwrap_or(u32::MAX);
+            if lm_meta.is_some() {
+                word_id_cache.insert(off, wid);
+            }
             strings_pool.extend_from_slice(word.as_bytes());
             string_map.insert(word, (off, len));
-            (off, len)
+            (off, len, wid)
         };
+        let word_str = unsafe {
+            std::str::from_utf8_unchecked(&strings_pool[word_off as usize..word_off as usize + word_len as usize])
+        };
+        let sort_score = (cost_q1000 as i32)
+            .saturating_add(rank_fn.as_ref().map(|f| f(word_str, lm_word_id)).unwrap_or(0));
 
         let syl_seq_off = if let Some(&off) = syl_seq_map.get(&syls) {
             off
         } else {
-            let off = syl_seqs_pool.len() as u32;
-            syl_seqs_pool.push(syls.len() as u16);
+            let off = u32::try_from(syl_seqs_pool.len())
+                .map_err(|_| DictError::Corrupted("syllable pool exceeds u32"))?;
+            let slen = u16::try_from(syls.len())
+                .map_err(|_| DictError::Corrupted("syllable count exceeds u16"))?;
+            syl_seqs_pool.push(slen);
             for s in &syls {
                 syl_seqs_pool.push(s.0);
             }
@@ -165,6 +240,7 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
             cost_q1000,
             sort_score,
             syl_seq_off,
+            lm_word_id,
             t9_digits,
         });
     }
@@ -173,6 +249,11 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
     //    and every node's postings are contiguous & sorted by `cost_q1000` descending.
     let mut packed_syl_nodes: Vec<SylNode> = Vec::with_capacity(syl_nodes.len());
     let mut final_postings: Vec<Posting> = Vec::with_capacity(raw_posts.len());
+    let mut final_lm_ids: Vec<u32> = if lm_meta.is_some() {
+        Vec::with_capacity(raw_posts.len())
+    } else {
+        Vec::new()
+    };
     let mut final_sort_scores: Vec<i32> = Vec::with_capacity(raw_posts.len());
     let mut raw_to_final_post: Vec<u32> = vec![0; raw_posts.len()];
 
@@ -185,8 +266,10 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
         let new_id = old_to_new[old_id] as usize;
         let mut children = std::mem::take(&mut syl_nodes[old_id].children);
         children.sort_unstable_by_key(|&c| syl_nodes[c].syl_id);
-        let child_start = packed_syl_nodes.len() as u32;
-        let child_count = children.len() as u16;
+        let child_start = u32::try_from(packed_syl_nodes.len())
+            .map_err(|_| DictError::Corrupted("syl nodes exceed u32"))?;
+        let child_count = u16::try_from(children.len())
+            .map_err(|_| DictError::Corrupted("syl child count exceeds u16"))?;
         for &c in &children {
             let cid = packed_syl_nodes.len() as u32;
             old_to_new[c] = cid;
@@ -211,6 +294,9 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
             let final_id = final_postings.len() as u32;
             raw_to_final_post[pid as usize] = final_id;
             final_sort_scores.push(rp.sort_score);
+            if lm_meta.is_some() {
+                final_lm_ids.push(rp.lm_word_id);
+            }
             final_postings.push(Posting {
                 word_off: rp.word_off,
                 word_len: rp.word_len,
@@ -306,9 +392,15 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
         }
     };
 
-    let mut out = vec![0u8; HEADER_SIZE];
+    let is_v2 = lm_meta.is_some();
+    let hdr_sz = if is_v2 { HEADER_SIZE_V2 } else { HEADER_SIZE };
+    let mut out = vec![0u8; hdr_sz];
 
-    let syl_nodes_off = out.len() as u32;
+    let checked_u32 = |v: usize, msg: &'static str| -> Result<u32, DictError> {
+        u32::try_from(v).map_err(|_| DictError::Corrupted(msg))
+    };
+
+    let syl_nodes_off = checked_u32(out.len(), "ndict exceeds 4GiB")?;
     for n in &packed_syl_nodes {
         out.extend_from_slice(&n.syl_id.to_le_bytes());
         out.extend_from_slice(&n.child_count.to_le_bytes());
@@ -318,7 +410,7 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
     }
     align4(&mut out);
 
-    let t9_nodes_off = out.len() as u32;
+    let t9_nodes_off = checked_u32(out.len(), "ndict exceeds 4GiB")?;
     for n in &packed_t9_nodes {
         out.push(n.child_mask);
         out.push(0);
@@ -328,13 +420,13 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
     }
     align4(&mut out);
 
-    let t9_idx_off = out.len() as u32;
+    let t9_idx_off = checked_u32(out.len(), "ndict exceeds 4GiB")?;
     for &idx in &packed_t9_idx {
         out.extend_from_slice(&idx.to_le_bytes());
     }
     align4(&mut out);
 
-    let postings_off = out.len() as u32;
+    let postings_off = checked_u32(out.len(), "ndict exceeds 4GiB")?;
     for p in &final_postings {
         out.extend_from_slice(&p.word_off.to_le_bytes());
         out.extend_from_slice(&p.word_len.to_le_bytes());
@@ -343,19 +435,34 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
     }
     align4(&mut out);
 
-    let syl_seqs_off = out.len() as u32;
+    let syl_seqs_off = checked_u32(out.len(), "ndict exceeds 4GiB")?;
     for &s in &syl_seqs_pool {
         out.extend_from_slice(&s.to_le_bytes());
     }
     align4(&mut out);
 
-    let strings_off = out.len() as u32;
+    let strings_off = checked_u32(out.len(), "ndict exceeds 4GiB")?;
     out.extend_from_slice(&strings_pool);
 
-    let crc = crc32fast::hash(&out[HEADER_SIZE..]);
-    let flags = if rank_fn.is_some() { FLAG_LM_PRESORTED } else { 0 };
+    let (lm_crc32, lm_vocab_count, lm_ids_off) = if let Some((crc, vocab, _)) = lm_meta {
+        align4(&mut out);
+        let off = checked_u32(out.len(), "ndict exceeds 4GiB")?;
+        for &wid in &final_lm_ids {
+            out.extend_from_slice(&wid.to_le_bytes());
+        }
+        (crc, vocab, off)
+    } else {
+        (0, 0, 0)
+    };
+    let _ = checked_u32(out.len(), "ndict exceeds 4GiB")?;
+
+    let crc = crc32fast::hash(&out[hdr_sz..]);
+    let mut flags = if rank_fn.is_some() { FLAG_LM_PRESORTED } else { 0 };
+    if is_v2 {
+        flags |= FLAG_HAS_LM_IDS;
+    }
     let header = NdictHeader {
-        magic: NDICT_MAGIC,
+        magic: if is_v2 { NDICT_MAGIC_V2 } else { NDICT_MAGIC },
         crc32: crc,
         flags,
         entry_count: final_postings.len() as u32,
@@ -371,7 +478,14 @@ pub fn compile_entries_to_bytes_ranked<F: Fn(&str) -> i32>(
         syl_seqs_len: syl_seqs_pool.len() as u32,
         strings_off,
         strings_len: strings_pool.len() as u32,
+        lm_crc32,
+        lm_vocab_count,
+        lm_ids_off,
     };
-    out[0..HEADER_SIZE].copy_from_slice(&header.to_bytes());
+    if is_v2 {
+        out[0..HEADER_SIZE_V2].copy_from_slice(&header.to_bytes_v2());
+    } else {
+        out[0..HEADER_SIZE].copy_from_slice(&header.to_bytes());
+    }
     Ok(out)
 }

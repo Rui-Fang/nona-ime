@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use nona_dict::NdictView;
-use nona_lm::{LmState, NlmView};
+use nona_lm::{LmState, NlmView, PreparedLmState};
 use nona_pinyin::graph::{
     build_qwerty_graph_with_alts, build_shuangpin_graph, build_t9_graph_with_alts, KeyAlts,
     SegEdgeKind, SegmentGraph, SyllableLock,
@@ -71,15 +71,56 @@ struct T9Cursor {
     drifted_count: u8,
 }
 
-/// Active cursor inside one mounted `.ndict`'s 16-bit syllable CSR trie.
-#[derive(Clone, Debug)]
+/// Compact Copy-able inline syllable-byte-length list (up to 15 syllables, zero heap/drop glue).
+#[derive(Copy, Clone, Debug)]
+struct SylLens {
+    data: [u8; 15],
+    len: u8,
+}
+
+impl SylLens {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            data: [0; 15],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, v: u8) {
+        let l = self.len as usize;
+        if l < 15 {
+            self.data[l] = v;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.data[..self.len as usize]
+    }
+
+    #[inline]
+    fn to_smallvec(self) -> SmallVec<[u8; 6]> {
+        SmallVec::from_slice(self.as_slice())
+    }
+}
+
+/// Active cursor inside one mounted `.ndict`'s 16-bit syllable CSR trie (`Copy`, zero heap).
+#[derive(Copy, Clone, Debug)]
 struct SylCursor {
     start: u16,
     dict_idx: u16,
     node_idx: u32,
     penalty_q1000: i16,
     first_initial: u8,
-    syl_lens: SmallVec<[u8; 6]>,
+    syl_lens: SylLens,
 }
 
 /// Bound `cursors` to `cap` without alphabetical `node_idx` starvation across initials.
@@ -94,6 +135,8 @@ fn cap_syl_cursors(
     dicts: &[&NdictView],
     cap: usize,
     drop_leaves: bool,
+    ranked_buf: &mut Vec<(i16, u16, u8, u32, u32, usize)>,
+    keep_buf: &mut Vec<bool>,
 ) {
     if drop_leaves {
         cursors.retain(|c| dicts[c.dict_idx as usize].syl_child_count(c.node_idx) > 0);
@@ -114,12 +157,14 @@ fn cap_syl_cursors(
     };
 
     // Group by `(penalty_q1000 desc, start asc, first_initial asc, priority desc)` to assign fair round-robin ranks
-    let mut ranked: Vec<(i16, u16, u8, u32, u32, usize)> = cursors
-        .iter()
-        .enumerate()
-        .map(|(idx, c)| (c.penalty_q1000, c.start, c.first_initial, 0u32, priority(c), idx))
-        .collect();
-    ranked.sort_unstable_by(|a, b| {
+    ranked_buf.clear();
+    ranked_buf.extend(
+        cursors
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| (c.penalty_q1000, c.start, c.first_initial, 0u32, priority(c), idx)),
+    );
+    ranked_buf.sort_unstable_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
@@ -128,7 +173,7 @@ fn cap_syl_cursors(
 
     let mut prev_group = (i16::MIN, u16::MAX, u8::MAX);
     let mut round = 0u32;
-    for item in &mut ranked {
+    for item in ranked_buf.iter_mut() {
         let grp = (item.0, item.1, item.2);
         if grp != prev_group {
             prev_group = grp;
@@ -144,16 +189,17 @@ fn cap_syl_cursors(
             .then_with(|| a.3.cmp(&b.3))
             .then_with(|| b.4.cmp(&a.4))
     };
-    ranked.select_nth_unstable_by(cap, cmp_round);
-    ranked.truncate(cap);
+    ranked_buf.select_nth_unstable_by(cap, cmp_round);
+    ranked_buf.truncate(cap);
 
-    let mut keep = vec![false; cursors.len()];
-    for (_, _, _, _, _, idx) in ranked {
-        keep[idx] = true;
+    keep_buf.clear();
+    keep_buf.resize(cursors.len(), false);
+    for &(_, _, _, _, _, idx) in ranked_buf.iter() {
+        keep_buf[idx] = true;
     }
     let mut pos = 0usize;
     cursors.retain(|_| {
-        let k = keep[pos];
+        let k = keep_buf[pos];
         pos += 1;
         k
     });
@@ -175,6 +221,7 @@ pub struct WordEdge {
     pub end: u16,
     pub word: String,
     pub word_id: u32,
+    pub uni_prob_q1000: i32,
     pub dict_cost_q1000: i32,
     pub is_user_word: bool,
     pub syllables: SmallVec<[SyllableId; 6]>,
@@ -188,6 +235,7 @@ pub struct WordEdge {
 struct BeamNode {
     score: i32,
     lm_state: LmState,
+    prep_lm: PreparedLmState,
     prev_col: u16,
     prev_beam_idx: u16,
     edge_idx: u16,
@@ -200,6 +248,351 @@ struct Column {
     user_syl_cursors: Vec<UserSylCursor>,
     edges: Vec<WordEdge>,
     beam: Vec<BeamNode>,
+    has_stray_separator: bool,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CachedSingleChar {
+    word_off: u32,
+    word_len: u16,
+    word_id: u32,
+    base_score_q1000: i32,
+}
+
+const LM_ID_CACHE_SIZE: usize = 16_384;
+const LM_ID_CACHE_MASK: usize = LM_ID_CACHE_SIZE - 1;
+
+enum PendingSyls {
+    DictExact {
+        dict_idx: u16,
+        syl_seq_off: u32,
+    },
+    DictWithLens {
+        dict_idx: u16,
+        syl_seq_off: u32,
+        syl_lens: SylLens,
+    },
+    Inline {
+        syllables: SmallVec<[SyllableId; 6]>,
+        syl_lens: SmallVec<[u8; 6]>,
+    },
+}
+
+struct PendingEdge<'a> {
+    start: u16,
+    word: &'a str,
+    word_id: u32,
+    uni_prob_q1000: i32,
+    rank_score: i32,
+    dict_cost_q1000: i32,
+    is_user_word: bool,
+    syls: PendingSyls,
+}
+
+#[inline]
+fn resolve_entry_lm_id(
+    entry_lm_id: u32,
+    dict_matches_lm: bool,
+    dict_tag: u64,
+    word_off: u32,
+    word: &str,
+    lm: &NlmView,
+    cache: &mut Vec<(u64, u32)>,
+) -> u32 {
+    if dict_matches_lm && entry_lm_id != u32::MAX {
+        return entry_lm_id;
+    }
+    if cache.is_empty() {
+        cache.resize(LM_ID_CACHE_SIZE, (0, 0));
+    }
+    let h = dict_tag ^ (word_off as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+    let key = h | 1;
+    let slot = ((h >> 50) as usize) & LM_ID_CACHE_MASK;
+    let (ck, cv) = cache[slot];
+    if ck == key {
+        return cv;
+    }
+    let wid = lm.word_id_or_unk(word);
+    cache[slot] = (key, wid);
+    wid
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn push_pending_edge<'a>(
+    start: u16,
+    word: &'a str,
+    word_id: u32,
+    dict_cost_q1000: i32,
+    is_user_word: bool,
+    syls: PendingSyls,
+    unk_id: u32,
+    lm: &NlmView,
+    pending_edges: &mut Vec<PendingEdge<'a>>,
+    pending_by_id: &mut FxHashMap<u64, usize>,
+    pending_oov: &mut FxHashMap<(u16, &'a str), usize>,
+) {
+    if word_id != unk_id {
+        let key = ((start as u64) << 32) | (word_id as u64);
+        if let Some(&idx) = pending_by_id.get(&key) {
+            let existing = &mut pending_edges[idx];
+            if dict_cost_q1000 > existing.dict_cost_q1000 {
+                existing.rank_score = existing.uni_prob_q1000 + dict_cost_q1000;
+                existing.dict_cost_q1000 = dict_cost_q1000;
+                existing.is_user_word = is_user_word;
+                existing.syls = syls;
+            }
+            return;
+        }
+        let uni = lm.unigram_score(word_id);
+        let idx = pending_edges.len();
+        pending_edges.push(PendingEdge {
+            start,
+            word,
+            word_id,
+            uni_prob_q1000: uni,
+            rank_score: uni + dict_cost_q1000,
+            dict_cost_q1000,
+            is_user_word,
+            syls,
+        });
+        pending_by_id.insert(key, idx);
+    } else {
+        if let Some(&idx) = pending_oov.get(&(start, word)) {
+            let existing = &mut pending_edges[idx];
+            if dict_cost_q1000 > existing.dict_cost_q1000 {
+                existing.rank_score = existing.uni_prob_q1000 + dict_cost_q1000;
+                existing.dict_cost_q1000 = dict_cost_q1000;
+                existing.is_user_word = is_user_word;
+                existing.syls = syls;
+            }
+            return;
+        }
+        let uni = lm.unigram_score(word_id);
+        let idx = pending_edges.len();
+        pending_edges.push(PendingEdge {
+            start,
+            word,
+            word_id,
+            uni_prob_q1000: uni,
+            rank_score: uni + dict_cost_q1000,
+            dict_cost_q1000,
+            is_user_word,
+            syls,
+        });
+        pending_oov.insert((start, word), idx);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_syl_cursor_postings<'a>(
+    mode: DecoderMode,
+    t9_exact_already_emitted: bool,
+    cursors: &[SylCursor],
+    dicts: &[&'a NdictView],
+    dict_matches_lm: &[bool],
+    dict_tags: &[u64],
+    cfg: &DecodeConfig,
+    unk_id: u32,
+    lm: &NlmView,
+    lm_id_cache: &mut Vec<(u64, u32)>,
+    pending_edges: &mut Vec<PendingEdge<'a>>,
+    pending_by_id: &mut FxHashMap<u64, usize>,
+    pending_oov: &mut FxHashMap<(u16, &'a str), usize>,
+) {
+    let is_t9_mode = mode == DecoderMode::T9;
+    for &sc in cursors {
+        if t9_exact_already_emitted && sc.penalty_q1000 == 0 {
+            continue;
+        }
+        let di = sc.dict_idx as usize;
+        let dict = dicts[di];
+        let d_matches = dict_matches_lm[di];
+        let d_tag = dict_tags[di];
+        let mut emitted = 0usize;
+        let limit = if sc.penalty_q1000 < -500 {
+            if dict.is_lm_presorted() {
+                if is_t9_mode { 2 } else { 4 }
+            } else {
+                12
+            }
+        } else if dict.is_lm_presorted() {
+            cfg.frame_size
+        } else {
+            256
+        };
+        let k = sc.syl_lens.len();
+        let all_single_byte = k >= 2 && sc.syl_lens.as_slice().iter().all(|&l| l == 1);
+        let effective_pen: i32 = if sc.start == 0 && all_single_byte && k <= 4 {
+            if is_t9_mode && sc.penalty_q1000 == -750 * (k as i16) {
+                match k {
+                    2 => -900,
+                    3 => -1050,
+                    4 => -1100,
+                    _ => sc.penalty_q1000 as i32,
+                }
+            } else if mode == DecoderMode::Qwerty && sc.penalty_q1000 <= -1000 * (k as i16) {
+                let base = match k {
+                    2 => -1800,
+                    3 => -2400,
+                    4 => -2900,
+                    _ => sc.penalty_q1000 as i32,
+                };
+                let extra_rf = (sc.penalty_q1000 as i32) - (-1000 * (k as i32));
+                base + extra_rf
+            } else {
+                sc.penalty_q1000 as i32
+            }
+        } else {
+            sc.penalty_q1000 as i32
+        };
+
+        dict.for_each_syl_posting(sc.node_idx, |entry| {
+            let wid = resolve_entry_lm_id(
+                entry.lm_word_id,
+                d_matches,
+                d_tag,
+                entry.word_off,
+                entry.word,
+                lm,
+                lm_id_cache,
+            );
+            push_pending_edge(
+                sc.start,
+                entry.word,
+                wid,
+                entry.cost_q1000 as i32 + effective_pen,
+                false,
+                PendingSyls::DictWithLens {
+                    dict_idx: sc.dict_idx,
+                    syl_seq_off: entry.syl_seq_off,
+                    syl_lens: sc.syl_lens,
+                },
+                unk_id,
+                lm,
+                pending_edges,
+                pending_by_id,
+                pending_oov,
+            );
+            emitted += 1;
+            emitted < limit
+        });
+    }
+}
+
+fn materialize_truncated_edges(
+    col: usize,
+    is_t9_mode: bool,
+    frame_size: usize,
+    dicts: &[&NdictView],
+    pending_edges: &[PendingEdge<'_>],
+    syl_scratch: &mut Vec<SyllableId>,
+    by_start: &mut Vec<Vec<usize>>,
+) -> (Vec<WordEdge>, SmallVec<[(u16, usize, usize); 24]>) {
+    if by_start.len() < col {
+        by_start.resize_with(col, Vec::new);
+    }
+    for v in by_start.iter_mut().take(col) {
+        v.clear();
+    }
+    for (idx, pe) in pending_edges.iter().enumerate() {
+        let st = pe.start as usize;
+        if st < col {
+            by_start[st].push(idx);
+        }
+    }
+
+    let mut all_edges: Vec<WordEdge> = Vec::with_capacity(pending_edges.len().min(col * frame_size));
+    let mut edge_groups: SmallVec<[(u16, usize, usize); 24]> = SmallVec::new();
+
+    for (st, idxs) in by_start.iter_mut().take(col).enumerate() {
+        if idxs.is_empty() {
+            continue;
+        }
+        let cmp_idx = |&a: &usize, &b: &usize| {
+            pending_edges[b]
+                .rank_score
+                .cmp(&pending_edges[a].rank_score)
+                .then_with(|| pending_edges[a].word.cmp(pending_edges[b].word))
+        };
+        let reserve_pure_abbrev = is_t9_mode && st == 0 && (2..=4).contains(&col);
+        if idxs.len() > frame_size {
+            if reserve_pure_abbrev {
+                idxs.sort_unstable_by(cmp_idx);
+                let mut kept: Vec<usize> = Vec::with_capacity(frame_size + 8);
+                let mut extra_pure: Vec<usize> = Vec::with_capacity(8);
+                for (pos, &idx) in idxs.iter().enumerate() {
+                    if pos < frame_size {
+                        kept.push(idx);
+                    } else if extra_pure.len() < 8 {
+                        let is_pure = match &pending_edges[idx].syls {
+                            PendingSyls::DictWithLens { syl_lens, .. } => {
+                                syl_lens.len() == col && syl_lens.as_slice().iter().all(|&l| l == 1)
+                            }
+                            PendingSyls::Inline { syl_lens, .. } => {
+                                syl_lens.len() == col && syl_lens.iter().all(|&l| l == 1)
+                            }
+                            PendingSyls::DictExact { dict_idx, syl_seq_off } => {
+                                dicts[*dict_idx as usize].read_syllables(*syl_seq_off, syl_scratch);
+                                syl_scratch.len() == col
+                                    && syl_scratch.iter().all(|s| s.pinyin_len() == 1)
+                            }
+                        };
+                        if is_pure {
+                            extra_pure.push(idx);
+                        }
+                    }
+                }
+                kept.extend(extra_pure);
+                *idxs = kept;
+            } else {
+                idxs.select_nth_unstable_by(frame_size, cmp_idx);
+                idxs.truncate(frame_size);
+                idxs.sort_unstable_by(cmp_idx);
+            }
+        } else {
+            idxs.sort_unstable_by(cmp_idx);
+        }
+
+        let g_start = all_edges.len();
+        for &idx in idxs.iter() {
+            let pe = &pending_edges[idx];
+            let (syllables, syl_lens) = match &pe.syls {
+                PendingSyls::DictExact { dict_idx, syl_seq_off } => {
+                    dicts[*dict_idx as usize].read_syllables(*syl_seq_off, syl_scratch);
+                    let sv: SmallVec<[SyllableId; 6]> = syl_scratch.iter().copied().collect();
+                    let sl: SmallVec<[u8; 6]> = sv.iter().map(|s| s.pinyin_len() as u8).collect();
+                    (sv, sl)
+                }
+                PendingSyls::DictWithLens {
+                    dict_idx,
+                    syl_seq_off,
+                    syl_lens,
+                } => {
+                    dicts[*dict_idx as usize].read_syllables(*syl_seq_off, syl_scratch);
+                    let sv: SmallVec<[SyllableId; 6]> = syl_scratch.iter().copied().collect();
+                    (sv, syl_lens.to_smallvec())
+                }
+                PendingSyls::Inline { syllables, syl_lens } => (syllables.clone(), syl_lens.clone()),
+            };
+            all_edges.push(WordEdge {
+                start: st as u16,
+                end: col as u16,
+                word: pe.word.to_string(),
+                word_id: pe.word_id,
+                uni_prob_q1000: pe.uni_prob_q1000,
+                dict_cost_q1000: pe.dict_cost_q1000,
+                is_user_word: pe.is_user_word,
+                syllables,
+                syl_lens,
+            });
+        }
+        let g_end = all_edges.len();
+        if g_end > g_start {
+            edge_groups.push((st as u16, g_start, g_end));
+        }
+    }
+    (all_edges, edge_groups)
 }
 
 #[derive(Clone, Debug)]
@@ -235,11 +628,26 @@ pub struct IncrementalDecoder {
     prefix_lm_state: LmState,
     prefix_prev_word: Option<String>,
     columns: Vec<Column>,
+    /// Ephemeral overlay for the last column (`input.len()`) when `graph.edges_ending_at[n]`
+    /// contains tail-only edges (`is_tail_only == true`), avoiding double-column recomputation.
+    tail_col: Option<Column>,
     graph: SegmentGraph,
     /// Cached syllable scratch buffer to avoid per-posting allocations.
     syl_scratch: Vec<SyllableId>,
-    /// Whether the last column in the previous graph contained a tail-prefix or fallback-abbrev edge.
-    last_col_had_tail_edge: bool,
+    /// Reusable scratch maps/buffers across `compute_column` calls.
+    pending_by_id: FxHashMap<u64, usize>,
+    viterbi_scratch: FxHashMap<(LmState, u64), BeamNode>,
+    viterbi_scores_scratch: Vec<i32>,
+    cap_ranked_scratch: Vec<(i16, u16, u8, u32, u32, usize)>,
+    cap_keep_scratch: Vec<bool>,
+    by_start_scratch: Vec<Vec<usize>>,
+    /// Direct-mapped `(dict_tag, word_off) -> lm_word_id` fallback cache for legacy `NDICT001` dicts.
+    lm_id_cache: Vec<(u64, u32)>,
+    cached_lm_crc32: u32,
+    cached_lm_vocab: u32,
+    col0_prepared_lm: (u32, u32, LmState),
+    /// Per-`(dict_crc32, dict_entry_count, SyllableId)` cache of single-syllable character postings.
+    single_syl_cache: FxHashMap<(u32, u32, u16), Vec<CachedSingleChar>>,
 }
 
 impl IncrementalDecoder {
@@ -248,6 +656,7 @@ impl IncrementalDecoder {
         col0.beam.push(BeamNode {
             score: 0,
             lm_state: bos_state,
+            prep_lm: PreparedLmState::EMPTY,
             prev_col: 0,
             prev_beam_idx: 0,
             edge_idx: u16::MAX,
@@ -260,9 +669,84 @@ impl IncrementalDecoder {
             prefix_lm_state: bos_state,
             prefix_prev_word: None,
             columns: vec![col0],
+            tail_col: None,
             graph: SegmentGraph::default(),
             syl_scratch: Vec::with_capacity(8),
-            last_col_had_tail_edge: false,
+            pending_by_id: FxHashMap::default(),
+            viterbi_scratch: FxHashMap::default(),
+            viterbi_scores_scratch: Vec::with_capacity(64),
+            cap_ranked_scratch: Vec::new(),
+            cap_keep_scratch: Vec::new(),
+            by_start_scratch: Vec::new(),
+            lm_id_cache: Vec::new(),
+            cached_lm_crc32: 0,
+            cached_lm_vocab: 0,
+            col0_prepared_lm: (0, 0, LmState::EMPTY),
+            single_syl_cache: FxHashMap::default(),
+        }
+    }
+
+    #[inline]
+    pub fn has_tail_col(&self) -> bool {
+        self.tail_col.is_some()
+    }
+
+    /// Fast O(edges_from_0) 64-bit signature of column `col`'s edges starting at 0, used for exact
+    /// short-prefix cache coherency across tail overlays, locks, and T9 abbrev flips.
+    pub fn col_from0_sig(&self, col: usize) -> u64 {
+        if col == 0 || col > self.input.len() || col >= self.columns.len() {
+            return 0;
+        }
+        let mut h = 0xcbf29ce484222325u64;
+        let mut cnt = 0u64;
+        for e in &self.view_col(col).edges {
+            if e.start == 0 {
+                h ^= ((e.word_id as u64) << 32) ^ (e.dict_cost_q1000 as u32 as u64);
+                h = h.wrapping_mul(0x100000001b3);
+                h ^= (e.word.len() as u64) ^ ((e.is_user_word as u64) << 16);
+                h = h.wrapping_mul(0x100000001b3);
+                cnt += 1;
+            }
+        }
+        h ^ cnt.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    #[inline]
+    fn view_col(&self, col: usize) -> &Column {
+        if col == self.input.len() {
+            if let Some(ref tc) = self.tail_col {
+                return tc;
+            }
+        }
+        &self.columns[col]
+    }
+
+    #[inline]
+    fn has_tail_edges_at(&self, col: usize) -> bool {
+        self.graph
+            .edges_ending_at
+            .get(col)
+            .map(|es| es.iter().any(|e| e.is_tail_only))
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn sync_lm_caches(&mut self, lm: &NlmView) {
+        let crc = lm.header_crc32();
+        let vocab = lm.vocab_count();
+        if self.cached_lm_crc32 != crc || self.cached_lm_vocab != vocab {
+            self.cached_lm_crc32 = crc;
+            self.cached_lm_vocab = vocab;
+            if !self.lm_id_cache.is_empty() {
+                self.lm_id_cache.fill((0, 0));
+            }
+            self.single_syl_cache.clear();
+        }
+        if self.col0_prepared_lm != (crc, vocab, self.prefix_lm_state) {
+            if let Some(b0) = self.columns.first_mut().and_then(|c| c.beam.first_mut()) {
+                b0.prep_lm = lm.prepare_state(self.prefix_lm_state);
+            }
+            self.col0_prepared_lm = (crc, vocab, self.prefix_lm_state);
         }
     }
 
@@ -305,13 +789,15 @@ impl IncrementalDecoder {
         col0.beam.push(BeamNode {
             score: 0,
             lm_state: bos_state,
+            prep_lm: PreparedLmState::EMPTY,
             prev_col: 0,
             prev_beam_idx: 0,
             edge_idx: u16::MAX,
         });
         self.columns.push(col0);
+        self.tail_col = None;
         self.graph = SegmentGraph::default();
-        self.last_col_had_tail_edge = false;
+        self.col0_prepared_lm = (0, 0, LmState::EMPTY);
     }
 
     /// Rebuild all columns from scratch (used after `forget_candidate`, `fuzzy` change, or partial selection).
@@ -323,6 +809,7 @@ impl IncrementalDecoder {
         cfg: &DecodeConfig,
     ) {
         self.rebuild_graph(cfg);
+        self.tail_col = None;
         if self.input.is_empty() {
             self.columns.truncate(1);
         } else {
@@ -381,6 +868,21 @@ impl IncrementalDecoder {
         self.push_char_with_alts(ch, KeyAlts::NONE, dicts, lm, user, cfg);
     }
 
+    #[inline]
+    fn has_nonexact_lock(&self) -> bool {
+        self.locks.iter().any(|lk| {
+            lk.syllable.is_abbrev() || lk.syllable.pinyin_len() != (lk.end - lk.begin) as usize
+        })
+    }
+
+    #[inline]
+    fn uses_full_syl_trie(&self, cfg: &DecodeConfig) -> bool {
+        self.mode != DecoderMode::T9
+            || !cfg.fuzzy.is_empty()
+            || self.has_nonexact_lock()
+            || (cfg.t9_allow_abbrev && self.input.len() <= cfg.t9_max_abbr_len)
+    }
+
     /// Push one key character together with optional spatial touch-drift alternatives.
     pub fn push_char_with_alts(
         &mut self,
@@ -394,7 +896,8 @@ impl IncrementalDecoder {
         if self.input.len() >= 96 {
             return;
         }
-        let prev_had_tail = self.last_col_had_tail_edge;
+        let prev_future_unstable = self.graph.future_unstable_from;
+        let prev_use_full = self.uses_full_syl_trie(cfg);
         self.input.push(ch);
         while self.key_alts.len() < self.input.len() {
             self.key_alts.push(alts);
@@ -402,26 +905,24 @@ impl IncrementalDecoder {
         let new_len = self.input.len();
 
         self.rebuild_graph(cfg);
+        self.tail_col = None;
         match self.mode {
             DecoderMode::T9 => {
-                // Only rebuild from col 1 on the exact transition where `t9_allow_abbrev` flips ON -> OFF.
-                if cfg.t9_allow_abbrev && new_len == cfg.t9_max_abbr_len + 1 {
+                if prev_use_full != self.uses_full_syl_trie(cfg) {
                     self.rebuild_from(1, dicts, lm, user, cfg);
                 } else {
-                    let from = if prev_had_tail && new_len > 1 {
-                        new_len - 1
-                    } else {
-                        new_len
-                    };
+                    let from = new_len
+                        .min(prev_future_unstable)
+                        .min(self.graph.changed_from)
+                        .max(1);
                     self.rebuild_from(from, dicts, lm, user, cfg);
                 }
             }
             DecoderMode::Qwerty => {
-                let from = if prev_had_tail && new_len > 1 {
-                    new_len - 1
-                } else {
-                    new_len
-                };
+                let from = new_len
+                    .min(prev_future_unstable)
+                    .min(self.graph.changed_from)
+                    .max(1);
                 self.rebuild_from(from, dicts, lm, user, cfg);
             }
             DecoderMode::Shuangpin(_) => {
@@ -442,6 +943,8 @@ impl IncrementalDecoder {
         if self.input.is_empty() {
             return false;
         }
+        let prev_changed = self.graph.changed_from;
+        let prev_use_full = self.uses_full_syl_trie(cfg);
         self.input.pop();
         self.key_alts.truncate(self.input.len());
         let new_len = self.input.len();
@@ -456,34 +959,66 @@ impl IncrementalDecoder {
             }
         });
         self.rebuild_graph(cfg);
+        self.tail_col = None;
 
         if new_len == 0 {
             self.columns.truncate(1);
             return true;
         }
 
+        let use_full_flipped = prev_use_full != self.uses_full_syl_trie(cfg);
+
         if let Some(lock_b) = min_removed_lock_begin {
-            let from = (lock_b + 1).min(new_len);
+            let from = if use_full_flipped
+                || (self.mode == DecoderMode::T9
+                    && cfg.t9_allow_abbrev
+                    && new_len == cfg.t9_max_abbr_len)
+            {
+                1
+            } else {
+                (lock_b + 1)
+                    .min(prev_changed)
+                    .min(self.graph.changed_from)
+                    .min(self.graph.future_unstable_from)
+                    .min(new_len)
+                    .max(1)
+            };
             self.rebuild_from(from, dicts, lm, user, cfg);
             return true;
         }
 
         match self.mode {
             DecoderMode::T9 => {
-                // Only rebuild from col 1 on the exact transition where `t9_allow_abbrev` flips OFF -> ON.
-                if cfg.t9_allow_abbrev && new_len == cfg.t9_max_abbr_len {
+                // Rebuild from col 1 whenever `uses_full_syl_trie` flips (e.g. `t9_allow_abbrev` OFF -> ON)
+                if use_full_flipped || (cfg.t9_allow_abbrev && new_len == cfg.t9_max_abbr_len) {
                     self.rebuild_from(1, dicts, lm, user, cfg);
                 } else {
-                    self.columns.truncate(new_len + 1);
-                    if self.last_col_had_tail_edge {
-                        self.rebuild_from(new_len, dicts, lm, user, cfg);
+                    let min_u = prev_changed
+                        .min(self.graph.changed_from)
+                        .min(self.graph.future_unstable_from);
+                    if min_u <= new_len {
+                        self.rebuild_from(min_u.max(1), dicts, lm, user, cfg);
+                    } else {
+                        self.columns.truncate(new_len + 1);
+                        if self.has_tail_edges_at(new_len) {
+                            self.sync_lm_caches(lm);
+                            self.compute_tail_overlay(new_len, dicts, lm, user, cfg);
+                        }
                     }
                 }
             }
             DecoderMode::Qwerty => {
-                self.columns.truncate(new_len + 1);
-                if self.last_col_had_tail_edge {
-                    self.rebuild_from(new_len, dicts, lm, user, cfg);
+                let min_u = prev_changed
+                    .min(self.graph.changed_from)
+                    .min(self.graph.future_unstable_from);
+                if min_u <= new_len {
+                    self.rebuild_from(min_u.max(1), dicts, lm, user, cfg);
+                } else {
+                    self.columns.truncate(new_len + 1);
+                    if self.has_tail_edges_at(new_len) {
+                        self.sync_lm_caches(lm);
+                        self.compute_tail_overlay(new_len, dicts, lm, user, cfg);
+                    }
                 }
             }
             DecoderMode::Shuangpin(_) => {
@@ -494,7 +1029,8 @@ impl IncrementalDecoder {
         true
     }
 
-    /// Apply a T9 syllable lock at `[begin..end]` and recompute from `begin + 1`.
+    /// Apply a T9 syllable lock at `[begin..end]` and recompute from `begin + 1`
+    /// (or column `1` if `uses_full_syl_trie` or T9 rescue state flipped).
     pub fn add_lock(
         &mut self,
         lock: SyllableLock,
@@ -506,11 +1042,20 @@ impl IncrementalDecoder {
         if (lock.end as usize) > self.input.len() || lock.begin >= lock.end {
             return false;
         }
+        let prev_use_full = self.uses_full_syl_trie(cfg);
+        let prev_changed = self.graph.changed_from;
         self.locks.retain(|l| l.end <= lock.begin || l.begin >= lock.end);
         self.locks.push(lock);
         self.locks.sort_by_key(|l| l.begin);
         self.rebuild_graph(cfg);
-        let start_col = (lock.begin as usize) + 1;
+        let start_col = if prev_use_full != self.uses_full_syl_trie(cfg) {
+            1
+        } else {
+            ((lock.begin as usize) + 1)
+                .min(prev_changed)
+                .min(self.graph.changed_from)
+                .max(1)
+        };
         self.columns.truncate(start_col);
         self.rebuild_from(start_col, dicts, lm, user, cfg);
         true
@@ -523,11 +1068,20 @@ impl IncrementalDecoder {
         user: &UserStore,
         cfg: &DecodeConfig,
     ) -> bool {
+        let prev_use_full = self.uses_full_syl_trie(cfg);
+        let prev_changed = self.graph.changed_from;
         let Some(removed) = self.locks.pop() else {
             return false;
         };
         self.rebuild_graph(cfg);
-        let start_col = (removed.begin as usize) + 1;
+        let start_col = if prev_use_full != self.uses_full_syl_trie(cfg) {
+            1
+        } else {
+            ((removed.begin as usize) + 1)
+                .min(prev_changed)
+                .min(self.graph.changed_from)
+                .max(1)
+        };
         self.columns.truncate(start_col);
         self.rebuild_from(start_col, dicts, lm, user, cfg);
         true
@@ -546,18 +1100,6 @@ impl IncrementalDecoder {
             DecoderMode::Qwerty => build_qwerty_graph_with_alts(&self.input, &self.key_alts, cfg.fuzzy),
             DecoderMode::Shuangpin(scheme) => build_shuangpin_graph(&self.input, scheme, cfg.fuzzy),
         };
-        let n = self.input.len();
-        self.last_col_had_tail_edge = if n == 0 {
-            false
-        } else {
-            self.graph.edges_ending_at[n].iter().any(|e| {
-                // Tail incomplete-syllable prefix (`end - begin >= 2` with Abbrev kind)
-                // or T9 fallback rescue abbrev when `n > t9_max_abbr_len`
-                e.kind == SegEdgeKind::Abbrev
-                    && ((e.end - e.begin) >= 2
-                        || (self.mode == DecoderMode::T9 && n > cfg.t9_max_abbr_len))
-            })
-        };
     }
 
     fn rebuild_from(
@@ -568,15 +1110,20 @@ impl IncrementalDecoder {
         user: &UserStore,
         cfg: &DecodeConfig,
     ) {
+        self.sync_lm_caches(lm);
+        self.tail_col = None;
         let n = self.input.len();
         self.columns.truncate(from_col);
         self.columns.resize_with(n + 1, Column::default);
         for col in from_col..=n {
             self.compute_column(col, dicts, lm, user, cfg);
         }
+        if n > 0 && self.has_tail_edges_at(n) {
+            self.compute_tail_overlay(n, dicts, lm, user, cfg);
+        }
     }
 
-    /// Compute word spans, active trie cursors, and Viterbi beam states ending at `col` (`1..=n`).
+    /// Compute permanent (non-tail) word spans, active trie cursors, and Viterbi beam states at `col` (`1..=n`).
     fn compute_column(
         &mut self,
         col: usize,
@@ -588,16 +1135,6 @@ impl IncrementalDecoder {
         let mut next_t9_cursors: Vec<T9Cursor> = Vec::new();
         let mut next_syl_cursors: Vec<SylCursor> = Vec::new();
         let mut next_user_syl_cursors: Vec<UserSylCursor> = Vec::new();
-        // Per `(start, word)` O(1) deduplication keeping best score
-        struct PendingEdge {
-            rank_score: i32,
-            word_id: u32,
-            dict_cost_q1000: i32,
-            is_user_word: bool,
-            syllables: SmallVec<[SyllableId; 6]>,
-            syl_lens: SmallVec<[u8; 6]>,
-        }
-        let mut frame_buckets: FxHashMap<u16, FxHashMap<String, PendingEdge>> = FxHashMap::default();
 
         let bytes = self.input.as_bytes();
         let last_b = bytes[col - 1];
@@ -613,6 +1150,7 @@ impl IncrementalDecoder {
                 col_data.beam.push(BeamNode {
                     score: bn.score,
                     lm_state: bn.lm_state,
+                    prep_lm: bn.prep_lm,
                     prev_col: (col - 1) as u16,
                     prev_beam_idx: bi as u16,
                     edge_idx: u16::MAX,
@@ -622,14 +1160,43 @@ impl IncrementalDecoder {
             return;
         }
 
-        let locks = &self.locks;
         let is_t9_mode = self.mode == DecoderMode::T9;
+        let lm_crc = lm.header_crc32();
+        let lm_vocab = lm.vocab_count();
+        let unk_id = lm.unk_id();
+        let mut dict_matches_lm: SmallVec<[bool; 8]> = SmallVec::with_capacity(dicts.len());
+        let mut dict_tags: SmallVec<[u64; 8]> = SmallVec::with_capacity(dicts.len());
+        for d in dicts {
+            dict_matches_lm.push(d.matches_lm(lm_crc, lm_vocab));
+            let tag = ((d.header_crc32() as u64) << 32) ^ (d.entry_count() as u64);
+            dict_tags.push(tag.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+
+        // Precompute last separator position strictly before `col` for O(1) inline-separator check
+        let mut last_sep_plus1 = 0usize;
+        for idx in (0..col).rev() {
+            let b = bytes[idx];
+            if b == b'\'' || (is_t9_mode && b == b'1') {
+                last_sep_plus1 = idx + 1;
+                break;
+            }
+        }
+
+        // Move reusable scratch buffers out to satisfy disjoint borrows with zero allocation
+        let mut pending_by_id = std::mem::take(&mut self.pending_by_id);
+        pending_by_id.clear();
+        let mut lm_id_cache = std::mem::take(&mut self.lm_id_cache);
+        let mut syl_scratch = std::mem::take(&mut self.syl_scratch);
+        let mut cap_ranked = std::mem::take(&mut self.cap_ranked_scratch);
+        let mut cap_keep = std::mem::take(&mut self.cap_keep_scratch);
+        let mut by_start_scratch = std::mem::take(&mut self.by_start_scratch);
+
+        let mut pending_edges: Vec<PendingEdge<'_>> = Vec::with_capacity(256);
+        let mut pending_oov: FxHashMap<(u16, &str), usize> = FxHashMap::default();
+
+        let locks = &self.locks;
         let check_locks = |start: usize, end: usize, syls: &[SyllableId]| -> bool {
-            // Ensure any inline separator (`'` or T9 `1`) inside `[start..end]` falls strictly
-            // on a syllable boundary rather than inside a single syllable (e.g. `94126` must match `xi'an`, not `xiao`).
-            let has_sep = bytes[start..end]
-                .iter()
-                .any(|&b| b == b'\'' || (is_t9_mode && b == b'1'));
+            let has_sep = start < last_sep_plus1;
             if has_sep {
                 let mut pos = start;
                 for &s in syls {
@@ -640,7 +1207,6 @@ impl IncrementalDecoder {
                     if pos + slen > end {
                         return false;
                     }
-                    // No separator may appear inside a single syllable's span
                     if bytes[pos..pos + slen]
                         .iter()
                         .any(|&b| b == b'\'' || (is_t9_mode && b == b'1'))
@@ -665,11 +1231,9 @@ impl IncrementalDecoder {
                 if le <= start || lb >= end {
                     continue;
                 }
-                // Any word overlapping a locked syllable must align with lock boundary and match syllable!
                 if start > lb || end < le {
                     return false;
                 }
-                // Verify the syllable at byte offset `lb` matches `lk.syllable` (skipping inline separators)
                 let mut cursor_pos = start;
                 let mut matched = false;
                 for &s in syls {
@@ -700,42 +1264,9 @@ impl IncrementalDecoder {
             true
         };
 
-        let mut push_candidate = |start: u16,
-                                  word: &str,
-                                  dict_cost_q1000: i32,
-                                  is_user_word: bool,
-                                  syls: SmallVec<[SyllableId; 6]>,
-                                  syl_lens: SmallVec<[u8; 6]>| {
-            let bucket = frame_buckets.entry(start).or_default();
-            if let Some(existing) = bucket.get_mut(word) {
-                if dict_cost_q1000 > existing.dict_cost_q1000 {
-                    let uni = lm.unigram_score(existing.word_id);
-                    existing.rank_score = uni + dict_cost_q1000;
-                    existing.dict_cost_q1000 = dict_cost_q1000;
-                    existing.syllables = syls;
-                    existing.syl_lens = syl_lens;
-                }
-            } else {
-                let word_id = lm.word_id_or_unk(word);
-                let uni = lm.unigram_score(word_id);
-                let rank_score = uni + dict_cost_q1000;
-                bucket.insert(
-                    word.to_string(),
-                    PendingEdge {
-                        rank_score,
-                        word_id,
-                        dict_cost_q1000,
-                        is_user_word,
-                        syllables: syls,
-                        syl_lens,
-                    },
-                );
-            }
-        };
-
         // 1. Fast T9 O(1) popcount digit-trie stepping (handles all exact full-syllable T9 multi-char & single-char words,
         //    plus strict seam-only 1-digit drift recovery when `last_alts` is non-empty!)
-        if self.mode == DecoderMode::T9 && cfg.fuzzy.is_empty() && (b'2'..=b'9').contains(&last_b) {
+        if is_t9_mode && cfg.fuzzy.is_empty() && (b'2'..=b'9').contains(&last_b) {
             let last_alts = self.key_alts.get(col - 1).copied().unwrap_or(KeyAlts::NONE);
             let mut push_t9_cursor = |cand: T9Cursor| {
                 if cand.drifted_count > 0 {
@@ -752,7 +1283,6 @@ impl IncrementalDecoder {
                 }
                 next_t9_cursors.push(cand);
             };
-            // Advance existing cursors from col - 1
             let prev_t9 = &self.columns[col - 1].t9_cursors;
             for &c in prev_t9 {
                 let dict = dicts[c.dict_idx as usize];
@@ -781,10 +1311,8 @@ impl IncrementalDecoder {
                     }
                 }
             }
-            // Spawn fresh root cursors at `col - 1` if `col - 1` is reachable by beam
             if !self.columns[col - 1].beam.is_empty() {
                 let start_pos = (col - 1) as u16;
-                // Don't start strictly inside a locked span
                 let inside_lock = locks
                     .iter()
                     .any(|lk| start_pos > lk.begin && start_pos < lk.end);
@@ -819,13 +1347,14 @@ impl IncrementalDecoder {
             }
 
             // Emit postings from active T9 cursors ending at `col`.
-            // Guard drifted cursors strictly to multi-syllable spans (`col - start >= 4` digits) so short
-            // 1–3 digit words/single chars are never polluted by adjacent T9 keys.
             for &c in &next_t9_cursors {
                 if c.drifted_count > 0 && col.saturating_sub(c.start as usize) < 4 {
                     continue;
                 }
-                let dict = dicts[c.dict_idx as usize];
+                let di = c.dict_idx as usize;
+                let dict = dicts[di];
+                let d_matches = dict_matches_lm[di];
+                let d_tag = dict_tags[di];
                 let mut emitted = 0usize;
                 let max_per_cursor = if dict.is_lm_presorted() {
                     cfg.frame_size
@@ -833,25 +1362,40 @@ impl IncrementalDecoder {
                     256
                 };
                 let spatial_pen = c.spatial_pen_q1000 as i32;
+                let need_check = !locks.is_empty() || (c.start as usize) < last_sep_plus1;
                 dict.for_each_t9_posting(c.node_idx, |entry| {
-                    dict.read_syllables(entry.syl_seq_off, &mut self.syl_scratch);
-                    if check_locks(c.start as usize, col, &self.syl_scratch) {
-                        let syls: SmallVec<[SyllableId; 6]> =
-                            self.syl_scratch.iter().copied().collect();
-                        let lens: SmallVec<[u8; 6]> = syls
-                            .iter()
-                            .map(|s| s.pinyin_len() as u8)
-                            .collect();
-                        push_candidate(
-                            c.start,
-                            entry.word,
-                            entry.cost_q1000 as i32 + spatial_pen,
-                            false,
-                            syls,
-                            lens,
-                        );
-                        emitted += 1;
+                    if need_check {
+                        dict.read_syllables(entry.syl_seq_off, &mut syl_scratch);
+                        if !check_locks(c.start as usize, col, &syl_scratch) {
+                            return emitted < max_per_cursor;
+                        }
                     }
+                    let wid = resolve_entry_lm_id(
+                        entry.lm_word_id,
+                        d_matches,
+                        d_tag,
+                        entry.word_off,
+                        entry.word,
+                        lm,
+                        &mut lm_id_cache,
+                    );
+                    push_pending_edge(
+                        c.start,
+                        entry.word,
+                        wid,
+                        entry.cost_q1000 as i32 + spatial_pen,
+                        false,
+                        PendingSyls::DictExact {
+                            dict_idx: c.dict_idx,
+                            syl_seq_off: entry.syl_seq_off,
+                        },
+                        unk_id,
+                        lm,
+                        &mut pending_edges,
+                        &mut pending_by_id,
+                        &mut pending_oov,
+                    );
+                    emitted += 1;
                     emitted < max_per_cursor
                 });
             }
@@ -880,31 +1424,41 @@ impl IncrementalDecoder {
                     for (syls, word) in user.lookup_user_t9(&stripped) {
                         if check_locks(start, col, syls) {
                             let sv: SmallVec<[SyllableId; 6]> = syls.iter().copied().collect();
-                            let lens: SmallVec<[u8; 6]> = sv
-                                .iter()
-                                .map(|s| s.pinyin_len() as u8)
-                                .collect();
-                            push_candidate(start as u16, word, 0, true, sv, lens);
+                            let lens: SmallVec<[u8; 6]> =
+                                sv.iter().map(|s| s.pinyin_len() as u8).collect();
+                            let wid = lm.word_id_or_unk(word);
+                            push_pending_edge(
+                                start as u16,
+                                word.as_str(),
+                                wid,
+                                0,
+                                true,
+                                PendingSyls::Inline {
+                                    syllables: sv,
+                                    syl_lens: lens,
+                                },
+                                unk_id,
+                                lm,
+                                &mut pending_edges,
+                                &mut pending_by_id,
+                                &mut pending_oov,
+                            );
                         }
                     }
                 }
             }
         }
 
-        // 2. Syllable CSR Trie stepping:
-        //    - Always used for QWERTY & Shuangpin & fuzzy T9
-        //    - Also used in T9 when short abbrev/mixed full+abbrev matching is active or a non-exact/abbrev lock exists
-        let has_nonexact_lock = self.locks.iter().any(|lk| {
-            lk.syllable.is_abbrev() || lk.syllable.pinyin_len() != (lk.end - lk.begin) as usize
-        });
-        let use_syl_trie_full = self.mode != DecoderMode::T9
-            || !cfg.fuzzy.is_empty()
-            || has_nonexact_lock
-            || (cfg.t9_allow_abbrev && self.input.len() <= cfg.t9_max_abbr_len);
+        // 2. Syllable CSR Trie stepping (permanent `!seg_edge.is_tail_only` edges only!):
+        let has_nonexact_lock = self.has_nonexact_lock();
+        let use_syl_trie_full = self.uses_full_syl_trie(cfg);
         let edges_here = &self.graph.edges_ending_at[col];
         let mut has_stray_separator = false;
 
         for seg_edge in edges_here {
+            if seg_edge.is_tail_only {
+                continue;
+            }
             if seg_edge.kind == SegEdgeKind::Separator {
                 if seg_edge.begin as usize == col - 1 {
                     has_stray_separator = true;
@@ -919,21 +1473,17 @@ impl IncrementalDecoder {
                 continue;
             }
 
-            // Step existing syllable cursors from `begin` -> `col`
-            let prev_syls = self.columns[begin].syl_cursors.clone();
-            let prev_user_syls = if user.has_user_words() {
-                self.columns[begin].user_syl_cursors.clone()
-            } else {
-                Vec::new()
-            };
+            // Borrow directly — zero cloning of `syl_cursors` or `user_syl_cursors`!
+            let prev_syls = &self.columns[begin].syl_cursors;
+            let prev_user_syls = &self.columns[begin].user_syl_cursors;
+            let has_user_words = user.has_user_words();
             let edge_span_len = (col - begin) as u8;
             for &(syl, edge_pen) in &seg_edge.syllables {
-                // a) Extend multi-syllable cursors (iterate all matching finals; no 16-child truncation!)
-                for sc in &prev_syls {
+                // a) Extend multi-syllable cursors
+                for &sc in prev_syls {
                     let dict = dicts[sc.dict_idx as usize];
                     let total_pen = sc.penalty_q1000.saturating_add(edge_pen);
                     if syl.is_abbrev() {
-                        // In T9, bound deep multi-abbrev fan-out on non-prefix interior spans
                         if is_t9_mode && sc.start > 0 && (sc.syl_lens.len() >= 2 || sc.penalty_q1000 <= -750) {
                             continue;
                         }
@@ -941,7 +1491,7 @@ impl IncrementalDecoder {
                             continue;
                         }
                         dict.step_initial(sc.node_idx, syl.initial() as u8, |nid, _| {
-                            let mut lens = sc.syl_lens.clone();
+                            let mut lens = sc.syl_lens;
                             lens.push(edge_span_len);
                             next_syl_cursors.push(SylCursor {
                                 start: sc.start,
@@ -953,7 +1503,7 @@ impl IncrementalDecoder {
                             });
                         });
                     } else if let Some(nid) = dict.step_syllable(sc.node_idx, syl) {
-                        let mut lens = sc.syl_lens.clone();
+                        let mut lens = sc.syl_lens;
                         lens.push(edge_span_len);
                         next_syl_cursors.push(SylCursor {
                             start: sc.start,
@@ -966,39 +1516,37 @@ impl IncrementalDecoder {
                     }
                 }
 
-                // b) Start new root cursors at `begin` (iterate all matching finals; no 16-child truncation!)
+                // b) Start new root cursors at `begin`
                 let root_initial = syl.initial() as u8;
+                let mut root_lens = SylLens::new();
+                root_lens.push(edge_span_len);
                 for (di, dict) in dicts.iter().enumerate() {
                     if syl.is_abbrev() {
                         dict.step_initial(0, root_initial, |nid, _| {
-                            let mut lens = SmallVec::new();
-                            lens.push(edge_span_len);
                             next_syl_cursors.push(SylCursor {
                                 start: seg_edge.begin,
                                 dict_idx: di as u16,
                                 node_idx: nid,
                                 penalty_q1000: edge_pen,
                                 first_initial: root_initial,
-                                syl_lens: lens,
+                                syl_lens: root_lens,
                             });
                         });
                     } else if let Some(nid) = dict.step_syllable(0, syl) {
-                        let mut lens = SmallVec::new();
-                        lens.push(edge_span_len);
                         next_syl_cursors.push(SylCursor {
                             start: seg_edge.begin,
                             dict_idx: di as u16,
                             node_idx: nid,
                             penalty_q1000: edge_pen,
                             first_initial: root_initial,
-                            syl_lens: lens,
+                            syl_lens: root_lens,
                         });
                     }
                 }
 
-                // c) Single- and multi-syllable UserDict words across all modes (QWERTY, Shuangpin, fuzzy-T9)
-                if !syl.is_abbrev() && user.has_user_words() {
-                    for usc in &prev_user_syls {
+                // c) Single- and multi-syllable UserDict words across all modes
+                if !syl.is_abbrev() && has_user_words {
+                    for usc in prev_user_syls {
                         if usc.syls.len() < 6 {
                             let mut extended = usc.syls.clone();
                             extended.push(syl);
@@ -1007,13 +1555,22 @@ impl IncrementalDecoder {
                                 let mut ext_lens = usc.syl_lens.clone();
                                 ext_lens.push(edge_span_len);
                                 for w in user.lookup_user_syllables(&extended) {
-                                    push_candidate(
+                                    let wid = lm.word_id_or_unk(w);
+                                    push_pending_edge(
                                         usc.start,
-                                        w,
+                                        w.as_str(),
+                                        wid,
                                         total_pen as i32,
                                         true,
-                                        extended.clone(),
-                                        ext_lens.clone(),
+                                        PendingSyls::Inline {
+                                            syllables: extended.clone(),
+                                            syl_lens: ext_lens.clone(),
+                                        },
+                                        unk_id,
+                                        lm,
+                                        &mut pending_edges,
+                                        &mut pending_by_id,
+                                        &mut pending_oov,
                                     );
                                 }
                                 next_user_syl_cursors.push(UserSylCursor {
@@ -1032,7 +1589,23 @@ impl IncrementalDecoder {
                         let mut sl: SmallVec<[u8; 6]> = SmallVec::new();
                         sl.push(edge_span_len);
                         for w in user.lookup_user_syllables(&single) {
-                            push_candidate(seg_edge.begin, w, edge_pen as i32, true, sv.clone(), sl.clone());
+                            let wid = lm.word_id_or_unk(w);
+                            push_pending_edge(
+                                seg_edge.begin,
+                                w.as_str(),
+                                wid,
+                                edge_pen as i32,
+                                true,
+                                PendingSyls::Inline {
+                                    syllables: sv.clone(),
+                                    syl_lens: sl.clone(),
+                                },
+                                unk_id,
+                                lm,
+                                &mut pending_edges,
+                                &mut pending_by_id,
+                                &mut pending_oov,
+                            );
                         }
                         next_user_syl_cursors.push(UserSylCursor {
                             start: seg_edge.begin,
@@ -1045,8 +1618,7 @@ impl IncrementalDecoder {
             }
         }
 
-        // Deduplicate `(start, dict_idx, node_idx)` keeping best penalty so identical trie nodes
-        // are never emitted or stepped multiple times.
+        // Deduplicate `(start, dict_idx, node_idx)` keeping best penalty
         if next_syl_cursors.len() > 1 {
             next_syl_cursors.sort_unstable_by(|a, b| {
                 a.start
@@ -1060,217 +1632,639 @@ impl IncrementalDecoder {
             });
         }
 
-        // For deeper T9 columns (col >= 4), cap cursors fairly across initials before posting emission
-        // to guarantee low P99 without starving higher letters (`h`, `s`, `z`).
-        // For col <= 3 (e.g. `75`, `94`, `644`, `444`), emit postings BEFORE capping so all equal-penalty
-        // abbrev cursors compete fairly by LM unigram score.
         if is_t9_mode && col >= 4 && next_syl_cursors.len() > 1024 {
-            cap_syl_cursors(&mut next_syl_cursors, dicts, 1024, false);
+            cap_syl_cursors(
+                &mut next_syl_cursors,
+                dicts,
+                1024,
+                false,
+                &mut cap_ranked,
+                &mut cap_keep,
+            );
         }
 
         let t9_exact_already_emitted = is_t9_mode && cfg.fuzzy.is_empty() && !has_nonexact_lock;
-        for sc in &next_syl_cursors {
-            // Exact T9 full-syllable words (penalty == 0) were already emitted by Step 1's O(1) T9 digit trie.
-            if t9_exact_already_emitted && sc.penalty_q1000 == 0 {
+        emit_syl_cursor_postings(
+            self.mode,
+            t9_exact_already_emitted,
+            &next_syl_cursors,
+            dicts,
+            &dict_matches_lm,
+            &dict_tags,
+            cfg,
+            unk_id,
+            lm,
+            &mut lm_id_cache,
+            &mut pending_edges,
+            &mut pending_by_id,
+            &mut pending_oov,
+        );
+
+        let carry_cap = if is_t9_mode && col <= 2 { 4096 } else { 512 };
+        cap_syl_cursors(
+            &mut next_syl_cursors,
+            dicts,
+            carry_cap,
+            true,
+            &mut cap_ranked,
+            &mut cap_keep,
+        );
+
+        // 3. Truncate each `(start -> col)` frame and materialize only the surviving <= frame_size edges
+        let (all_edges, edge_groups) = materialize_truncated_edges(
+            col,
+            is_t9_mode,
+            cfg.frame_size,
+            dicts,
+            &pending_edges,
+            &mut syl_scratch,
+            &mut by_start_scratch,
+        );
+
+        // Restore scratch buffers before running Viterbi
+        self.pending_by_id = pending_by_id;
+        self.lm_id_cache = lm_id_cache;
+        self.syl_scratch = syl_scratch;
+        self.cap_ranked_scratch = cap_ranked;
+        self.cap_keep_scratch = cap_keep;
+        self.by_start_scratch = by_start_scratch;
+
+        // 4. Forward Viterbi Beam Search into column `col` (preparing LM states for next columns)
+        let beam = self.run_viterbi_beam(
+            col,
+            &all_edges,
+            &edge_groups,
+            has_stray_separator,
+            false,
+            lm,
+            user,
+            cfg,
+            true,
+        );
+
+        self.columns[col] = Column {
+            t9_cursors: next_t9_cursors,
+            syl_cursors: next_syl_cursors,
+            user_syl_cursors: next_user_syl_cursors,
+            edges: all_edges,
+            beam,
+            has_stray_separator,
+        };
+    }
+
+    /// Compute lightweight ephemeral tail overlay at the final column `col == input.len()`
+    /// incrementally: seeds Viterbi directly from `self.columns[col].beam` and evaluates ONLY the
+    /// newly added/improved tail edges (`is_tail_only == true`), avoiding any redundant work on
+    /// permanent edges.
+    fn compute_tail_overlay(
+        &mut self,
+        col: usize,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+    ) {
+        let is_t9_mode = self.mode == DecoderMode::T9;
+        let lm_crc = lm.header_crc32();
+        let lm_vocab = lm.vocab_count();
+        let unk_id = lm.unk_id();
+        let mut dict_matches_lm: SmallVec<[bool; 8]> = SmallVec::with_capacity(dicts.len());
+        let mut dict_tags: SmallVec<[u64; 8]> = SmallVec::with_capacity(dicts.len());
+        for d in dicts {
+            dict_matches_lm.push(d.matches_lm(lm_crc, lm_vocab));
+            let tag = ((d.header_crc32() as u64) << 32) ^ (d.entry_count() as u64);
+            dict_tags.push(tag.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+
+        let mut pending_by_id = std::mem::take(&mut self.pending_by_id);
+        pending_by_id.clear();
+        let mut lm_id_cache = std::mem::take(&mut self.lm_id_cache);
+        let mut syl_scratch = std::mem::take(&mut self.syl_scratch);
+        let mut cap_ranked = std::mem::take(&mut self.cap_ranked_scratch);
+        let mut cap_keep = std::mem::take(&mut self.cap_keep_scratch);
+        let mut by_start_scratch = std::mem::take(&mut self.by_start_scratch);
+
+        // Step A: Collect tail-only syllable cursors and check for tail stray separator
+        let mut tail_syl_cursors: Vec<SylCursor> = Vec::new();
+        let mut tail_user_edges: Vec<(u16, &str, u32, i32, SmallVec<[SyllableId; 6]>, SmallVec<[u8; 6]>)> =
+            Vec::new();
+        let mut tail_adds_stray_sep = false;
+        let has_user_words = user.has_user_words();
+
+        for seg_edge in &self.graph.edges_ending_at[col] {
+            if !seg_edge.is_tail_only {
                 continue;
             }
-            let dict = dicts[sc.dict_idx as usize];
-            let mut emitted = 0usize;
-            let limit = if sc.penalty_q1000 < -500 {
-                if dict.is_lm_presorted() {
-                    if is_t9_mode { 2 } else { 4 }
-                } else {
-                    12
+            if seg_edge.kind == SegEdgeKind::Separator {
+                if seg_edge.begin as usize == col - 1 && !self.columns[col].has_stray_separator {
+                    tail_adds_stray_sep = true;
                 }
-            } else if dict.is_lm_presorted() {
-                cfg.frame_size
-            } else {
-                256
-            };
-            // Sub-linear whole-word pure-abbreviation cost:
-            // Avoid crushing 2-4 char whole-word initial abbreviations (`969 -> 怎么样`, `776 -> 是什么`,
-            // `2449 -> 不好意思`, `yyds -> 永远的神`, `xswl -> 笑死我了`) with linear `-750*k` / `-1000*k`
-            // penalties against fragmented half-full/half-abbrev splits (`y+po -> 压迫`, `意义+第三`).
-            let k = sc.syl_lens.len();
-            let all_single_byte = k >= 2 && sc.syl_lens.iter().all(|&l| l == 1);
-            let effective_pen: i32 = if sc.start == 0 && all_single_byte && k <= 4 {
-                if is_t9_mode && sc.penalty_q1000 == -750 * (k as i16) {
-                    match k {
-                        2 => -900,
-                        3 => -1050,
-                        4 => -1100,
-                        _ => sc.penalty_q1000 as i32,
+                continue;
+            }
+            let begin = seg_edge.begin as usize;
+            if self.columns[begin].beam.is_empty() {
+                continue;
+            }
+            let prev_syls = &self.columns[begin].syl_cursors;
+            let prev_user_syls = &self.columns[begin].user_syl_cursors;
+            let edge_span_len = (col - begin) as u8;
+            for &(syl, edge_pen) in &seg_edge.syllables {
+                for &sc in prev_syls {
+                    let dict = dicts[sc.dict_idx as usize];
+                    let total_pen = sc.penalty_q1000.saturating_add(edge_pen);
+                    if syl.is_abbrev() {
+                        if is_t9_mode && sc.start > 0 && (sc.syl_lens.len() >= 2 || sc.penalty_q1000 <= -750) {
+                            continue;
+                        }
+                        if is_t9_mode && sc.syl_lens.len() >= 4 {
+                            continue;
+                        }
+                        dict.step_initial(sc.node_idx, syl.initial() as u8, |nid, _| {
+                            let mut lens = sc.syl_lens;
+                            lens.push(edge_span_len);
+                            tail_syl_cursors.push(SylCursor {
+                                start: sc.start,
+                                dict_idx: sc.dict_idx,
+                                node_idx: nid,
+                                penalty_q1000: total_pen,
+                                first_initial: sc.first_initial,
+                                syl_lens: lens,
+                            });
+                        });
+                    } else if let Some(nid) = dict.step_syllable(sc.node_idx, syl) {
+                        let mut lens = sc.syl_lens;
+                        lens.push(edge_span_len);
+                        tail_syl_cursors.push(SylCursor {
+                            start: sc.start,
+                            dict_idx: sc.dict_idx,
+                            node_idx: nid,
+                            penalty_q1000: total_pen,
+                            first_initial: sc.first_initial,
+                            syl_lens: lens,
+                        });
                     }
-                } else if self.mode == DecoderMode::Qwerty && sc.penalty_q1000 <= -1000 * (k as i16) {
-                    // Preserve small retroflex tie-breaker (`-40` per z/c/s -> zh/ch/sh) while keeping
-                    // whole-word pure abbrevs ahead of fragmented multi-word abbrev chains.
-                    let base = match k {
-                        2 => -1800,
-                        3 => -2400,
-                        4 => -2900,
-                        _ => sc.penalty_q1000 as i32,
-                    };
-                    let extra_rf = (sc.penalty_q1000 as i32) - (-1000 * (k as i32));
-                    base + extra_rf
-                } else {
-                    sc.penalty_q1000 as i32
                 }
-            } else {
-                sc.penalty_q1000 as i32
-            };
+                let root_initial = syl.initial() as u8;
+                let mut root_lens = SylLens::new();
+                root_lens.push(edge_span_len);
+                for (di, dict) in dicts.iter().enumerate() {
+                    if syl.is_abbrev() {
+                        dict.step_initial(0, root_initial, |nid, _| {
+                            tail_syl_cursors.push(SylCursor {
+                                start: seg_edge.begin,
+                                dict_idx: di as u16,
+                                node_idx: nid,
+                                penalty_q1000: edge_pen,
+                                first_initial: root_initial,
+                                syl_lens: root_lens,
+                            });
+                        });
+                    } else if let Some(nid) = dict.step_syllable(0, syl) {
+                        tail_syl_cursors.push(SylCursor {
+                            start: seg_edge.begin,
+                            dict_idx: di as u16,
+                            node_idx: nid,
+                            penalty_q1000: edge_pen,
+                            first_initial: root_initial,
+                            syl_lens: root_lens,
+                        });
+                    }
+                }
+                if !syl.is_abbrev() && has_user_words {
+                    for usc in prev_user_syls {
+                        if usc.syls.len() < 6 {
+                            let mut extended = usc.syls.clone();
+                            extended.push(syl);
+                            if user.has_user_syllable_prefix(&extended) {
+                                let total_pen = usc.penalty_q1000.saturating_add(edge_pen);
+                                let mut ext_lens = usc.syl_lens.clone();
+                                ext_lens.push(edge_span_len);
+                                for w in user.lookup_user_syllables(&extended) {
+                                    let wid = lm.word_id_or_unk(w);
+                                    tail_user_edges.push((
+                                        usc.start,
+                                        w.as_str(),
+                                        wid,
+                                        total_pen as i32,
+                                        extended.clone(),
+                                        ext_lens.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let single = [syl];
+                    if user.has_user_syllable_prefix(&single) {
+                        let mut sv: SmallVec<[SyllableId; 6]> = SmallVec::new();
+                        sv.push(syl);
+                        let mut sl: SmallVec<[u8; 6]> = SmallVec::new();
+                        sl.push(edge_span_len);
+                        for w in user.lookup_user_syllables(&single) {
+                            let wid = lm.word_id_or_unk(w);
+                            tail_user_edges.push((
+                                seg_edge.begin,
+                                w.as_str(),
+                                wid,
+                                edge_pen as i32,
+                                sv.clone(),
+                                sl.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
 
-            dict.for_each_syl_posting(sc.node_idx, |entry| {
-                dict.read_syllables(entry.syl_seq_off, &mut self.syl_scratch);
-                let sv: SmallVec<[SyllableId; 6]> = self.syl_scratch.iter().copied().collect();
-                push_candidate(
-                    sc.start,
-                    entry.word,
-                    entry.cost_q1000 as i32 + effective_pen,
-                    false,
-                    sv,
-                    sc.syl_lens.clone(),
-                );
-                emitted += 1;
-                emitted < limit
+        if tail_syl_cursors.is_empty() && tail_user_edges.is_empty() && !tail_adds_stray_sep {
+            self.pending_by_id = pending_by_id;
+            self.lm_id_cache = lm_id_cache;
+            self.syl_scratch = syl_scratch;
+            self.cap_ranked_scratch = cap_ranked;
+            self.cap_keep_scratch = cap_keep;
+            self.by_start_scratch = by_start_scratch;
+            return;
+        }
+
+        if tail_syl_cursors.len() > 1 {
+            tail_syl_cursors.sort_unstable_by(|a, b| {
+                a.start
+                    .cmp(&b.start)
+                    .then_with(|| a.dict_idx.cmp(&b.dict_idx))
+                    .then_with(|| a.node_idx.cmp(&b.node_idx))
+                    .then_with(|| b.penalty_q1000.cmp(&a.penalty_q1000))
+            });
+            tail_syl_cursors.dedup_by(|a, b| {
+                a.start == b.start && a.dict_idx == b.dict_idx && a.node_idx == b.node_idx
             });
         }
+        if is_t9_mode && col >= 4 && tail_syl_cursors.len() > 1024 {
+            cap_syl_cursors(
+                &mut tail_syl_cursors,
+                dicts,
+                1024,
+                false,
+                &mut cap_ranked,
+                &mut cap_keep,
+            );
+        }
 
-        // Drop leaf cursors (`child_count == 0`, lossless) and cap carried-forward cursors fairly across initials.
-        // At `col <= 2`, allow up to 4096 non-leaf cursors (exact across the entire T9 keyboard, max 3256 on `99`)
-        // so 3-char T9 abbreviations (`444 -> 哈哈哈`, `777 -> 是什么`, `999 -> 一下子`) never drop higher initials.
-        let carry_cap = if is_t9_mode && col <= 2 { 4096 } else { 512 };
-        cap_syl_cursors(&mut next_syl_cursors, dicts, carry_cap, true);
+        // Emit ONLY tail postings into `pending_edges` (do NOT copy or re-materialize permanent edges!)
+        let mut pending_edges: Vec<PendingEdge<'_>> = Vec::with_capacity(tail_syl_cursors.len() * 4);
+        let mut pending_oov: FxHashMap<(u16, &str), usize> = FxHashMap::default();
 
-        // 3. Truncate each `(start -> col)` frame to top `cfg.frame_size` by `unigram + dict_cost`.
-        //    For short T9 columns (`start == 0`, `col in 2..=4`), reserve up to 8 dedicated slots for
-        //    whole-word pure-initial abbreviations (`syl_lens.len() == col && all == 1`) so high-freq
-        //    abbreviations (`不好意思`, `没关系`, `对不起`, `中国人`, `你好`, `现在`) are never evicted
-        //    from `frame_buckets[0]` by 36 single-char or half-abbrev words before Viterbi/Rewriter sees them.
-        let mut all_edges: Vec<WordEdge> = Vec::new();
-        let mut starts: Vec<u16> = frame_buckets.keys().copied().collect();
-        starts.sort_unstable();
-        for st in starts {
-            let mut bucket: Vec<(String, PendingEdge)> =
-                frame_buckets.remove(&st).unwrap().into_iter().collect();
-            let cmp_edge = |a: &(String, PendingEdge), b: &(String, PendingEdge)| {
-                b.1.rank_score
-                    .cmp(&a.1.rank_score)
-                    .then_with(|| a.0.cmp(&b.0))
-            };
-            let reserve_pure_abbrev = is_t9_mode && st == 0 && (2..=4).contains(&col);
-            if bucket.len() > cfg.frame_size {
-                if reserve_pure_abbrev {
-                    bucket.sort_unstable_by(cmp_edge);
-                    let mut kept: Vec<(String, PendingEdge)> = Vec::with_capacity(cfg.frame_size + 8);
-                    let mut extra_pure: Vec<(String, PendingEdge)> = Vec::with_capacity(8);
-                    for (idx, item) in bucket.into_iter().enumerate() {
-                        if idx < cfg.frame_size {
-                            kept.push(item);
-                        } else if extra_pure.len() < 8
-                            && item.1.syl_lens.len() == col
-                            && item.1.syl_lens.iter().all(|&l| l == 1)
-                        {
-                            extra_pure.push(item);
-                        }
-                    }
-                    kept.extend(extra_pure);
-                    bucket = kept;
-                } else {
-                    bucket.select_nth_unstable_by(cfg.frame_size, cmp_edge);
-                    bucket.truncate(cfg.frame_size);
-                    bucket.sort_unstable_by(cmp_edge);
+        for (st, w, wid, pen, sv, sl) in tail_user_edges {
+            push_pending_edge(
+                st,
+                w,
+                wid,
+                pen,
+                true,
+                PendingSyls::Inline {
+                    syllables: sv,
+                    syl_lens: sl,
+                },
+                unk_id,
+                lm,
+                &mut pending_edges,
+                &mut pending_by_id,
+                &mut pending_oov,
+            );
+        }
+
+        let has_nonexact_lock = self.locks.iter().any(|lk| {
+            lk.syllable.is_abbrev() || lk.syllable.pinyin_len() != (lk.end - lk.begin) as usize
+        });
+        let t9_exact_already_emitted = is_t9_mode && cfg.fuzzy.is_empty() && !has_nonexact_lock;
+        emit_syl_cursor_postings(
+            self.mode,
+            t9_exact_already_emitted,
+            &tail_syl_cursors,
+            dicts,
+            &dict_matches_lm,
+            &dict_tags,
+            cfg,
+            unk_id,
+            lm,
+            &mut lm_id_cache,
+            &mut pending_edges,
+            &mut pending_by_id,
+            &mut pending_oov,
+        );
+
+        let (mut new_tail_edges, mut new_groups) = materialize_truncated_edges(
+            col,
+            is_t9_mode,
+            cfg.frame_size,
+            dicts,
+            &pending_edges,
+            &mut syl_scratch,
+            &mut by_start_scratch,
+        );
+
+        self.pending_by_id = pending_by_id;
+        self.lm_id_cache = lm_id_cache;
+        self.syl_scratch = syl_scratch;
+        self.cap_ranked_scratch = cap_ranked;
+        self.cap_keep_scratch = cap_keep;
+        self.by_start_scratch = by_start_scratch;
+
+        if new_tail_edges.is_empty() && !tail_adds_stray_sep {
+            return;
+        }
+
+        // Combine: existing `perm_edges` keep indices `0..perm_len` (so seeded permanent `BeamNode`s
+        // retain valid `edge_idx` with ZERO Viterbi recomputation!); append ONLY `new_tail_edges`
+        // shifted by `perm_len` and run Viterbi ONLY over `new_tail_edges`!
+        let perm_len = self.columns[col].edges.len();
+        let mut combined_edges = Vec::with_capacity(perm_len + new_tail_edges.len());
+        combined_edges.extend(self.columns[col].edges.iter().cloned());
+        combined_edges.append(&mut new_tail_edges);
+        for g in &mut new_groups {
+            g.1 += perm_len;
+            g.2 += perm_len;
+        }
+
+        let beam = self.run_viterbi_beam(
+            col,
+            &combined_edges,
+            &new_groups,
+            tail_adds_stray_sep,
+            true, // seed from `self.columns[col].beam`!
+            lm,
+            user,
+            cfg,
+            false,
+        );
+
+        self.tail_col = Some(Column {
+            t9_cursors: Vec::new(),
+            syl_cursors: Vec::new(),
+            user_syl_cursors: Vec::new(),
+            edges: combined_edges,
+            beam,
+            has_stray_separator: self.columns[col].has_stray_separator || tail_adds_stray_sep,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_viterbi_beam(
+        &mut self,
+        col: usize,
+        all_edges: &[WordEdge],
+        edge_groups: &[(u16, usize, usize)],
+        has_stray_separator: bool,
+        seed_from_perm_beam: bool,
+        lm: &NlmView,
+        user: &UserStore,
+        cfg: &DecodeConfig,
+        prepare_beam_states: bool,
+    ) -> Vec<BeamNode> {
+        let is_t9_mode = self.mode == DecoderMode::T9;
+        let unk_id = lm.unk_id();
+        let has_user_history = user.has_history();
+        let allow_prune = cfg.beam_size > 0 && !(is_t9_mode && (2..=4).contains(&col));
+
+        let mut best_by_state = std::mem::take(&mut self.viterbi_scratch);
+        best_by_state.clear();
+        let mut scores_buf = std::mem::take(&mut self.viterbi_scores_scratch);
+
+        let compute_cutoff =
+            |map: &FxHashMap<(LmState, u64), BeamNode>, k: usize, buf: &mut Vec<i32>| -> i32 {
+                if map.len() < k {
+                    return i32::MIN;
                 }
-            } else {
-                bucket.sort_unstable_by(cmp_edge);
-            }
-            for (word, pe) in bucket {
-                all_edges.push(WordEdge {
-                    start: st,
-                    end: col as u16,
-                    word,
-                    word_id: pe.word_id,
-                    dict_cost_q1000: pe.dict_cost_q1000,
-                    is_user_word: pe.is_user_word,
-                    syllables: pe.syllables,
-                    syl_lens: pe.syl_lens,
-                });
+                buf.clear();
+                buf.extend(map.values().map(|bn| bn.score));
+                let idx = k - 1;
+                let (_, nth, _) = buf.select_nth_unstable_by(idx, |a, b| b.cmp(a));
+                *nth
+            };
+
+        if seed_from_perm_beam {
+            for bn in &self.columns[col].beam {
+                let oov_tag = if bn.edge_idx != u16::MAX {
+                    let e = &all_edges[bn.edge_idx as usize];
+                    if e.word_id == unk_id {
+                        let mut h = 0xcbf29ce484222325u64;
+                        for &b in e.word.as_bytes() {
+                            h ^= b as u64;
+                            h = h.wrapping_mul(0x100000001b3);
+                        }
+                        h.max(1)
+                    } else {
+                        0u64
+                    }
+                } else {
+                    0u64
+                };
+                best_by_state.insert((bn.lm_state, oov_tag), bn.clone());
             }
         }
 
-        // 4. Forward Viterbi Beam Search into column `col`
-        // Key by `(LmState, oov_hash)` so distinct personal/external OOV homophones sharing `unk_id`
-        // are not collapsed into a single surviving beam node.
-        let unk_id = lm.unk_id();
-        let mut best_by_state: FxHashMap<(LmState, u64), BeamNode> = FxHashMap::default();
-        for (ei, edge) in all_edges.iter().enumerate() {
-            let prev_col = edge.start as usize;
-            let prev_beam = &self.columns[prev_col].beam;
-            if prev_beam.is_empty() {
+        let mut cutoff = if allow_prune {
+            compute_cutoff(&best_by_state, cfg.beam_size, &mut scores_buf)
+        } else {
+            i32::MIN
+        };
+
+        // Order edge groups by highest optimistic score first so `cutoff` tightens immediately
+        let mut ordered_groups: SmallVec<[(i32, u16, usize, usize); 24]> =
+            SmallVec::with_capacity(edge_groups.len());
+        for &(start, g_start, g_end) in edge_groups {
+            let prev_beam = &self.columns[start as usize].beam;
+            if prev_beam.is_empty() || g_start >= g_end {
                 continue;
             }
-            let oov_tag = if edge.word_id == unk_id {
-                let mut h = 0xcbf29ce484222325u64;
-                for &b in edge.word.as_bytes() {
-                    h ^= b as u64;
-                    h = h.wrapping_mul(0x100000001b3);
-                }
-                h.max(1)
-            } else {
-                0u64
-            };
-            for (bi, pnode) in prev_beam.iter().enumerate() {
-                let (lm_p, next_state) = lm.score(pnode.lm_state, edge.word_id);
-                // Walk past separator hops (`edge_idx == u16::MAX`) to preserve bigram boost across `'` / T9 `1`
-                let prev_word_str = self.resolve_prev_word(prev_col, bi);
-                let user_boost =
-                    effective_user_boost(is_t9_mode, edge, lm_p, prev_word_str, user);
-                let total = pnode.score + lm_p + edge.dict_cost_q1000 + user_boost;
+            // Edges within each group are initially sorted by descending `uni_prob + dict_cost`
+            let top_e = &all_edges[g_start];
+            let est = prev_beam[0]
+                .score
+                .saturating_add(top_e.uni_prob_q1000)
+                .saturating_add(top_e.dict_cost_q1000);
+            ordered_groups.push((est, start, g_start, g_end));
+        }
+        if ordered_groups.len() > 1 {
+            ordered_groups.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        }
 
-                best_by_state
-                    .entry((next_state, oov_tag))
-                    .and_modify(|cur| {
-                        if total > cur.score {
-                            *cur = BeamNode {
+        let mut sorted_eis: SmallVec<[usize; 64]> = SmallVec::new();
+        let mut oov_tags: SmallVec<[u64; 64]> = SmallVec::new();
+        let mut maybe_user: SmallVec<[bool; 64]> = SmallVec::new();
+
+        for &(_, start, g_start, g_end) in &ordered_groups {
+            let prev_col = start as usize;
+            let prev_beam = &self.columns[prev_col].beam;
+            let glen = g_end - g_start;
+            sorted_eis.clear();
+            oov_tags.clear();
+            maybe_user.clear();
+            let mut group_max_dict = i32::MIN / 4;
+            let mut group_max_rank = i32::MIN / 4;
+            let mut group_has_user = false;
+            for ei in g_start..g_end {
+                sorted_eis.push(ei);
+                let edge = &all_edges[ei];
+                group_max_dict = group_max_dict.max(edge.dict_cost_q1000);
+                group_max_rank = group_max_rank.max(edge.uni_prob_q1000 + edge.dict_cost_q1000);
+                let oov_tag = if edge.word_id == unk_id {
+                    let mut h = 0xcbf29ce484222325u64;
+                    for &b in edge.word.as_bytes() {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    h.max(1)
+                } else {
+                    0u64
+                };
+                oov_tags.push(oov_tag);
+                if has_user_history {
+                    let hu = user.has_unigram(&edge.word);
+                    if hu {
+                        group_has_user = true;
+                    }
+                    maybe_user.push(hu);
+                }
+            }
+            if glen > 1 {
+                sorted_eis.sort_unstable_by_key(|&ei| all_edges[ei].word_id);
+            }
+
+            // Outer loop over `prev_beam` keeps each beam node's bigram/trigram slices L1-resident
+            // while sweeping `sorted_eis` in strictly non-decreasing `word_id` order, pruning
+            // any transition mathematically guaranteed to fall strictly below the exact Top-K cutoff.
+            for (bi, pnode) in prev_beam.iter().enumerate() {
+                if allow_prune && cutoff > i32::MIN && !group_has_user {
+                    let hit_ub = pnode
+                        .score
+                        .saturating_add(pnode.prep_lm.max_hit_q1000)
+                        .saturating_add(group_max_dict);
+                    let uni_ub = pnode
+                        .score
+                        .saturating_add(pnode.prep_lm.bi_bow_q1000)
+                        .saturating_add(group_max_rank);
+                    if hit_ub.max(uni_ub) < cutoff {
+                        continue;
+                    }
+                }
+
+                let mut tri_lo = pnode.prep_lm.tri_start;
+                let mut bi_lo = pnode.prep_lm.bi_start;
+                let prev_word_str = if group_has_user {
+                    self.resolve_prev_word(prev_col, bi)
+                } else {
+                    None
+                };
+                let mut changed_top = false;
+
+                for &ei in &sorted_eis {
+                    let edge = &all_edges[ei];
+                    let local_idx = ei - g_start;
+                    let edge_has_user = group_has_user && maybe_user[local_idx];
+
+                    if allow_prune && cutoff > i32::MIN && !edge_has_user {
+                        let hit_ub = pnode
+                            .score
+                            .saturating_add(pnode.prep_lm.max_hit_q1000)
+                            .saturating_add(edge.dict_cost_q1000);
+                        let uni_ub = pnode
+                            .score
+                            .saturating_add(pnode.prep_lm.bi_bow_q1000)
+                            .saturating_add(edge.uni_prob_q1000)
+                            .saturating_add(edge.dict_cost_q1000);
+                        if hit_ub.max(uni_ub) < cutoff {
+                            continue;
+                        }
+                    }
+
+                    let lm_p = lm.score_prepared_monotonic(
+                        &pnode.prep_lm,
+                        edge.word_id,
+                        edge.uni_prob_q1000,
+                        &mut tri_lo,
+                        &mut bi_lo,
+                    );
+                    let user_boost = if edge_has_user {
+                        effective_user_boost(is_t9_mode, edge, lm_p, prev_word_str, user)
+                    } else {
+                        0
+                    };
+                    let total = pnode.score + lm_p + edge.dict_cost_q1000 + user_boost;
+                    if allow_prune && total < cutoff {
+                        continue;
+                    }
+
+                    let next_state = pnode.lm_state.advance(edge.word_id);
+                    let oov_tag = oov_tags[local_idx];
+                    match best_by_state.entry((next_state, oov_tag)) {
+                        std::collections::hash_map::Entry::Occupied(mut occ) => {
+                            let cur = occ.get_mut();
+                            if total > cur.score {
+                                cur.score = total;
+                                cur.prev_col = start;
+                                cur.prev_beam_idx = bi as u16;
+                                cur.edge_idx = ei as u16;
+                                changed_top = true;
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            vac.insert(BeamNode {
                                 score: total,
                                 lm_state: next_state,
-                                prev_col: edge.start,
+                                prep_lm: PreparedLmState::EMPTY,
+                                prev_col: start,
                                 prev_beam_idx: bi as u16,
                                 edge_idx: ei as u16,
-                            };
+                            });
+                            changed_top = true;
                         }
-                    })
-                    .or_insert(BeamNode {
-                        score: total,
-                        lm_state: next_state,
-                        prev_col: edge.start,
-                        prev_beam_idx: bi as u16,
-                        edge_idx: ei as u16,
-                    });
+                    }
+                }
+
+                if allow_prune && changed_top && best_by_state.len() >= cfg.beam_size {
+                    let new_c = compute_cutoff(&best_by_state, cfg.beam_size, &mut scores_buf);
+                    if new_c > cutoff {
+                        cutoff = new_c;
+                    }
+                }
             }
         }
 
-        // Propagate beam across stray-character `SegEdgeKind::Separator` edges (e.g. QWERTY `i`/`u`/`v` or stray `;`)
-        // with a negative penalty so valid parses win while stray typos never dead-end subsequent syllables.
         if has_stray_separator {
             let prev_beam = &self.columns[col - 1].beam;
             for (bi, pnode) in prev_beam.iter().enumerate() {
                 let hop_score = pnode.score.saturating_sub(1500);
+                if allow_prune && hop_score < cutoff {
+                    continue;
+                }
+                let oov_tag = if pnode.lm_state.prev1 == unk_id {
+                    if let Some(pw) = self.resolve_prev_word(col - 1, bi) {
+                        let mut h = 0xcbf29ce484222325u64;
+                        for b in pw.as_bytes() {
+                            h ^= *b as u64;
+                            h = h.wrapping_mul(0x100000001b3);
+                        }
+                        h.max(1)
+                    } else {
+                        0u64
+                    }
+                } else {
+                    0u64
+                };
                 best_by_state
-                    .entry((pnode.lm_state, 0))
+                    .entry((pnode.lm_state, oov_tag))
                     .and_modify(|cur| {
                         if hop_score > cur.score {
-                            *cur = BeamNode {
-                                score: hop_score,
-                                lm_state: pnode.lm_state,
-                                prev_col: (col - 1) as u16,
-                                prev_beam_idx: bi as u16,
-                                edge_idx: u16::MAX,
-                            };
+                            cur.score = hop_score;
+                            cur.prep_lm = pnode.prep_lm;
+                            cur.prev_col = (col - 1) as u16;
+                            cur.prev_beam_idx = bi as u16;
+                            cur.edge_idx = u16::MAX;
                         }
                     })
                     .or_insert(BeamNode {
                         score: hop_score,
                         lm_state: pnode.lm_state,
+                        prep_lm: pnode.prep_lm,
                         prev_col: (col - 1) as u16,
                         prev_beam_idx: bi as u16,
                         edge_idx: u16::MAX,
@@ -1278,10 +2272,16 @@ impl IncrementalDecoder {
             }
         }
 
-        let mut beam: Vec<BeamNode> = best_by_state.into_values().collect();
-        beam.sort_unstable_by(|a, b| b.score.cmp(&a.score));
-        // On short T9 columns (2..=4), keep up to 6 whole-word pure-initial abbreviations in the beam
-        // even if 24 mixed half-abbrev / single-char states outscore them, so the Rewriter channel can surface them.
+        let mut beam: Vec<BeamNode> = best_by_state.drain().map(|(_, v)| v).collect();
+        self.viterbi_scratch = best_by_state;
+        self.viterbi_scores_scratch = scores_buf;
+
+        beam.sort_unstable_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.lm_state.prev1.cmp(&b.lm_state.prev1))
+                .then_with(|| a.lm_state.prev2.cmp(&b.lm_state.prev2))
+        });
         if is_t9_mode && (2..=4).contains(&col) && beam.len() > cfg.beam_size {
             let mut kept: Vec<BeamNode> = Vec::with_capacity(cfg.beam_size + 6);
             let mut extra_pure: Vec<BeamNode> = Vec::with_capacity(6);
@@ -1301,22 +2301,24 @@ impl IncrementalDecoder {
             beam.truncate(cfg.beam_size);
         }
 
-        self.columns[col] = Column {
-            t9_cursors: next_t9_cursors,
-            syl_cursors: next_syl_cursors,
-            user_syl_cursors: next_user_syl_cursors,
-            edges: all_edges,
-            beam,
-        };
+        if prepare_beam_states {
+            for bn in &mut beam {
+                if bn.edge_idx != u16::MAX {
+                    bn.prep_lm = lm.prepare_state(bn.lm_state);
+                }
+            }
+        }
+        beam
     }
 
     fn resolve_prev_word(&self, prev_col: usize, bi: usize) -> Option<&str> {
         let mut c = prev_col;
         let mut b_idx = bi;
         while c > 0 {
-            let node = &self.columns[c].beam[b_idx];
+            let col_ref = self.view_col(c);
+            let node = &col_ref.beam[b_idx];
             if node.edge_idx != u16::MAX {
-                return Some(self.columns[c].edges[node.edge_idx as usize].word.as_str());
+                return Some(col_ref.edges[node.edge_idx as usize].word.as_str());
             }
             if node.prev_col as usize >= c {
                 break;
@@ -1334,7 +2336,7 @@ impl IncrementalDecoder {
             return Vec::new();
         }
         let mut end_col = n;
-        while end_col > 0 && self.columns[end_col].beam.is_empty() {
+        while end_col > 0 && self.view_col(end_col).beam.is_empty() {
             end_col -= 1;
         }
         if end_col == 0 {
@@ -1342,15 +2344,15 @@ impl IncrementalDecoder {
         }
 
         let eos_id = lm.eos_id();
+        let has_user_history = user.has_history();
 
         #[derive(Clone)]
         struct AStarNode {
-            f_score: i32,        // exact suffix score + forward best score at `col`
-            suffix_score: i32,   // exact score of suffix edges chosen so far
-            col: u16,            // current frontier moving backward toward 0
-            beam_idx: u16,       // target forward beam node at `col`
-            /// Suffix edges accumulated in reverse order: `(end_col, edge_idx)`
-            rev_edges: Vec<(u16, u16)>,
+            f_score: i32,
+            suffix_score: i32,
+            col: u16,
+            beam_idx: u16,
+            rev_edges: SmallVec<[(u16, u16); 12]>,
         }
         impl Eq for AStarNode {}
         impl PartialEq for AStarNode {
@@ -1370,7 +2372,7 @@ impl IncrementalDecoder {
         }
 
         let mut heap = BinaryHeap::new();
-        for (bi, bn) in self.columns[end_col].beam.iter().enumerate() {
+        for (bi, bn) in self.view_col(end_col).beam.iter().enumerate() {
             let (eos_p, _) = if eos_id != u32::MAX {
                 lm.score(bn.lm_state, eos_id)
             } else {
@@ -1381,7 +2383,7 @@ impl IncrementalDecoder {
                 suffix_score: eos_p,
                 col: end_col as u16,
                 beam_idx: bi as u16,
-                rev_edges: Vec::new(),
+                rev_edges: SmallVec::new(),
             });
         }
 
@@ -1394,7 +2396,7 @@ impl IncrementalDecoder {
                 let mut segs = Vec::with_capacity(node.rev_edges.len());
                 let mut sentence = String::new();
                 for &(ec, ei) in node.rev_edges.iter().rev() {
-                    let edge = &self.columns[ec as usize].edges[ei as usize];
+                    let edge = &self.view_col(ec as usize).edges[ei as usize];
                     sentence.push_str(&edge.word);
                     segs.push(DecodedSegment {
                         start: edge.start,
@@ -1425,9 +2427,9 @@ impl IncrementalDecoder {
             }
 
             let cur_col = node.col as usize;
-            let bn = &self.columns[cur_col].beam[node.beam_idx as usize];
+            let cur_col_ref = self.view_col(cur_col);
+            let bn = &cur_col_ref.beam[node.beam_idx as usize];
             if bn.edge_idx == u16::MAX {
-                // Separator hop
                 heap.push(AStarNode {
                     f_score: node.f_score,
                     suffix_score: node.suffix_score,
@@ -1438,8 +2440,7 @@ impl IncrementalDecoder {
                 continue;
             }
 
-            let chosen_edge = &self.columns[cur_col].edges[bn.edge_idx as usize];
-            // 1. Always push the primary Viterbi backpointer
+            let chosen_edge = &cur_col_ref.edges[bn.edge_idx as usize];
             {
                 let prev_score = self.columns[bn.prev_col as usize].beam[bn.prev_beam_idx as usize].score;
                 let step_cost = bn.score - prev_score;
@@ -1454,25 +2455,34 @@ impl IncrementalDecoder {
                 });
             }
 
-            // 2. Also branch to top alternative previous beam states entering `chosen_edge` for true N-best diversity
             if max_k > 1 {
                 let prev_col = chosen_edge.start as usize;
+                let edge_has_user = has_user_history && user.has_unigram(&chosen_edge.word);
                 for (pbi, pnode) in self.columns[prev_col].beam.iter().enumerate().take(6) {
                     if pbi as u16 == bn.prev_beam_idx {
                         continue;
                     }
-                    let (lm_p, next_st) = lm.score(pnode.lm_state, chosen_edge.word_id);
+                    let next_st = pnode.lm_state.advance(chosen_edge.word_id);
                     if next_st != bn.lm_state {
                         continue;
                     }
-                    let prev_word_str = self.resolve_prev_word(prev_col, pbi);
-                    let user_boost = effective_user_boost(
-                        self.mode == DecoderMode::T9,
-                        chosen_edge,
-                        lm_p,
-                        prev_word_str,
-                        user,
+                    let lm_p = lm.score_prepared(
+                        &pnode.prep_lm,
+                        chosen_edge.word_id,
+                        chosen_edge.uni_prob_q1000,
                     );
+                    let user_boost = if edge_has_user {
+                        let prev_word_str = self.resolve_prev_word(prev_col, pbi);
+                        effective_user_boost(
+                            self.mode == DecoderMode::T9,
+                            chosen_edge,
+                            lm_p,
+                            prev_word_str,
+                            user,
+                        )
+                    } else {
+                        0
+                    };
                     let step_cost = lm_p + chosen_edge.dict_cost_q1000 + user_boost;
                     let mut rev = node.rev_edges.clone();
                     rev.push((node.col, bn.edge_idx));
@@ -1490,9 +2500,6 @@ impl IncrementalDecoder {
     }
 
     /// Extract top whole-word pure-initial T9 abbreviations spanning `0..n` directly from column `n` edges.
-    /// Used by the Rewriter's short-input T9 channel so high-frequency 2-4 char abbreviations
-    /// (`不好意思`, `没关系`, `对不起`, `中国人`, `你好`, `现在`) remain accessible even when 24+
-    /// single-character or half-abbrev candidates outscore them in the main Viterbi beam.
     pub fn top_t9_pure_abbrevs(
         &self,
         lm: &NlmView,
@@ -1508,16 +2515,22 @@ impl IncrementalDecoder {
         };
         let eos_id = lm.eos_id();
         let prev_w = self.prefix_prev_word.as_deref();
+        let has_user_history = user.has_history();
         let mut hits: Vec<(i32, &WordEdge)> = Vec::new();
-        for e in &self.columns[n].edges {
+        for e in &self.view_col(n).edges {
             if e.start == 0 && e.syl_lens.len() == n && e.syl_lens.iter().all(|&l| l == 1) {
-                let (lm_p, ns) = lm.score(col0_bn.lm_state, e.word_id);
+                let lm_p = lm.score_prepared(&col0_bn.prep_lm, e.word_id, e.uni_prob_q1000);
+                let ns = col0_bn.lm_state.advance(e.word_id);
                 let (eos_p, _) = if eos_id != u32::MAX {
                     lm.score(ns, eos_id)
                 } else {
                     (0, ns)
                 };
-                let ub = effective_user_boost(true, e, lm_p, prev_w, user);
+                let ub = if has_user_history {
+                    effective_user_boost(true, e, lm_p, prev_w, user)
+                } else {
+                    0
+                };
                 let score = col0_bn.score + lm_p + eos_p + e.dict_cost_q1000 + ub;
                 hits.push((score, e));
             }
@@ -1542,12 +2555,8 @@ impl IncrementalDecoder {
     }
 
     /// Collect prefix candidates starting at `from_pos` (partial words & all single-syllable characters).
-    ///
-    /// Viterbi lattice edges stay bounded by `cfg.frame_size` for fast multi-syllable decoding, while
-    /// single-syllable dictionary + user entries starting at `from_pos` are read directly from `dicts`
-    /// without truncation so high-homophone syllables (e.g., `yan`, `yi`, `ji`) expose every character.
     pub fn prefix_candidates_from(
-        &self,
+        &mut self,
         from_pos: usize,
         dicts: &[&NdictView],
         lm: &NlmView,
@@ -1555,62 +2564,184 @@ impl IncrementalDecoder {
         limit: usize,
     ) -> Vec<(String, u16, i32, SmallVec<[SyllableId; 6]>, bool)> {
         let n = self.input.len();
-        if from_pos >= n || limit == 0 {
+        self.prefix_candidates_range(from_pos, from_pos + 1, n, dicts, lm, user, limit)
+    }
+
+    /// Collect prefix candidates starting at `from_pos` whose end column falls in `min_end..=max_end`.
+    /// Uses the per-`(dict, SyllableId)` cache for uncapped single-syllable characters to eliminate
+    /// repeated dictionary traversal and LM string lookups across keystrokes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefix_candidates_range(
+        &mut self,
+        from_pos: usize,
+        min_end: usize,
+        max_end: usize,
+        dicts: &[&NdictView],
+        lm: &NlmView,
+        user: &UserStore,
+        limit: usize,
+    ) -> Vec<(String, u16, i32, SmallVec<[SyllableId; 6]>, bool)> {
+        let n = self.input.len();
+        let hi = max_end.min(n);
+        let lo = min_end.max(from_pos + 1);
+        if from_pos >= n || lo > hi || limit == 0 {
             return Vec::new();
         }
+        self.sync_lm_caches(lm);
+        let lm_crc = lm.header_crc32();
+        let lm_vocab = lm.vocab_count();
+        let has_user_history = user.has_history();
+        let has_user_words = user.has_user_words();
+
         let mut out: Vec<(String, u16, i32, SmallVec<[SyllableId; 6]>, bool)> = Vec::new();
-        let mut seen: FxHashSet<String> = FxHashSet::default();
         let prev_word = self.prefix_prev_word.as_deref();
 
-        // Collect all valid full/locked single-syllable edges starting at `from_pos`, grouped by `end_col`.
+        // Collect all valid full/locked single-syllable edges starting at `from_pos` within `lo..=hi`
         let lock_at_start = self
             .locks
             .iter()
-            .find(|lk| lk.begin as usize == from_pos);
-        let mut single_syls_by_end: FxHashMap<usize, Vec<(SyllableId, i16)>> = FxHashMap::default();
-        if let Some(edges) = self.graph.edges_starting_at.get(from_pos) {
-            for e in edges {
-                if e.kind != SegEdgeKind::Full && e.kind != SegEdgeKind::Locked {
-                    continue;
-                }
-                let end_col = e.end as usize;
-                if end_col <= from_pos || end_col > n {
-                    continue;
-                }
-                for &(syl, pen) in &e.syllables {
-                    if syl.is_abbrev() {
+            .find(|lk| lk.begin as usize == from_pos)
+            .copied();
+        let mut single_syls_by_end: SmallVec<[(usize, SmallVec<[(SyllableId, i16); 16]>); 6]> =
+            SmallVec::new();
+        if lo <= from_pos + 6 {
+            if let Some(edges) = self.graph.edges_starting_at.get(from_pos) {
+                for e in edges {
+                    if e.kind != SegEdgeKind::Full && e.kind != SegEdgeKind::Locked {
                         continue;
                     }
-                    // On T9, never pollute single-syllable prefix candidates with neighbor-key drift alternatives
-                    if self.mode == DecoderMode::T9 && pen <= -1400 {
+                    let end_col = e.end as usize;
+                    if end_col < lo || end_col > hi {
                         continue;
                     }
-                    if let Some(lk) = lock_at_start {
-                        if lk.end != e.end {
+                    for &(syl, pen) in &e.syllables {
+                        if syl.is_abbrev() {
                             continue;
                         }
-                        if lk.syllable.is_abbrev() {
-                            if syl.initial() != lk.syllable.initial() {
+                        if self.mode == DecoderMode::T9 && pen <= -1400 {
+                            continue;
+                        }
+                        if let Some(lk) = lock_at_start {
+                            if lk.end != e.end {
                                 continue;
                             }
-                        } else if syl != lk.syllable {
-                            continue;
+                            if lk.syllable.is_abbrev() {
+                                if syl.initial() != lk.syllable.initial() {
+                                    continue;
+                                }
+                            } else if syl != lk.syllable {
+                                continue;
+                            }
+                        }
+                        if let Some(slot) = single_syls_by_end.iter_mut().find(|(ec, _)| *ec == end_col) {
+                            slot.1.push((syl, pen));
+                        } else {
+                            let mut sv = SmallVec::new();
+                            sv.push((syl, pen));
+                            single_syls_by_end.push((end_col, sv));
                         }
                     }
-                    single_syls_by_end.entry(end_col).or_default().push((syl, pen));
                 }
             }
         }
 
-        // Longer spans first (multi-char words before single chars), ranked by LM unigram + dict cost + user boost
-        for end_col in (from_pos + 1..=n).rev() {
-            let mut span_map: FxHashMap<String, (i32, SmallVec<[SyllableId; 6]>, bool)> = FxHashMap::default();
+        // Warm single-syllable cache before borrowing `self.columns` / `self.prefix_prev_word`
+        for (_, syl_list) in &single_syls_by_end {
+            for &(syl, _) in syl_list {
+                for dict in dicts {
+                    let key = (dict.header_crc32(), dict.entry_count() as u32, syl.0);
+                    if !self.single_syl_cache.contains_key(&key) {
+                        let d_matches = dict.matches_lm(lm_crc, lm_vocab);
+                        let mut cached = Vec::new();
+                        dict.lookup_syllables(&[syl], |entry| {
+                            let wid = if d_matches && entry.lm_word_id != u32::MAX {
+                                entry.lm_word_id
+                            } else {
+                                lm.word_id_or_unk(entry.word)
+                            };
+                            let base_score_q1000 = lm.unigram_score(wid) + entry.cost_q1000 as i32;
+                            cached.push(CachedSingleChar {
+                                word_off: entry.word_off,
+                                word_len: entry.word.len() as u16,
+                                word_id: wid,
+                                base_score_q1000,
+                            });
+                            true
+                        });
+                        // Pre-sort descending once on cache fill so single-syllable queries can stream directly
+                        cached.sort_unstable_by(|a, b| {
+                            b.base_score_q1000.cmp(&a.base_score_q1000).then_with(|| {
+                                dict.string_slice(a.word_off, a.word_len)
+                                    .cmp(dict.string_slice(b.word_off, b.word_len))
+                            })
+                        });
+                        self.single_syl_cache.insert(key, cached);
+                    }
+                }
+            }
+        }
 
-            for e in self.columns[end_col].edges.iter().filter(|e| e.start as usize == from_pos) {
-                let user_boost = user.score_boost_q1000_with_id(lm, prev_word, &e.word, e.word_id);
-                let score = lm.unigram_score(e.word_id) + e.dict_cost_q1000 + user_boost;
+        // Borrowed dedup set (zero duplicate `String` clones — all `&str` live in `dicts`/`self`/`user`)
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+
+        // Longer spans first (multi-char words before single chars), ranked by LM unigram + dict cost + user boost
+        for end_col in (lo..=hi).rev() {
+            let col_edges = &self.view_col(end_col).edges;
+            let syl_list_opt = single_syls_by_end
+                .iter()
+                .find(|(ec, _)| *ec == end_col)
+                .map(|(_, sl)| sl.as_slice());
+
+            // Fast zero-hash/zero-sort path: single dict, single zero-penalty syllable,
+            // no other lattice edges from `from_pos`, no user data.
+            // Because `pen == 0` and all edge penalties are `<= 0`, any `col_edges` entry with
+            // `e.syllables == [syl]` is already covered in `single_syl_cache` with `>=` score.
+            if let Some(&[(syl, pen)]) = syl_list_opt {
+                if pen == 0
+                    && !has_user_history
+                    && !has_user_words
+                    && dicts.len() == 1
+                    && !col_edges
+                        .iter()
+                        .any(|e| e.start as usize == from_pos && e.syllables.as_slice() != [syl])
+                {
+                    let dict = dicts[0];
+                    let key = (dict.header_crc32(), dict.entry_count() as u32, syl.0);
+                    if let Some(entries) = self.single_syl_cache.get(&key) {
+                        let mut sv: SmallVec<[SyllableId; 6]> = SmallVec::new();
+                        sv.push(syl);
+                        for ce in entries {
+                            let w = dict.string_slice(ce.word_off, ce.word_len);
+                            if seen.insert(w) {
+                                out.push((
+                                    w.to_string(),
+                                    end_col as u16,
+                                    ce.base_score_q1000 + pen as i32,
+                                    sv.clone(),
+                                    false,
+                                ));
+                                if out.len() >= limit {
+                                    return out;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            let mut span_map: FxHashMap<&str, (i32, SmallVec<[SyllableId; 6]>, bool)> =
+                FxHashMap::default();
+
+            for e in col_edges.iter().filter(|e| e.start as usize == from_pos) {
+                let user_boost = if has_user_history {
+                    user.score_boost_q1000_with_id(lm, prev_word, &e.word, e.word_id)
+                } else {
+                    0
+                };
+                let score = e.uni_prob_q1000 + e.dict_cost_q1000 + user_boost;
                 span_map
-                    .entry(e.word.clone())
+                    .entry(e.word.as_str())
                     .and_modify(|cur| {
                         if score > cur.0 {
                             *cur = (score, e.syllables.clone(), e.is_user_word);
@@ -1619,40 +2750,50 @@ impl IncrementalDecoder {
                     .or_insert((score, e.syllables.clone(), e.is_user_word));
             }
 
-            if let Some(syl_list) = single_syls_by_end.get(&end_col) {
+            if let Some(syl_list) = syl_list_opt {
                 for &(syl, pen) in syl_list {
                     let mut sv: SmallVec<[SyllableId; 6]> = SmallVec::new();
                     sv.push(syl);
                     for dict in dicts {
-                        dict.lookup_syllables(&[syl], |entry| {
-                            let wid = lm.word_id_or_unk(entry.word);
-                            let user_boost = user.score_boost_q1000_with_id(lm, prev_word, entry.word, wid);
-                            let score = lm.unigram_score(wid) + entry.cost_q1000 as i32 + pen as i32 + user_boost;
-                            if let Some(cur) = span_map.get_mut(entry.word) {
-                                if score > cur.0 {
-                                    cur.0 = score;
-                                    cur.1 = sv.clone();
-                                    cur.2 = false;
+                        let key = (dict.header_crc32(), dict.entry_count() as u32, syl.0);
+                        if let Some(entries) = self.single_syl_cache.get(&key) {
+                            for ce in entries {
+                                let w = dict.string_slice(ce.word_off, ce.word_len);
+                                let user_boost = if has_user_history {
+                                    user.score_boost_q1000_with_id(lm, prev_word, w, ce.word_id)
+                                } else {
+                                    0
+                                };
+                                let score = ce.base_score_q1000 + pen as i32 + user_boost;
+                                if let Some(cur) = span_map.get_mut(w) {
+                                    if score > cur.0 {
+                                        cur.0 = score;
+                                        cur.1 = sv.clone();
+                                        cur.2 = false;
+                                    }
+                                } else {
+                                    span_map.insert(w, (score, sv.clone(), false));
                                 }
-                            } else {
-                                span_map.insert(entry.word.to_string(), (score, sv.clone(), false));
                             }
-                            true
-                        });
+                        }
                     }
-                    if user.has_user_words() {
+                    if has_user_words {
                         for w in user.lookup_user_syllables(&[syl]) {
                             let wid = lm.word_id_or_unk(w);
-                            let user_boost = user.score_boost_q1000_with_id(lm, prev_word, w, wid);
+                            let user_boost = if has_user_history {
+                                user.score_boost_q1000_with_id(lm, prev_word, w, wid)
+                            } else {
+                                0
+                            };
                             let score = lm.unigram_score(wid) + pen as i32 + user_boost;
-                            if let Some(cur) = span_map.get_mut(w) {
+                            if let Some(cur) = span_map.get_mut(w.as_str()) {
                                 if score > cur.0 {
                                     cur.0 = score;
                                     cur.1 = sv.clone();
                                     cur.2 = true;
                                 }
                             } else {
-                                span_map.insert(w.to_string(), (score, sv.clone(), true));
+                                span_map.insert(w.as_str(), (score, sv.clone(), true));
                             }
                         }
                     }
@@ -1662,15 +2803,15 @@ impl IncrementalDecoder {
             if span_map.is_empty() {
                 continue;
             }
-            let mut ranked: Vec<(String, i32, SmallVec<[SyllableId; 6]>, bool)> = span_map
+            let mut ranked: Vec<(&str, i32, SmallVec<[SyllableId; 6]>, bool)> = span_map
                 .into_iter()
                 .map(|(w, (sc, syls, is_u))| (w, sc, syls, is_u))
                 .collect();
-            ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
             for (word, score, syls, is_user) in ranked {
-                if seen.insert(word.clone()) {
-                    out.push((word, end_col as u16, score, syls, is_user));
+                if seen.insert(word) {
+                    out.push((word.to_string(), end_col as u16, score, syls, is_user));
                     if out.len() >= limit {
                         return out;
                     }
@@ -2107,6 +3248,52 @@ mod tests {
         }
         let tbest = tdec.nbest_sentences(&lm, &user, 5);
         assert_eq!(tbest.first().map(|p| p.sentence.as_str()), Some("你好"));
+
+        // 3. Non-exact T9 lock at `begin > 0` on `len > t9_max_abbr_len` flips `uses_full_syl_trie`
+        //    and must match a full `rebuild_all` both on `add_lock` and `pop_last_lock`!
+        let mut ldec = IncrementalDecoder::new(DecoderMode::T9, lm.bos_state());
+        for ch in "6442664".chars() {
+            ldec.push_char(ch, &[&dict], &lm, &user, &cfg);
+        }
+        let abbrev_h = SyllableId::new(nona_pinyin::Initial::H, nona_pinyin::Final::Zero);
+        assert!(ldec.add_lock(
+            SyllableLock { begin: 2, end: 5, syllable: abbrev_h },
+            &[&dict],
+            &lm,
+            &user,
+            &cfg
+        ));
+        let inc_locked: Vec<String> = ldec.nbest_sentences(&lm, &user, 5).into_iter().map(|p| p.sentence).collect();
+        let mut ref_dec = IncrementalDecoder::new(DecoderMode::T9, lm.bos_state());
+        ref_dec.reset_with_input(
+            DecoderMode::T9,
+            lm.bos_state(),
+            None,
+            "6442664",
+            vec![SyllableLock { begin: 2, end: 5, syllable: abbrev_h }],
+            &[&dict],
+            &lm,
+            &user,
+            &cfg,
+        );
+        let ref_locked: Vec<String> = ref_dec.nbest_sentences(&lm, &user, 5).into_iter().map(|p| p.sentence).collect();
+        assert_eq!(inc_locked, ref_locked, "Incremental non-exact lock at begin>0 diverged from full rebuild");
+
+        assert!(ldec.pop_last_lock(&[&dict], &lm, &user, &cfg));
+        let inc_unlocked: Vec<String> = ldec.nbest_sentences(&lm, &user, 5).into_iter().map(|p| p.sentence).collect();
+        ref_dec.reset_with_input(
+            DecoderMode::T9,
+            lm.bos_state(),
+            None,
+            "6442664",
+            Vec::new(),
+            &[&dict],
+            &lm,
+            &user,
+            &cfg,
+        );
+        let ref_unlocked: Vec<String> = ref_dec.nbest_sentences(&lm, &user, 5).into_iter().map(|p| p.sentence).collect();
+        assert_eq!(inc_unlocked, ref_unlocked, "Incremental pop_last_lock diverged from full rebuild");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,9 +1,13 @@
-//! Binary layout definitions for `.ndict` v1 (64-byte aligned header, little-endian).
+//! Binary layout definitions for `.ndict` v1/v2 (little-endian, zero-copy mmap).
 
 pub const NDICT_MAGIC: [u8; 8] = *b"NDICT001";
+pub const NDICT_MAGIC_V2: [u8; 8] = *b"NDICT002";
 pub const HEADER_SIZE: usize = 64;
+pub const HEADER_SIZE_V2: usize = 80;
 /// Bit flag indicating postings on every node are pre-sorted by `(dict_cost + base_lm_unigram)` descending.
 pub const FLAG_LM_PRESORTED: u32 = 1 << 0;
+/// Bit flag indicating a pre-resolved `[u32; postings_len]` LM word-ID table is embedded in `.ndict` v2.
+pub const FLAG_HAS_LM_IDS: u32 = 1 << 1;
 
 #[derive(Copy, Clone, Debug)]
 pub struct NdictHeader {
@@ -23,9 +27,22 @@ pub struct NdictHeader {
     pub syl_seqs_len: u32,
     pub strings_off: u32,
     pub strings_len: u32,
+    /// Optional `.ndict` v2 fields (zero for v1).
+    pub lm_crc32: u32,
+    pub lm_vocab_count: u32,
+    pub lm_ids_off: u32,
 }
 
 impl NdictHeader {
+    #[inline]
+    pub fn header_size(&self) -> usize {
+        if self.magic == NDICT_MAGIC_V2 {
+            HEADER_SIZE_V2
+        } else {
+            HEADER_SIZE
+        }
+    }
+
     pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
         let mut buf = [0u8; HEADER_SIZE];
         buf[0..8].copy_from_slice(&self.magic);
@@ -43,25 +60,54 @@ impl NdictHeader {
         buf[52..56].copy_from_slice(&self.syl_seqs_off.to_le_bytes());
         buf[56..60].copy_from_slice(&self.syl_seqs_len.to_le_bytes());
         buf[60..64].copy_from_slice(&self.strings_off.to_le_bytes());
-        // strings_len = file_len - strings_off (validated at load)
+        buf
+    }
+
+    pub fn to_bytes_v2(&self) -> [u8; HEADER_SIZE_V2] {
+        let mut buf = [0u8; HEADER_SIZE_V2];
+        buf[0..HEADER_SIZE].copy_from_slice(&self.to_bytes());
+        buf[64..68].copy_from_slice(&self.strings_len.to_le_bytes());
+        buf[68..72].copy_from_slice(&self.lm_crc32.to_le_bytes());
+        buf[72..76].copy_from_slice(&self.lm_vocab_count.to_le_bytes());
+        buf[76..80].copy_from_slice(&self.lm_ids_off.to_le_bytes());
         buf
     }
 
     pub fn from_bytes(buf: &[u8]) -> Option<Self> {
-        if buf.len() < HEADER_SIZE || buf[0..8] != NDICT_MAGIC {
+        if buf.len() < HEADER_SIZE {
             return None;
         }
+        let is_v2 = if buf[0..8] == NDICT_MAGIC {
+            false
+        } else if buf[0..8] == NDICT_MAGIC_V2 {
+            if buf.len() < HEADER_SIZE_V2 {
+                return None;
+            }
+            true
+        } else {
+            return None;
+        };
         let rd = |off: usize| -> u32 {
             u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
         };
+        let flags = rd(12);
+        if !is_v2 && (flags & FLAG_HAS_LM_IDS) != 0 {
+            return None;
+        }
         let strings_off = rd(60);
         if (strings_off as usize) > buf.len() {
             return None;
         }
+        let (magic, strings_len, lm_crc32, lm_vocab_count, lm_ids_off) = if is_v2 {
+            (NDICT_MAGIC_V2, rd(64), rd(68), rd(72), rd(76))
+        } else {
+            let s_len = u32::try_from(buf.len() - strings_off as usize).ok()?;
+            (NDICT_MAGIC, s_len, 0, 0, 0)
+        };
         Some(Self {
-            magic: NDICT_MAGIC,
+            magic,
             crc32: rd(8),
-            flags: rd(12),
+            flags,
             entry_count: rd(16),
             syl_nodes_off: rd(20),
             syl_nodes_len: rd(24),
@@ -74,7 +120,10 @@ impl NdictHeader {
             syl_seqs_off: rd(52),
             syl_seqs_len: rd(56),
             strings_off,
-            strings_len: (buf.len() - strings_off as usize) as u32,
+            strings_len,
+            lm_crc32,
+            lm_vocab_count,
+            lm_ids_off,
         })
     }
 }

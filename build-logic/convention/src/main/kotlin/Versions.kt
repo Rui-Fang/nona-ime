@@ -16,8 +16,8 @@ object Versions {
     const val defaultBuildTools = "36.1.0"
 
     // NOTE: increase this value to bump version code
-    const val baseVersionCode = 41
-    const val baseVersionName = "0.4.1"
+    const val baseVersionCode = 45
+    const val baseVersionName = "0.4.5"
 
     val supportedABIs = setOf("armeabi-v7a", "arm64-v8a", "x86_64")
     const val fallbackABI = "arm64-v8a"

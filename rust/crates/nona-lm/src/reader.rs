@@ -37,6 +37,36 @@ impl LmState {
     }
 }
 
+/// Pre-resolved LM context slices for one surviving Viterbi beam state `(prev2, prev1)`.
+///
+/// Computed once per surviving beam node (~24x/col) instead of repeating `find_bigram(prev2, prev1)`,
+/// `trigram_parent_rank`, and `unigram_info(prev1)` across every outgoing word edge (~2000x/col).
+#[derive(Copy, Clone, Debug)]
+pub struct PreparedLmState {
+    pub prev1: u32,
+    pub tri_start: u32,
+    pub tri_end: u32,
+    pub bi_start: u32,
+    pub bi_end: u32,
+    pub tri_bow_q1000: i32,
+    pub bi_bow_q1000: i32,
+    /// Exact upper bound on any 3-gram or 2-gram hit score from this state (`i32::MIN / 4` if none).
+    pub max_hit_q1000: i32,
+}
+
+impl PreparedLmState {
+    pub const EMPTY: Self = Self {
+        prev1: NONE_WORD,
+        tri_start: 0,
+        tri_end: 0,
+        bi_start: 0,
+        bi_end: 0,
+        tri_bow_q1000: 0,
+        bi_bow_q1000: 0,
+        max_hit_q1000: i32::MIN / 4,
+    };
+}
+
 enum Backing {
     Mmap(Mmap),
     Owned(Vec<u8>),
@@ -59,6 +89,8 @@ pub struct NlmView {
     bi_prob_cb: [i16; BI_PROB_BINS],
     bi_bow_cb: [i16; BI_BOW_BINS],
     tri_prob_cb: [i16; TRI_PROB_BINS],
+    max_bi_prob: i32,
+    max_tri_prob: i32,
     jump: [u32; 257],
 }
 
@@ -143,12 +175,17 @@ impl NlmView {
         check(header.predict_offsets_off, (v_cnt + 1) * 4)?;
         check(header.predict_targets_off, p_cnt * 4)?;
 
+        let max_bi_prob = bi_prob_cb.iter().copied().max().unwrap_or(0) as i32;
+        let max_tri_prob = tri_prob_cb.iter().copied().max().unwrap_or(0) as i32;
+
         Ok(Self {
             backing,
             header,
             bi_prob_cb,
             bi_bow_cb,
             tri_prob_cb,
+            max_bi_prob,
+            max_tri_prob,
             jump,
         })
     }
@@ -156,6 +193,11 @@ impl NlmView {
     #[inline]
     fn raw(&self) -> &[u8] {
         self.backing.as_bytes()
+    }
+
+    #[inline]
+    pub fn header_crc32(&self) -> u32 {
+        self.header.crc32
     }
 
     #[inline]
@@ -315,9 +357,16 @@ impl NlmView {
     #[inline]
     fn find_trigram(&self, bi_idx: u32, w3: u32) -> Option<i32> {
         let rank = self.trigram_parent_rank(bi_idx) as usize;
+        if rank >= self.header.tri_parent_count as usize {
+            return None;
+        }
         let ts_base = self.header.tri_starts_off as usize;
-        let mut lo = self.read_u32_at(ts_base + rank * 4);
-        let mut hi = self.read_u32_at(ts_base + (rank + 1) * 4);
+        let mut lo = self
+            .read_u32_at(ts_base + rank * 4)
+            .min(self.header.trigram_count);
+        let mut hi = self
+            .read_u32_at(ts_base + (rank + 1) * 4)
+            .min(self.header.trigram_count);
         let tri_base = self.header.trigrams_off as usize;
         let raw = self.raw();
         while lo < hi {
@@ -333,6 +382,193 @@ impl NlmView {
             }
         }
         None
+    }
+
+    /// Pre-resolve trigram and bigram slices + backoff weights for `state = (prev2, prev1)`.
+    pub fn prepare_state(&self, state: LmState) -> PreparedLmState {
+        let mut tri_start = 0u32;
+        let mut tri_end = 0u32;
+        let mut tri_bow_q1000 = 0i32;
+
+        if state.prev2 != NONE_WORD && state.prev1 != NONE_WORD {
+            if let Some((bi_idx, packed)) = self.find_bigram(state.prev2, state.prev1) {
+                let (_, _, bow_idx, has_tri) = unpack_bigram(packed);
+                tri_bow_q1000 = self.bi_bow_cb[bow_idx] as i32;
+                if has_tri {
+                    let rank = self.trigram_parent_rank(bi_idx) as usize;
+                    if rank < self.header.tri_parent_count as usize {
+                        let ts_base = self.header.tri_starts_off as usize;
+                        tri_start = self
+                            .read_u32_at(ts_base + rank * 4)
+                            .min(self.header.trigram_count);
+                        tri_end = self
+                            .read_u32_at(ts_base + (rank + 1) * 4)
+                            .min(self.header.trigram_count);
+                    }
+                }
+            }
+        }
+
+        let mut bi_start = 0u32;
+        let mut bi_end = 0u32;
+        let mut bi_bow_q1000 = tri_bow_q1000;
+        if state.prev1 != NONE_WORD && state.prev1 < self.header.vocab_count {
+            let (_, bow1, bs, be) = self.unigram_info(state.prev1);
+            bi_start = bs.min(self.header.bigram_count);
+            bi_end = be.min(self.header.bigram_count);
+            bi_bow_q1000 = tri_bow_q1000 + bow1;
+        }
+
+        let mut max_hit_q1000 = i32::MIN / 4;
+        if tri_start < tri_end {
+            max_hit_q1000 = max_hit_q1000.max(self.max_tri_prob);
+        }
+        if bi_start < bi_end {
+            max_hit_q1000 = max_hit_q1000.max(tri_bow_q1000 + self.max_bi_prob);
+        }
+
+        PreparedLmState {
+            prev1: state.prev1,
+            tri_start,
+            tri_end,
+            bi_start,
+            bi_end,
+            tri_bow_q1000,
+            bi_bow_q1000,
+            max_hit_q1000,
+        }
+    }
+
+    /// Exact Kneser-Ney backoff score using a `PreparedLmState` and monotonically non-decreasing `w` queries.
+    ///
+    /// Advances `tri_lo` / `bi_lo` to the lower bound for `w` via galloping + binary search so sequential
+    /// sorted edges stay L1-cache-resident and touch each bigram/trigram array once.
+    /// Bit-for-bit identical to `self.score(state, w).0`.
+    #[inline]
+    pub fn score_prepared_monotonic(
+        &self,
+        prep: &PreparedLmState,
+        w: u32,
+        w_uni_q1000: i32,
+        tri_lo: &mut u32,
+        bi_lo: &mut u32,
+    ) -> i32 {
+        if w >= self.header.vocab_count {
+            return prep.bi_bow_q1000 + w_uni_q1000;
+        }
+        let raw = self.raw();
+
+        // 1. Try 3-gram (prev2, prev1, w)
+        if *tri_lo < prep.tri_end {
+            let tri_base = self.header.trigrams_off as usize;
+            let mut lo = *tri_lo;
+            let end = prep.tri_end;
+            // Gallop forward from `lo` to bracket `w`
+            let mut step = 1u32;
+            let mut hi = lo;
+            loop {
+                let o = tri_base + hi as usize * 3;
+                let (mw, pidx) = unpack_trigram([raw[o], raw[o + 1], raw[o + 2]]);
+                if mw == w {
+                    *tri_lo = hi;
+                    return self.tri_prob_cb[pidx] as i32;
+                }
+                if mw > w {
+                    break;
+                }
+                lo = hi + 1;
+                if lo >= end {
+                    *tri_lo = end;
+                    hi = end;
+                    break;
+                }
+                hi = lo.saturating_add(step).min(end - 1);
+                step = step.saturating_mul(2);
+            }
+            if lo < hi {
+                let mut l = lo;
+                let mut r = hi;
+                while l < r {
+                    let mid = l + ((r - l) >> 1);
+                    let o = tri_base + mid as usize * 3;
+                    let (mw, pidx) = unpack_trigram([raw[o], raw[o + 1], raw[o + 2]]);
+                    if mw == w {
+                        *tri_lo = mid;
+                        return self.tri_prob_cb[pidx] as i32;
+                    } else if mw < w {
+                        l = mid + 1;
+                    } else {
+                        r = mid;
+                    }
+                }
+                *tri_lo = l;
+            } else if lo < end {
+                *tri_lo = lo;
+            }
+        }
+
+        // 2. Try 2-gram (prev1, w)
+        if *bi_lo < prep.bi_end {
+            let bi_base = self.header.bigrams_off as usize;
+            let mut lo = *bi_lo;
+            let end = prep.bi_end;
+            let mut step = 1u32;
+            let mut hi = lo;
+            loop {
+                let o = bi_base + hi as usize * 4;
+                let packed = u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+                let mw = packed & WORD_ID_MASK;
+                if mw == w {
+                    *bi_lo = hi;
+                    let (_, prob_idx, _, _) = unpack_bigram(packed);
+                    return prep.tri_bow_q1000 + self.bi_prob_cb[prob_idx] as i32;
+                }
+                if mw > w {
+                    break;
+                }
+                lo = hi + 1;
+                if lo >= end {
+                    *bi_lo = end;
+                    hi = end;
+                    break;
+                }
+                hi = lo.saturating_add(step).min(end - 1);
+                step = step.saturating_mul(2);
+            }
+            if lo < hi {
+                let mut l = lo;
+                let mut r = hi;
+                while l < r {
+                    let mid = l + ((r - l) >> 1);
+                    let o = bi_base + mid as usize * 4;
+                    let packed = u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+                    let mw = packed & WORD_ID_MASK;
+                    if mw == w {
+                        *bi_lo = mid;
+                        let (_, prob_idx, _, _) = unpack_bigram(packed);
+                        return prep.tri_bow_q1000 + self.bi_prob_cb[prob_idx] as i32;
+                    } else if mw < w {
+                        l = mid + 1;
+                    } else {
+                        r = mid;
+                    }
+                }
+                *bi_lo = l;
+            } else if lo < end {
+                *bi_lo = lo;
+            }
+        }
+
+        // 3. Fall back to pre-fetched 1-gram (w)
+        prep.bi_bow_q1000 + w_uni_q1000
+    }
+
+    /// Exact Kneser-Ney backoff score using a `PreparedLmState` for a single unordered query `w`.
+    #[inline]
+    pub fn score_prepared(&self, prep: &PreparedLmState, w: u32, w_uni_q1000: i32) -> i32 {
+        let mut tri_lo = prep.tri_start;
+        let mut bi_lo = prep.bi_start;
+        self.score_prepared_monotonic(prep, w, w_uni_q1000, &mut tri_lo, &mut bi_lo)
     }
 
     /// Exact Kneser-Ney backoff score in `log10 * 1000` units.

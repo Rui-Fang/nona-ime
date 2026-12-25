@@ -82,7 +82,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
         val codeChar: Char = '\u0000',
         val isAltStyle: Boolean = false,
         val isAccentStyle: Boolean = false,
-        val rect: RectF = RectF()
+        val rect: RectF = RectF(),
+        var keyGeom: TouchDriftModel.KeyGeom? = null
     )
 
     interface Listener {
@@ -136,6 +137,16 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private var t9Options: List<T9SyllableOption> = emptyList()
     private var t9SideSymbols: List<String> = SidePanelSymbolConfig.DEFAULT_T9_SYMBOLS
     private var numberSideSymbols: List<String> = SidePanelSymbolConfig.DEFAULT_NUMBER_SYMBOLS
+    private var cachedRailItems: List<String> = emptyList()
+    private var touchDriftEnabledCached: Boolean = NonaPrefs.getInstance().engine.touchDriftCorrection.getValue()
+
+    private data class PendingTouchSupervision(
+        val bucket: TouchDriftModel.BiasBucket,
+        val taps: List<TouchDriftModel.RawTap>,
+        val expectedKeys: String,
+        val geoms: List<TouchDriftModel.KeyGeom>,
+        val isT9: Boolean
+    )
 
     private val keys = ArrayList<KeyCell>(40)
     private val charKeyGeoms = ArrayList<TouchDriftModel.KeyGeom>(26)
@@ -144,6 +155,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private var supervisedBucket: TouchDriftModel.BiasBucket? = null
     private var supervisedIsT9: Boolean = false
     private var supervisedSessionDirty: Boolean = false
+    private var pendingTouchSupervision: PendingTouchSupervision? = null
     var touchLearningEnabled: Boolean = true
     private val railRect = RectF()
     private var railScrollY = 0f
@@ -309,6 +321,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
             .ifEmpty { SidePanelSymbolConfig.DEFAULT_T9_SYMBOLS }
         numberSideSymbols = NonaPrefs.getInstance().symbols.numberSideSymbols.getValue()
             .ifEmpty { SidePanelSymbolConfig.DEFAULT_NUMBER_SYMBOLS }
+        refreshTouchDriftSetting()
 
         bgPaint.color = if (keyBorder) t.backgroundColor else t.keyboardColor
         keyStrokePaint.color = t.dividerColor
@@ -384,14 +397,31 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
     }
 
+    fun refreshTouchDriftSetting() {
+        touchDriftEnabledCached = NonaPrefs.getInstance().engine.touchDriftCorrection.getValue()
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw || h != oldh) {
+            discardTouchSupervisionSession()
+        }
         rebuildGeometry()
+    }
+
+    private fun rebuildRailItems() {
+        cachedRailItems = when {
+            layoutKind == LayoutKind.T9_ZH && t9Options.isNotEmpty() -> t9Options.map { it.label }
+            layoutKind == LayoutKind.T9_ZH -> t9SideSymbols.map { mapT9SideSymbol(it) }
+            layoutKind == LayoutKind.NUMBER -> numberSideSymbols
+            else -> emptyList()
+        }
     }
 
     private fun rebuildGeometry() {
         keys.clear()
         charKeyGeoms.clear()
+        rebuildRailItems()
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
@@ -410,15 +440,15 @@ class KeyboardCanvasView(context: Context) : View(context) {
             if ((k.role == KeyRole.T9_DIGIT && k.codeChar in '2'..'9') ||
                 (k.role == KeyRole.ALPHA && k.codeChar.lowercaseChar() in 'a'..'z')
             ) {
-                charKeyGeoms.add(
-                    TouchDriftModel.KeyGeom(
-                        k.codeChar,
-                        k.rect.left,
-                        k.rect.top,
-                        k.rect.right,
-                        k.rect.bottom
-                    )
+                val geom = TouchDriftModel.KeyGeom(
+                    k.codeChar,
+                    k.rect.left,
+                    k.rect.top,
+                    k.rect.right,
+                    k.rect.bottom
                 )
+                k.keyGeom = geom
+                charKeyGeoms.add(geom)
             }
         }
     }
@@ -758,12 +788,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
         keys.add(KeyCell(id++, KeyRole.ENTER, enterLabel, isAccentStyle = true, rect = RectF(cx, by, x0 + w, by + rowH)))
     }
 
-    private fun currentRailItems(): List<String> = when {
-        layoutKind == LayoutKind.T9_ZH && t9Options.isNotEmpty() -> t9Options.map { it.label }
-        layoutKind == LayoutKind.T9_ZH -> t9SideSymbols.map { mapT9SideSymbol(it) }
-        layoutKind == LayoutKind.NUMBER -> numberSideSymbols
-        else -> emptyList()
-    }
+    private fun currentRailItems(): List<String> = cachedRailItems
 
     private fun mapT9SideSymbol(raw: String): String = when (raw) {
         "," -> "，"
@@ -1293,7 +1318,12 @@ class KeyboardCanvasView(context: Context) : View(context) {
         supervisedSessionDirty = false
     }
 
-    fun onSupervisedTop1Commit(preeditSpanTexts: List<String>) {
+    /**
+     * Stage supervised touch-drift feedback for a Top-1 commit; finalized on the next forward action
+     * or canceled if the user immediately deletes the just-committed text.
+     */
+    fun stageSupervisedTop1Commit(preeditSpanTexts: List<String>) {
+        confirmPendingTouchSupervision()
         if (!touchLearningEnabled || supervisedSessionDirty || supervisedTaps.isEmpty()) {
             discardTouchSupervisionSession()
             return
@@ -1305,18 +1335,34 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
         val expected = TouchDriftModel.pinyinSpansToExpectedKeys(preeditSpanTexts, isT9 = supervisedIsT9)
         if (expected != null && expected.length == supervisedTaps.size) {
-            val accepted = touchDrift.recordSupervisedCommit(
+            pendingTouchSupervision = PendingTouchSupervision(
                 bucket = bucket,
-                taps = supervisedTaps,
+                taps = ArrayList(supervisedTaps),
                 expectedKeys = expected,
-                allCharKeys = charKeyGeoms,
+                geoms = ArrayList(charKeyGeoms),
                 isT9 = supervisedIsT9
             )
-            if (accepted > 0) {
-                TouchDriftStore.maybePersistAsync(context)
-            }
         }
         discardTouchSupervisionSession()
+    }
+
+    fun confirmPendingTouchSupervision() {
+        val pending = pendingTouchSupervision ?: return
+        pendingTouchSupervision = null
+        val accepted = touchDrift.recordSupervisedCommit(
+            bucket = pending.bucket,
+            taps = pending.taps,
+            expectedKeys = pending.expectedKeys,
+            allCharKeys = pending.geoms,
+            isT9 = pending.isT9
+        )
+        if (accepted > 0) {
+            TouchDriftStore.maybePersistAsync(context)
+        }
+    }
+
+    fun cancelPendingTouchSupervision() {
+        pendingTouchSupervision = null
     }
 
     private fun recordSupervisedTapCandidate(
@@ -1344,23 +1390,24 @@ class KeyboardCanvasView(context: Context) : View(context) {
         TouchDriftStore.ensureLoaded(context)
         val driftEnabled = !touchX.isNaN() && !touchY.isNaN() &&
             charKeyGeoms.isNotEmpty() &&
-            NonaPrefs.getInstance().engine.touchDriftCorrection.getValue()
+            touchDriftEnabledCached
         when (key.role) {
             KeyRole.T9_DIGIT -> {
                 InputFeedbacks.soundEffect(InputFeedbacks.SoundEffect.Standard)
                 if (driftEnabled && layoutKind == LayoutKind.T9_ZH && key.codeChar in '2'..'9') {
                     val bucket = currentBiasBucket(isT9 = true)
+                    val pressedGeom = key.keyGeom ?: TouchDriftModel.KeyGeom(
+                        key.codeChar,
+                        key.rect.left,
+                        key.rect.top,
+                        key.rect.right,
+                        key.rect.bottom
+                    )
                     val res = touchDrift.resolveSpatialKey(
                         bucket = bucket,
                         rawX = touchX,
                         rawY = touchY,
-                        pressedKey = TouchDriftModel.KeyGeom(
-                            key.codeChar,
-                            key.rect.left,
-                            key.rect.top,
-                            key.rect.right,
-                            key.rect.bottom
-                        ),
+                        pressedKey = pressedGeom,
                         allCharKeys = charKeyGeoms,
                         isT9 = true,
                         allowLearning = touchLearningEnabled
@@ -1377,17 +1424,18 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 InputFeedbacks.soundEffect(InputFeedbacks.SoundEffect.Standard)
                 if (driftEnabled && layoutKind == LayoutKind.QWERTY_ZH && key.codeChar.lowercaseChar() in 'a'..'z') {
                     val bucket = currentBiasBucket(isT9 = false)
+                    val pressedGeom = key.keyGeom ?: TouchDriftModel.KeyGeom(
+                        key.codeChar,
+                        key.rect.left,
+                        key.rect.top,
+                        key.rect.right,
+                        key.rect.bottom
+                    )
                     val res = touchDrift.resolveSpatialKey(
                         bucket = bucket,
                         rawX = touchX,
                         rawY = touchY,
-                        pressedKey = TouchDriftModel.KeyGeom(
-                            key.codeChar,
-                            key.rect.left,
-                            key.rect.top,
-                            key.rect.right,
-                            key.rect.bottom
-                        ),
+                        pressedKey = pressedGeom,
                         allCharKeys = charKeyGeoms,
                         isT9 = false,
                         allowLearning = touchLearningEnabled
@@ -1541,6 +1589,10 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
                 val inRail = !railRect.isEmpty && railRect.contains(x, y)
                 if (inRail) {
+                    if (activeRepeatKey != null) {
+                        activeRepeatKey = null
+                        handler.removeCallbacks(backspaceRepeatRunnable)
+                    }
                     railScroller.forceFinished(true)
                     railVelocityTracker?.recycle()
                     railVelocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
@@ -1582,17 +1634,23 @@ class KeyboardCanvasView(context: Context) : View(context) {
                         activeRepeatKey = hit
                         handler.removeCallbacks(backspaceRepeatRunnable)
                         handler.postDelayed(backspaceRepeatRunnable, 360L)
-                    } else if (hit.role == KeyRole.T9_DIGIT ||
-                        hit.role == KeyRole.SPACE ||
-                        hit.role == KeyRole.SWITCH_LANG ||
-                        (hit.role == KeyRole.UNLOCK_OR_COMMA && !hasLocks) ||
-                        (hit.role == KeyRole.SHIFT && layoutKind == LayoutKind.ENGLISH) ||
-                        (hit.role == KeyRole.ALPHA && hit.secondary.isNotEmpty())
-                    ) {
-                        activeLongPressPointerId = pid
-                        handler.removeCallbacks(longPressRunnable)
-                        val delayMs = NonaPrefs.getInstance().keyboard.longPressDelay.getValue().toLong()
-                        handler.postDelayed(longPressRunnable, delayMs)
+                    } else {
+                        if (activeRepeatKey != null) {
+                            activeRepeatKey = null
+                            handler.removeCallbacks(backspaceRepeatRunnable)
+                        }
+                        if (hit.role == KeyRole.T9_DIGIT ||
+                            hit.role == KeyRole.SPACE ||
+                            hit.role == KeyRole.SWITCH_LANG ||
+                            (hit.role == KeyRole.UNLOCK_OR_COMMA && !hasLocks) ||
+                            (hit.role == KeyRole.SHIFT && layoutKind == LayoutKind.ENGLISH) ||
+                            (hit.role == KeyRole.ALPHA && hit.secondary.isNotEmpty())
+                        ) {
+                            activeLongPressPointerId = pid
+                            handler.removeCallbacks(longPressRunnable)
+                            val delayMs = NonaPrefs.getInstance().keyboard.longPressDelay.getValue().toLong()
+                            handler.postDelayed(longPressRunnable, delayMs)
+                        }
                     }
                     invalidate()
                 }

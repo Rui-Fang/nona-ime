@@ -21,6 +21,9 @@ pub struct SegEdge {
     pub begin: u16,
     pub end: u16,
     pub kind: SegEdgeKind,
+    /// True iff this edge only exists because `end == input.len()` (tail incomplete-syllable prefix
+    /// or last-column fallback abbrev) and vanishes once more input is appended.
+    pub is_tail_only: bool,
     /// Candidate `(SyllableId, penalty_q1000)` on this span.
     pub syllables: SmallVec<[(SyllableId, i16); 8]>,
 }
@@ -123,13 +126,31 @@ fn merge_syl_pen(list: &mut SmallVec<[(SyllableId, i16); 8]>, syl: SyllableId, p
 }
 
 /// Compact flat DAG over byte positions `0..=len`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SegmentGraph {
     pub input: String,
     /// Edges grouped by `end` position (`edges_ending_at[pos]`) for fast forward DP / Arena expansion.
     pub edges_ending_at: Vec<Vec<SegEdge>>,
     /// Edges grouped by `begin` position (`edges_starting_at[pos]`) for left-panel T9 options & traversal.
     pub edges_starting_at: Vec<Vec<SegEdge>>,
+    /// Earliest non-tail column (`<= len`) that may differ from `input[..len-1]` (e.g. an interior
+    /// fallback edge just materialized or T9 full-input rescue started). `usize::MAX` if invariant.
+    pub changed_from: usize,
+    /// Earliest non-tail column (`<= len`) that may change when appending another character
+    /// (`len -> len + 1`). `usize::MAX` if all non-tail columns are append-invariant.
+    pub future_unstable_from: usize,
+}
+
+impl Default for SegmentGraph {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            edges_ending_at: Vec::new(),
+            edges_starting_at: Vec::new(),
+            changed_from: usize::MAX,
+            future_unstable_from: usize::MAX,
+        }
+    }
 }
 
 impl SegmentGraph {
@@ -147,6 +168,8 @@ impl SegmentGraph {
             input: input.to_string(),
             edges_ending_at: vec![Vec::new(); n + 1],
             edges_starting_at: vec![Vec::new(); n + 1],
+            changed_from: usize::MAX,
+            future_unstable_from: usize::MAX,
         }
     }
 
@@ -204,6 +227,7 @@ pub fn build_t9_graph_with_alts(
                 begin: start as u16,
                 end: (start + 1) as u16,
                 kind: SegEdgeKind::Separator,
+                is_tail_only: false,
                 syllables: SmallVec::new(),
             });
             reachable[start + 1] = true;
@@ -218,6 +242,7 @@ pub fn build_t9_graph_with_alts(
                 begin: lk.begin,
                 end: lk.end,
                 kind: SegEdgeKind::Locked,
+                is_tail_only: false,
                 syllables: syls,
             });
             reachable[lk.end as usize] = true;
@@ -279,6 +304,7 @@ pub fn build_t9_graph_with_alts(
                     begin: start as u16,
                     end: end as u16,
                     kind: SegEdgeKind::Full,
+                    is_tail_only: false,
                     syllables: full_syls,
                 });
                 reachable[end] = true;
@@ -299,6 +325,7 @@ pub fn build_t9_graph_with_alts(
                         begin: start as u16,
                         end: end as u16,
                         kind: SegEdgeKind::Abbrev,
+                        is_tail_only: false,
                         syllables: abbrevs,
                     });
                     reachable[end] = true;
@@ -325,6 +352,7 @@ pub fn build_t9_graph_with_alts(
                             begin: start as u16,
                             end: n as u16,
                             kind: SegEdgeKind::Abbrev,
+                            is_tail_only: true,
                             syllables: syls,
                         });
                         reachable[n] = true;
@@ -342,10 +370,29 @@ pub fn build_t9_graph_with_alts(
                 syls.push((ab, -2000));
             }
             if !syls.is_empty() {
+                let is_last = start + 1 == n;
+                if !is_last {
+                    let prev_len = n - 1 - start;
+                    let cur_len = n - start;
+                    let has_alts = key_alts.len() > start
+                        && key_alts[start..n.min(key_alts.len())].iter().any(|k| !k.is_empty());
+                    if prev_len <= 1
+                        || has_alts
+                        || (prev_len <= 5 && !t9_prefix_syllables(&digits[start..n - 1]).is_empty())
+                    {
+                        g.changed_from = g.changed_from.min(start + 1);
+                    }
+                    if has_alts
+                        || (cur_len <= 5 && !t9_prefix_syllables(&digits[start..n]).is_empty())
+                    {
+                        g.future_unstable_from = g.future_unstable_from.min(start + 1);
+                    }
+                }
                 g.push_edge(SegEdge {
                     begin: start as u16,
                     end: (start + 1) as u16,
                     kind: SegEdgeKind::Abbrev,
+                    is_tail_only: is_last,
                     syllables: syls,
                 });
                 reachable[start + 1] = true;
@@ -356,7 +403,10 @@ pub fn build_t9_graph_with_alts(
     // Full-input abbrev rescue when `n > max_abbr_len` and exact full syllables failed to reach `n`
     // (matches v0.1 libime `canReachEnd` fallback).
     if allow_abbrev && n > max_abbr_len && !reachable[n] {
-        return build_t9_graph_with_alts(digits, key_alts, locks, fuzzy, true, n);
+        let mut rescued = build_t9_graph_with_alts(digits, key_alts, locks, fuzzy, true, n);
+        rescued.changed_from = 1;
+        rescued.future_unstable_from = 1;
+        return rescued;
     }
 
     g
@@ -394,6 +444,7 @@ pub fn build_qwerty_graph_with_alts(
                 begin: start as u16,
                 end: (start + 1) as u16,
                 kind: SegEdgeKind::Separator,
+                is_tail_only: false,
                 syllables: SmallVec::new(),
             });
             reachable[start + 1] = true;
@@ -494,6 +545,7 @@ pub fn build_qwerty_graph_with_alts(
                     begin: start as u16,
                     end: end as u16,
                     kind: SegEdgeKind::Full,
+                    is_tail_only: false,
                     syllables: full_syls,
                 });
                 reachable[end] = true;
@@ -559,6 +611,7 @@ pub fn build_qwerty_graph_with_alts(
                     begin: start as u16,
                     end: end as u16,
                     kind: SegEdgeKind::Abbrev,
+                    is_tail_only: false,
                     syllables: abbr_syls,
                 });
                 reachable[end] = true;
@@ -590,6 +643,7 @@ pub fn build_qwerty_graph_with_alts(
                             begin: start as u16,
                             end: n as u16,
                             kind: SegEdgeKind::Abbrev,
+                            is_tail_only: true,
                             syllables: syls,
                         });
                         reachable[n] = true;
@@ -599,12 +653,23 @@ pub fn build_qwerty_graph_with_alts(
             }
         }
 
-        // Prevent dead-end on stray `i`/`u`/`v` inside QWERTY input by treating as zero-cost separator hop
+        // Prevent dead-end on stray `i`/`u`/`v` inside QWERTY input by treating as zero-cost separator hop.
+        // No Mandarin syllable ever begins with `i`, `u`, or `v`, so unless spatial drift alternatives
+        // exist at `start`, this separator edge is permanently invariant across all future appends/pops.
         if !added_any {
+            let can_gain_later = !matches!(bytes[start], b'i' | b'u' | b'v')
+                || (key_alts.len() > start && !key_alts[start].is_empty());
+            let is_last = start + 1 == n;
+            let tail_only = can_gain_later && is_last;
+            if can_gain_later && !is_last && start + 6 > n {
+                g.changed_from = g.changed_from.min(start + 1);
+                g.future_unstable_from = g.future_unstable_from.min(start + 1);
+            }
             g.push_edge(SegEdge {
                 begin: start as u16,
                 end: (start + 1) as u16,
                 kind: SegEdgeKind::Separator,
+                is_tail_only: tail_only,
                 syllables: SmallVec::new(),
             });
             reachable[start + 1] = true;
@@ -635,6 +700,7 @@ pub fn build_shuangpin_graph(
                 begin: pos as u16,
                 end: (pos + 1) as u16,
                 kind: SegEdgeKind::Separator,
+                is_tail_only: false,
                 syllables: SmallVec::new(),
             });
             pos += 1;
@@ -656,6 +722,7 @@ pub fn build_shuangpin_graph(
                     begin: pos as u16,
                     end: (pos + 2) as u16,
                     kind: SegEdgeKind::Full,
+                    is_tail_only: false,
                     syllables: syls,
                 });
                 pos += 2;
@@ -669,6 +736,7 @@ pub fn build_shuangpin_graph(
                 begin: pos as u16,
                 end: (pos + 1) as u16,
                 kind: SegEdgeKind::Separator,
+                is_tail_only: false,
                 syllables: SmallVec::new(),
             });
         } else {
@@ -689,6 +757,7 @@ pub fn build_shuangpin_graph(
                 begin: pos as u16,
                 end: (pos + 1) as u16,
                 kind: SegEdgeKind::Abbrev,
+                is_tail_only: false,
                 syllables: syls,
             });
         }
@@ -852,5 +921,18 @@ mod tests {
             .any(|e| e.begin == 2
                 && e.kind == SegEdgeKind::Full
                 && e.syllables.iter().any(|&(s, p)| s == SyllableId::parse("hao").unwrap() && p == -1800)));
+    }
+
+    #[test]
+    fn test_t9_short_key_alts_does_not_panic_on_fallback_edge() {
+        // Trigger the single-digit fallback (`!added_any`) when `start < key_alts.len() < digits.len()`
+        let short_alts = [
+            KeyAlts::NONE,
+            KeyAlts::from_slice(&[(b'3', -1800)]),
+            KeyAlts::NONE,
+        ];
+        let g = build_t9_graph_with_alts("7777777", &short_alts, &[], FuzzyFlags::empty(), false, 0);
+        assert_eq!(g.len(), 7);
+        assert!(!g.edges_ending_at[7].is_empty());
     }
 }

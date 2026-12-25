@@ -24,6 +24,7 @@ class CursorTracker {
     private var lastOwnComposingTimeMs: Long = 0L
     private var lastOwnComposingLen: Int = -1
     private var lastOwnComposingActive: Boolean = false
+    private var lastOwnDeleteTimeMs: Long = 0L
 
     val latest: CursorRange
         get() = predictions.peekLast() ?: current
@@ -36,6 +37,7 @@ class CursorTracker {
         lastOwnCommitReplacedComposing = false
         lastOwnComposingLen = -1
         lastOwnComposingActive = false
+        lastOwnDeleteTimeMs = 0L
     }
 
     fun predict(new: CursorRange) {
@@ -89,6 +91,10 @@ class CursorTracker {
         predict(latest.end, latest.end)
     }
 
+    fun onDelete(nowMs: Long) {
+        lastOwnDeleteTimeMs = nowMs
+    }
+
     /**
      * Reconciles a host `onUpdateSelection` callback against pending own-edit predictions.
      * Returns true if the selection change was caused by our own commit/composing edit.
@@ -112,6 +118,7 @@ class CursorTracker {
         if (matchedOwn) {
             lastOwnCommitLen = 0
             lastOwnCommitReplacedComposing = false
+            lastOwnDeleteTimeMs = 0L
             return true
         }
 
@@ -149,6 +156,22 @@ class CursorTracker {
                     matchedOwn = true
                     lastOwnCommitLen = 0
                     lastOwnCommitReplacedComposing = false
+                    predictions.clear()
+                    current.update(newSelStart, newSelEnd)
+                }
+            }
+
+            // Own delete tolerance (covers multi-code-unit emoji / ZWJ grapheme deletion)
+            if (!matchedOwn && lastOwnDeleteTimeMs > 0L) {
+                val delElapsed = nowMs - lastOwnDeleteTimeMs
+                val backwardStep = oldSelStart - newSelStart
+                if (delElapsed in 0..350L &&
+                    candidatesStart == -1 &&
+                    candidatesEnd == -1 &&
+                    (oldSelStart < 0 || backwardStep in 1..16)
+                ) {
+                    matchedOwn = true
+                    lastOwnDeleteTimeMs = 0L
                     predictions.clear()
                     current.update(newSelStart, newSelEnd)
                 }

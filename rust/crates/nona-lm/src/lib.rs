@@ -10,7 +10,7 @@ pub use compiler::{
     compile_arpa_to_file_calibrated, ArpaCompileOptions,
 };
 pub use format::NLM_MAGIC;
-pub use reader::{LmState, NlmView};
+pub use reader::{LmState, NlmView, PreparedLmState};
 
 use thiserror::Error;
 

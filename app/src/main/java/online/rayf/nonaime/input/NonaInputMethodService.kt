@@ -106,6 +106,7 @@ class NonaInputMethodService : LifecycleInputMethodService() {
         prefs.clipboard.unregisterOnChangeListener(clipboardPrefListener)
         prefs.symbols.unregisterOnChangeListener(categoryPrefListener)
         prefs.advanced.unregisterOnChangeListener(categoryPrefListener)
+        inputView?.onFinishInput()
         NonaEngineManager.flushUserStore()
         LocalVoiceEngine.unloadIfIdle("service_destroy")
         super.onDestroy()
@@ -173,9 +174,7 @@ class NonaInputMethodService : LifecycleInputMethodService() {
 
         val enterLabel = resolveEnterActionLabel(info)
         val surrounding = if (!isSensitive) {
-            runCatching {
-                SurroundingContextExtractor.extractBeforeCursor(currentInputConnection)
-            }.getOrDefault("")
+            readSurroundingContextBeforeCursor()
         } else {
             ""
         }
@@ -306,6 +305,10 @@ class NonaInputMethodService : LifecycleInputMethodService() {
 
     fun isTextSelecting(): Boolean = isSelecting
 
+    fun readSurroundingContextBeforeCursor(): String = runCatching {
+        SurroundingContextExtractor.extractContextBeforeCursor(currentInputConnection)
+    }.getOrDefault("")
+
     private fun setTextSelecting(active: Boolean) {
         if (isSelecting != active) {
             isSelecting = active
@@ -330,9 +333,10 @@ class NonaInputMethodService : LifecycleInputMethodService() {
 
     fun sendBackspaceKey() {
         val ic = currentInputConnection ?: return
+        val mayHaveSelection = isSelecting || cursorTracker.latest.start != cursorTracker.latest.end
         manualSelecting = false
         setTextSelecting(false)
-        val selected = ic.getSelectedText(0)
+        val selected = if (mayHaveSelection) ic.getSelectedText(0) else null
         if (!selected.isNullOrEmpty()) {
             val pos = minOf(cursorTracker.latest.start, cursorTracker.latest.end)
             cursorTracker.predict(pos, pos)
@@ -344,6 +348,7 @@ class NonaInputMethodService : LifecycleInputMethodService() {
                 Character.isHighSurrogate(before[before.length - 2])
             ) 2 else 1
             val next = (cursorTracker.latest.start - delLen).coerceAtLeast(0)
+            cursorTracker.onDelete(SystemClock.uptimeMillis())
             cursorTracker.predict(next, next)
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
@@ -387,11 +392,12 @@ class NonaInputMethodService : LifecycleInputMethodService() {
 
     fun moveCursorBy(delta: Int) {
         val ic = currentInputConnection ?: return
+        val step = if (delta > 0) 1 else -1
         val keyCode = if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         val count = kotlin.math.abs(delta).coerceAtMost(20)
-        val target = (cursorTracker.latest.end + if (delta > 0) count else -count).coerceAtLeast(0)
-        cursorTracker.predict(target, target)
         repeat(count) {
+            val next = (cursorTracker.latest.end + step).coerceAtLeast(0)
+            cursorTracker.predict(next, next)
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
         }

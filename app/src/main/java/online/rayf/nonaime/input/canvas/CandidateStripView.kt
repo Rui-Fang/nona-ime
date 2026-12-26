@@ -92,6 +92,8 @@ class CandidateStripView(context: Context) : View(context) {
     private var lastRawQuery: String = ""
     private var lastIsComposing: Boolean = false
     private var highlightFirstCandidate: Boolean = false
+    private var firstColorEnabled: Boolean = true
+    private var firstBoldEnabled: Boolean = true
     private var contentWidth = 0f
     private var scrollXPos = 0f
     private var pressedIdx = -1
@@ -129,7 +131,10 @@ class CandidateStripView(context: Context) : View(context) {
 
     fun applyTheme(t: Theme, typeface: Typeface? = null) {
         theme = t
-        val fontSp = NonaPrefs.getInstance().keyboard.candidateFontSize.getValue().toFloat()
+        val kb = NonaPrefs.getInstance().keyboard
+        val fontSp = kb.candidateFontSize.getValue().toFloat()
+        firstColorEnabled = kb.candidateHighlightFirst.getValue()
+        firstBoldEnabled = kb.candidateBoldFirst.getValue()
         textPaint.color = t.candidateTextColor
         textPaint.textSize = fontSp * scaledDensity
         commentPaint.color = t.candidateCommentColor
@@ -153,6 +158,20 @@ class CandidateStripView(context: Context) : View(context) {
         }
     }
 
+    fun refreshFirstCandidateStyle() {
+        val kb = NonaPrefs.getInstance().keyboard
+        val nextColor = kb.candidateHighlightFirst.getValue()
+        val nextBold = kb.candidateBoldFirst.getValue()
+        if (firstColorEnabled != nextColor || firstBoldEnabled != nextBold) {
+            firstColorEnabled = nextColor
+            firstBoldEnabled = nextBold
+            recomputeLayout()
+            scrollXPos = scrollXPos.coerceIn(0f, maxScroll())
+            notifyOverflow()
+            invalidate()
+        }
+    }
+
     fun updateCandidates(
         raw: List<EngineCandidate>,
         rawQuery: String = "",
@@ -165,9 +184,12 @@ class CandidateStripView(context: Context) : View(context) {
         lastIsComposing = isComposing
         highlightFirstCandidate = highlightFirst
         val prefs = NonaPrefs.getInstance()
-        val emojiMode = prefs.keyboard.candidateEmojiMode.getValue()
+        val kb = prefs.keyboard
+        firstColorEnabled = kb.candidateHighlightFirst.getValue()
+        firstBoldEnabled = kb.candidateBoldFirst.getValue()
+        val emojiMode = kb.candidateEmojiMode.getValue()
         val enableDateTime = prefs.engine.enableDynamicDateTime.getValue()
-        val fontSp = prefs.keyboard.candidateFontSize.getValue().toFloat()
+        val fontSp = kb.candidateFontSize.getValue().toFloat()
         textPaint.textSize = fontSp * scaledDensity
         commentPaint.textSize = (fontSp * 0.62f) * scaledDensity
 
@@ -244,8 +266,12 @@ class CandidateStripView(context: Context) : View(context) {
         val padH = 13f * density
         val minW = 44f * density
         var x = 4f * density
-        for (item in items) {
+        for (i in items.indices) {
+            val item = items[i]
+            val useBold = i == 0 && highlightFirstCandidate && firstBoldEnabled
+            if (useBold) textPaint.isFakeBoldText = true
             val tw = textPaint.measureText(item.displayLabel)
+            if (useBold) textPaint.isFakeBoldText = false
             val cw = if (item.candidate.comment.isNotEmpty()) {
                 commentPaint.measureText(item.candidate.comment) + 4f * density
             } else {
@@ -301,20 +327,26 @@ class CandidateStripView(context: Context) : View(context) {
 
             val disp = item.displayLabel
             val comm = item.candidate.comment
+            val origColor = textPaint.color
+            val isPrimary = i == 0 && highlightFirstCandidate && theme != null
+            val useColor = isPrimary && firstColorEnabled
+            val useBold = isPrimary && firstBoldEnabled
+            if (useBold) {
+                textPaint.isFakeBoldText = true
+            }
             val tw = textPaint.measureText(disp)
             val cw = if (comm.isNotEmpty()) commentPaint.measureText(comm) + 4f * density else 0f
             val totalTextW = tw + cw
             val startX = item.left + ((item.right - item.left) - totalTextW) * 0.5f
 
-            val origColor = textPaint.color
-            val emphasizeFirst = i == 0 && highlightFirstCandidate && theme != null
-            if (emphasizeFirst) {
+            if (useColor) {
                 textPaint.color = theme!!.accentKeyBackgroundColor
-                textPaint.isFakeBoldText = true
             }
             canvas.drawText(disp, startX.coerceAtLeast(item.left + padH * 0.5f), baseline, textPaint)
-            if (emphasizeFirst) {
+            if (useBold) {
                 textPaint.isFakeBoldText = false
+            }
+            if (useColor) {
                 textPaint.color = origColor
             }
 

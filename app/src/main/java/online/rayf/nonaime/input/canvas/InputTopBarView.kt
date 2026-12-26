@@ -891,8 +891,9 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
                     }
                     TextView(context).apply {
                         text = label
-                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17f)
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f)
                         typeface = Typeface.DEFAULT_BOLD
+                        includeFontPadding = false
                         gravity = Gravity.CENTER
                         setTextColor(if (active) t.accentKeyBackgroundColor else t.altKeyTextColor)
                         background = roundedTouchBg(t)
@@ -933,6 +934,7 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
     private fun makeIconButton(iconRes: Int, t: Theme, onClick: () -> Unit): ImageView =
         ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(0, dp(6), 0, dp(6))
             setImageResource(iconRes)
             setColorFilter(t.altKeyTextColor)
             background = roundedTouchBg(t)

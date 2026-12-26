@@ -23,6 +23,7 @@ import online.rayf.nonaime.data.prefs.NonaPrefs
 import online.rayf.nonaime.data.theme.Theme
 import online.rayf.nonaime.data.theme.ThemeManager
 import online.rayf.nonaime.engine.T9SyllableOption
+import online.rayf.nonaime.input.keyboard.FlickUpGesture
 import online.rayf.nonaime.input.keyboard.SidePanelSymbolConfig
 import online.rayf.nonaime.input.keyboard.T9PopupMapping
 import online.rayf.nonaime.input.keyboard.TouchDriftModel
@@ -187,6 +188,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
         var railDragging: Boolean = false,
         var pressedRailIndex: Int = -1,
         var flickUpActive: Boolean = false,
+        var driftedKey: Boolean = false,
         var bsGliding: Boolean = false,
         var bsGlideSteps: Int = 0
     )
@@ -2128,24 +2130,38 @@ class KeyboardCanvasView(context: Context) : View(context) {
                             (key.role == KeyRole.T9_DIGIT ||
                                 key.role == KeyRole.ALPHA ||
                                 (key.role == KeyRole.UNLOCK_OR_COMMA && !hasLocks))
-                        val dyUp = ps.downY - y
-                        val dxAbs = abs(x - ps.downX)
-                        val maxFlickHoriz = max(key.rect.width() * 0.9f, 36f * density)
-                        if (supportsFlickUp && (ps.flickUpActive || (dyUp >= 22f * density && dxAbs <= maxFlickHoriz && dyUp >= dxAbs * 1.15f))) {
-                            if (!ps.flickUpActive && dyUp >= 22f * density) {
+                        val flickRes = if (supportsFlickUp) {
+                            FlickUpGesture.evaluate(
+                                downX = ps.pressX,
+                                downY = ps.pressY,
+                                curX = x,
+                                curY = y,
+                                keyWidthPx = key.rect.width(),
+                                keyHeightPx = key.rect.height(),
+                                density = density,
+                                touchSlopPx = touchSlop,
+                                wasActive = ps.flickUpActive,
+                                hasDriftedKey = ps.driftedKey
+                            )
+                        } else {
+                            FlickUpGesture.Result.OUTSIDE
+                        }
+                        if (flickRes == FlickUpGesture.Result.ACTIVE) {
+                            if (!ps.flickUpActive) {
                                 ps.flickUpActive = true
                                 if (pId == activeLongPressPointerId) {
                                     handler.removeCallbacks(longPressRunnable)
                                 }
                                 InputFeedbacks.hapticFeedback(this)
                                 invalidateWithPopup(hadNegativePopup = key.rect.top < 64f * density)
-                            } else if (ps.flickUpActive && (dyUp < 14f * density || dxAbs > maxFlickHoriz * 1.4f)) {
-                                ps.flickUpActive = false
-                                invalidateWithPopup(hadNegativePopup = key.rect.top < 64f * density)
                             }
-                        } else if (supportsFlickUp && dyUp > touchSlop && dyUp >= dxAbs * 1.25f && dxAbs <= maxFlickHoriz) {
-                            // Inside upward flick corridor before threshold: cancel long-press without retargeting to upper row
-                            if (pId == activeLongPressPointerId) {
+                        } else if (ps.flickUpActive) {
+                            ps.flickUpActive = false
+                            invalidateWithPopup(hadNegativePopup = key.rect.top < 64f * density)
+                        } else if (flickRes == FlickUpGesture.Result.CORRIDOR) {
+                            // Inside strict straight-up corridor before activation threshold:
+                            // cancel long-press without retargeting to the row above
+                            if (pId == activeLongPressPointerId && ps.pressY - y > touchSlop * 1.5f) {
                                 handler.removeCallbacks(longPressRunnable)
                             }
                         } else if (abs(x - ps.downX) > touchSlop * 1.5f || abs(y - ps.downY) > touchSlop * 1.5f) {
@@ -2169,6 +2185,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
                                         ps.key = drifted
                                         ps.pressX = x
                                         ps.pressY = y
+                                        ps.driftedKey = true
                                         invalidateWithPopup(hadNegativePopup = key.rect.top < 64f * density || drifted.rect.top < 64f * density)
                                     } else if (drifted == null) {
                                         // Dragged outside keyboard: cancel press cleanly

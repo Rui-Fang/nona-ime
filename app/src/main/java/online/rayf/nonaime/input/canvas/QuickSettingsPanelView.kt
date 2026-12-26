@@ -60,15 +60,17 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
 
     init {
         orientation = VERTICAL
+        isClickable = true
         setPadding(dp(6), dp(6), dp(6), dp(6))
     }
 
     fun applyThemeAndRefresh(t: Theme) {
         theme = t
+        val borderOn = ThemeManager.prefs.keyBorder.getValue()
         if (t is Theme.Custom) {
             background = null
         } else {
-            setBackgroundColor(t.keyboardColor)
+            setBackgroundColor(if (borderOn) t.backgroundColor else t.keyboardColor)
         }
         rebuildGrid()
     }
@@ -135,19 +137,35 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
                     orientation = VERTICAL
                     gravity = Gravity.CENTER
                     setPadding(dp(2), dp(6), dp(2), dp(6))
-                    val card = GradientDrawable().apply {
+                    val mask = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
                         cornerRadius = dp(10).toFloat()
-                        if (spec.active) {
-                            val blendRatio = if (theme.isDark) 0.24f else 0.16f
-                            val tinted = ColorUtils.blendARGB(theme.keyBackgroundColor, theme.accentKeyBackgroundColor, blendRatio)
-                            setColor(tinted)
-                            setStroke(dp(1), (0x55 shl 24) or (theme.accentKeyBackgroundColor and 0x00FFFFFF))
-                        } else {
-                            setColor(theme.keyBackgroundColor)
-                        }
+                        setColor(0xFFFFFFFF.toInt())
                     }
-                    background = RippleDrawable(ColorStateList.valueOf(theme.keyPressHighlightColor), card, card)
+                    val content: GradientDrawable? = if (borderOn) {
+                        GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(10).toFloat()
+                            if (spec.active) {
+                                val blendRatio = if (theme.isDark) 0.24f else 0.16f
+                                val tinted = ColorUtils.blendARGB(theme.keyBackgroundColor, theme.accentKeyBackgroundColor, blendRatio)
+                                setColor(tinted)
+                                setStroke(dp(1), (0x55 shl 24) or (theme.accentKeyBackgroundColor and 0x00FFFFFF))
+                            } else {
+                                setColor(theme.keyBackgroundColor)
+                            }
+                        }
+                    } else if (spec.active) {
+                        GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(10).toFloat()
+                            val alpha = if (theme.isDark) 0x30 else 0x1E
+                            setColor(ColorUtils.setAlphaComponent(theme.accentKeyBackgroundColor, alpha))
+                        }
+                    } else {
+                        null
+                    }
+                    background = RippleDrawable(ColorStateList.valueOf(theme.keyPressHighlightColor), content, mask)
                     setOnClickListener {
                         InputFeedbacks.hapticFeedback(this)
                         listener?.onQuickAction(spec.id)

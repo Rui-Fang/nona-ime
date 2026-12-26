@@ -237,11 +237,16 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
                     rowH
                 )
             }
-            val fontSp = NonaPrefs.getInstance().keyboard.candidateFontSize.getValue().toFloat()
+            val kb = NonaPrefs.getInstance().keyboard
+            val fontSp = kb.candidateFontSize.getValue().toFloat()
             val tf = customTypeface ?: Typeface.DEFAULT
+            val isPrimary = lastIsComposing && item.engineIndex >= 0 && item.engineIndex == primaryEngineIndex
+            val useColor = isPrimary && kb.candidateHighlightFirst.getValue()
+            val useBold = isPrimary && kb.candidateBoldFirst.getValue()
             holder.tv.text = CandidateStripView.sanitizeDisplay(c.display, maxCodePoints = 48)
             holder.tv.textSize = fontSp
             holder.tv.typeface = tf
+            holder.tv.paint.isFakeBoldText = useBold
             if (c.comment.isNotEmpty()) {
                 holder.commentTv.text = c.comment
                 holder.commentTv.textSize = fontSp * 0.62f
@@ -252,7 +257,7 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
             }
             if (t != null) {
                 holder.tv.setTextColor(
-                    if (item.engineIndex >= 0 && item.engineIndex == primaryEngineIndex) t.accentKeyBackgroundColor else t.candidateTextColor
+                    if (useColor) t.accentKeyBackgroundColor else t.candidateTextColor
                 )
                 holder.commentTv.setTextColor(t.candidateCommentColor)
                 holder.root.background = touchRipple(t, 6f)
@@ -486,6 +491,12 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
     fun resetFilters() {
         singleCharOnly = false
         refreshPinnedStyle()
+    }
+
+    fun refreshFirstCandidateStyle() {
+        if (currentCandidates.isNotEmpty()) {
+            gridAdapter.notifyDataSetChanged()
+        }
     }
 
     fun update(

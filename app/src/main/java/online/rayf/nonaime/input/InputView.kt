@@ -97,6 +97,9 @@ class InputView(
     private var sensitiveField: Boolean = false
     private var passwordField: Boolean = false
     private var lastShiftTapTimeMs: Long = 0L
+    private var lastQuickSettingsToggleMs: Long = 0L
+    private var lastEditorPackage: String? = null
+    private var lastEditorFieldId: Int = 0
 
     // English mode smart UX state (double-space period + autocorrect revert)
     private var lastEnglishSpaceTimeMs: Long = 0L
@@ -308,7 +311,9 @@ class InputView(
         topBar.updateOpenCcMode(NonaPrefs.getInstance().engine.resolveOpenCcMode())
         keyboardView.applyTheme(t, tf)
         expandedPanel?.applyTheme(t, tf)
-        quickSettingsPanel?.applyThemeAndRefresh(t)
+        if (activePanel == ActivePanel.QUICK_SETTINGS) {
+            quickSettingsPanel?.applyThemeAndRefresh(t)
+        }
         clipboardPanel?.applyTheme(t)
         symbolPanel?.applyTheme(t)
         textEditPanel?.applyTheme(t)
@@ -322,26 +327,58 @@ class InputView(
         val bottomDp = if (isLandscape) kb.keyboardBottomPaddingLandscape.getValue() else kb.keyboardBottomPadding.getValue()
         val leftPad = dp(sideDp) + systemNavLeftPx
         val rightPad = dp(sideDp) + systemNavRightPx
-        preeditBar.setPadding(leftPad, 0, rightPad, 0)
-        keyboardContainer.setPadding(
-            leftPad,
-            0,
-            rightPad,
-            dp(bottomDp) + systemNavBarBottomPx
-        )
+        val bottomPad = dp(bottomDp) + systemNavBarBottomPx
+        var layoutChanged = false
+        if (preeditBar.paddingLeft != leftPad || preeditBar.paddingRight != rightPad) {
+            preeditBar.setPadding(leftPad, 0, rightPad, 0)
+            layoutChanged = true
+        }
+        if (keyboardContainer.paddingLeft != leftPad ||
+            keyboardContainer.paddingRight != rightPad ||
+            keyboardContainer.paddingBottom != bottomPad
+        ) {
+            keyboardContainer.setPadding(leftPad, 0, rightPad, bottomPad)
+            layoutChanged = true
+        }
         val topBarH = computeTopBarHeightPx()
         val topLp = topBar.layoutParams as LayoutParams
         if (topLp.height != topBarH) {
             topLp.height = topBarH
             topBar.layoutParams = topLp
+            layoutChanged = true
         }
         val targetH = computeKeyboardHeightPx()
         val lp = bodySlot.layoutParams as LayoutParams
         if (lp.height != targetH) {
             lp.height = targetH
             bodySlot.layoutParams = lp
+            layoutChanged = true
         }
-        requestLayout()
+        if (layoutChanged) {
+            requestLayout()
+        }
+    }
+
+    fun onEngineSettingChanged() {
+        val prefs = NonaPrefs.getInstance()
+        syncEngineConfig()
+        topBar.updateOpenCcMode(prefs.engine.resolveOpenCcMode())
+        if (activePanel == ActivePanel.QUICK_SETTINGS) {
+            quickSettingsPanel?.rebuildGrid()
+        }
+        if (lastSnapshot.composing || lastSnapshot.candidates.isNotEmpty()) {
+            val maxC = if (activePanel == ActivePanel.EXPANDED_CANDIDATES) {
+                NonaEngineManager.UNLIMITED_CANDS
+            } else {
+                NonaEngineManager.DEFAULT_STRIP_CANDS
+            }
+            renderSnapshot(NonaEngineManager.refreshSnapshot(maxCands = maxC))
+        }
+    }
+
+    fun onCandidateAppearanceChanged() {
+        topBar.candidateStrip.refreshFirstCandidateStyle()
+        expandedPanel?.refreshFirstCandidateStyle()
     }
 
     fun syncLayoutFromPrefs() {
@@ -443,8 +480,18 @@ class InputView(
         preferNumber: Boolean,
         restarting: Boolean = false,
         enterActionLabel: String,
-        surroundingBefore: String
+        surroundingBefore: String,
+        editorPackage: String? = null,
+        editorFieldId: Int = 0
     ) {
+        val nowMs = SystemClock.uptimeMillis()
+        val sameEditor = editorPackage == lastEditorPackage && editorFieldId == lastEditorFieldId
+        val preserveQuickSettings = activePanel == ActivePanel.QUICK_SETTINGS &&
+            !preferNumber && !preferEnglish &&
+            (restarting || (sameEditor && (nowMs - lastQuickSettingsToggleMs) in 0L..1500L))
+        lastEditorPackage = editorPackage
+        lastEditorFieldId = editorFieldId
+
         sensitiveField = isSensitive
         passwordField = isPassword
         clearEnglishTransientStates()
@@ -488,7 +535,9 @@ class InputView(
             topBar.clearClipboardSuggestion()
         }
         val resetOnFocus = NonaPrefs.getInstance().keyboard.focusChangeResetKeyboard.getValue()
-        if (!restarting && resetOnFocus) {
+        if (preserveQuickSettings) {
+            syncEngineConfig()
+        } else if (!restarting && resetOnFocus) {
             showPanel(ActivePanel.KEYBOARD)
             val targetLayout = when {
                 preferNumber -> KeyboardCanvasView.LayoutKind.NUMBER
@@ -516,7 +565,9 @@ class InputView(
         }
         renderSnapshot(snap)
         maybeApplyEnglishAutoCaps()
-        ViewCompat.requestApplyInsets(this)
+        if (!preserveQuickSettings) {
+            ViewCompat.requestApplyInsets(this)
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -1865,8 +1916,8 @@ class InputView(
                 showPanel(ActivePanel.KEYBOARD)
             }
             QuickSettingsPanelView.ActionId.CYCLE_OPENCC -> {
+                lastQuickSettingsToggleMs = SystemClock.uptimeMillis()
                 toggleOpenCcTraditional()
-                quickSettingsPanel?.rebuildGrid()
             }
             QuickSettingsPanelView.ActionId.VOICE -> triggerVoiceEntry(fromSpaceHold = false)
             QuickSettingsPanelView.ActionId.CLIPBOARD -> showPanel(ActivePanel.CLIPBOARD, "剪贴板与常用语")
@@ -1875,22 +1926,19 @@ class InputView(
             QuickSettingsPanelView.ActionId.EXTERNAL_DICTS -> launchSettings("external_dicts")
             QuickSettingsPanelView.ActionId.USER_DICT -> launchSettings("user_dict")
             QuickSettingsPanelView.ActionId.TOGGLE_PREDICTION -> {
+                lastQuickSettingsToggleMs = SystemClock.uptimeMillis()
                 val p = prefs.engine.enablePrediction
                 p.setValue(!p.getValue())
-                syncEngineConfig()
-                quickSettingsPanel?.rebuildGrid()
             }
             QuickSettingsPanelView.ActionId.TOGGLE_BORDER -> {
+                lastQuickSettingsToggleMs = SystemClock.uptimeMillis()
                 val p = ThemeManager.prefs.keyBorder
                 p.setValue(!p.getValue())
-                applyTheme(ThemeManager.activeTheme)
-                quickSettingsPanel?.rebuildGrid()
             }
             QuickSettingsPanelView.ActionId.TOGGLE_T9_MIXED -> {
+                lastQuickSettingsToggleMs = SystemClock.uptimeMillis()
                 val p = prefs.engine.enableT9MixedEnglish
                 p.setValue(!p.getValue())
-                syncEngineConfig()
-                quickSettingsPanel?.rebuildGrid()
             }
             QuickSettingsPanelView.ActionId.TOOLBAR_SETTINGS -> launchSettings("toolbar")
             QuickSettingsPanelView.ActionId.EMOJI -> showPanel(ActivePanel.SYMBOLS, "表情")

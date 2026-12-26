@@ -54,8 +54,9 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     private val onThemeChangeListener = ThemeManager.OnThemeChangeListener { theme ->
         inputView?.post {
             inputView?.applyTheme(theme)
-            updateNavigationBar(theme)
-            inputView?.let { ViewCompat.requestApplyInsets(it) }
+            if (updateNavigationBar(theme)) {
+                inputView?.let { ViewCompat.requestApplyInsets(it) }
+            }
         }
     }
 
@@ -76,9 +77,14 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     }
 
     @Keep
-    private val enginePrefListener = PrefGroup.OnChangeListener { _ ->
+    private val enginePrefListener = PrefGroup.OnChangeListener { key ->
+        val eng = NonaPrefs.getInstance().engine
         inputView?.post {
-            inputView?.syncLayoutFromPrefs()
+            if (key == eng.enableShuangpin.key || key == eng.shuangpinScheme.key) {
+                inputView?.syncLayoutFromPrefs()
+            } else {
+                inputView?.onEngineSettingChanged()
+            }
         }
     }
 
@@ -90,12 +96,39 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     }
 
     @Keep
-    private val categoryPrefListener = PrefGroup.OnChangeListener { _ ->
+    private val categoryPrefListener = PrefGroup.OnChangeListener { key ->
+        val prefs = NonaPrefs.getInstance()
+        val kb = prefs.keyboard
+        val sym = prefs.symbols
+        val adv = prefs.advanced
         inputView?.post {
-            inputView?.syncLayoutFromPrefs()
-            inputView?.applyTheme(ThemeManager.activeTheme)
-            updateNavigationBar(ThemeManager.activeTheme)
-            inputView?.let { ViewCompat.requestApplyInsets(it) }
+            val view = inputView ?: return@post
+            when (key) {
+                kb.chineseLayoutMode.key -> view.syncLayoutFromPrefs()
+                kb.candidateHighlightFirst.key,
+                kb.candidateBoldFirst.key -> view.onCandidateAppearanceChanged()
+                kb.candidateEmojiMode.key -> view.onEngineSettingChanged()
+                kb.toolbarItems.key -> view.topBar.rebuildIdleButtons()
+                kb.flickUpSecondary.key,
+                kb.keyPopupPreview.key -> view.keyboardView.refreshInteractionSettings()
+                kb.keepLettersUppercase.key,
+                sym.t9SideSymbols.key,
+                sym.numberSideSymbols.key -> view.applyTheme(ThemeManager.activeTheme)
+                kb.candidateFontSize.key,
+                kb.keyboardHeightPercent.key,
+                kb.keyboardHeightPercentLandscape.key,
+                kb.keyboardSidePadding.key,
+                kb.keyboardSidePaddingLandscape.key,
+                kb.keyboardBottomPadding.key,
+                kb.keyboardBottomPaddingLandscape.key -> {
+                    view.applyTheme(ThemeManager.activeTheme)
+                    view.updateKeyboardPaddingAndHeight()
+                }
+                adv.ignoreSystemWindowInsets.key -> {
+                    ViewCompat.requestApplyInsets(view)
+                }
+                else -> {}
+            }
         }
     }
 
@@ -204,7 +237,9 @@ class NonaInputMethodService : LifecycleInputMethodService() {
             preferNumber = preferNumber,
             restarting = restarting,
             enterActionLabel = enterLabel,
-            surroundingBefore = surrounding
+            surroundingBefore = surrounding,
+            editorPackage = info?.packageName,
+            editorFieldId = info?.fieldId ?: 0
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val pending = pendingInlineResponse as? InlineSuggestionsResponse
@@ -349,11 +384,11 @@ class NonaInputMethodService : LifecycleInputMethodService() {
         }
     }
 
-    private fun updateNavigationBar(theme: Theme) {
-        val w = window?.window ?: return
-        runCatching {
+    private fun updateNavigationBar(theme: Theme): Boolean {
+        val w = window?.window ?: return false
+        return runCatching {
             navBarManager.evaluate(w, isVirtualKeyboard = true)
-        }
+        }.getOrDefault(false)
     }
 
     private fun resolveEnterActionLabel(info: EditorInfo?): String {

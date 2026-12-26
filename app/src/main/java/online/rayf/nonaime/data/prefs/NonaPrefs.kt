@@ -163,6 +163,8 @@ class NonaPrefs(private val sp: SharedPreferences) {
         val keyboardBottomPaddingLandscape = int("keyboard_bottom_padding_landscape", 0, 0, 100, 1, "dp")
 
         val candidateFontSize = int("candidate_font_size", 19, 14, 26, 1, "sp")
+        val candidateHighlightFirst = bool("candidate_highlight_first", true)
+        val candidateBoldFirst = bool("candidate_bold_first", true)
         val candidateEmojiMode = enum("candidate_emoji_mode", CandidateEmojiMode.Demoted)
     }
 

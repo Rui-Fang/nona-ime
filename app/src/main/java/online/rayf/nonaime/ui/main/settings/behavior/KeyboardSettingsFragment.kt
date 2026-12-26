@@ -5,12 +5,18 @@
 package online.rayf.nonaime.ui.main.settings.behavior
 
 import android.content.Intent
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.TypedValue
+import android.view.Gravity
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,6 +40,7 @@ import online.rayf.nonaime.ui.common.SettingsScreenFragment
 import online.rayf.nonaime.ui.common.withLoadingDialog
 import online.rayf.nonaime.ui.main.settings.SettingsRoute
 import online.rayf.nonaime.utils.InputMethodUtil
+import online.rayf.nonaime.utils.dp
 import online.rayf.nonaime.utils.navigateWithAnim
 import online.rayf.nonaime.utils.toast
 import online.rayf.nonaime.utils.vibrator
@@ -47,17 +54,23 @@ class KeyboardSettingsFragment : SettingsScreenFragment() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         voiceModelZipLauncher =
-            registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-                if (uri == null) return@registerForActivityResult
+            registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+                if (uris.isEmpty()) return@registerForActivityResult
                 val ctx = requireContext()
                 lifecycleScope.withLoadingDialog(ctx) {
                     try {
-                        val stream = ctx.contentResolver.openInputStream(uri)
-                            ?: throw IllegalStateException("Cannot open selected file")
-                        val result = stream.use { VoiceModelImporter.importZip(ctx, it) }
+                        var importedStreaming = false
+                        var importedRefine = false
+                        for (uri in uris) {
+                            val stream = ctx.contentResolver.openInputStream(uri)
+                                ?: throw IllegalStateException("Cannot open selected file")
+                            val result = stream.use { VoiceModelImporter.importZip(ctx, it) }
+                            if (result.importedStreaming) importedStreaming = true
+                            if (result.importedRefine) importedRefine = true
+                        }
                         val parts = buildList {
-                            if (result.importedStreaming) add(ctx.getString(R.string.voice_import_kind_streaming))
-                            if (result.importedRefine) add(ctx.getString(R.string.voice_import_kind_refine))
+                            if (importedStreaming) add(ctx.getString(R.string.voice_import_kind_streaming))
+                            if (importedRefine) add(ctx.getString(R.string.voice_import_kind_refine))
                         }
                         if (isAdded) {
                             refreshVoiceInventoryAsync()
@@ -111,12 +124,93 @@ class KeyboardSettingsFragment : SettingsScreenFragment() {
 
     private fun showQuickDeployVoiceDialog() {
         val ctx = context ?: return
-        MaterialAlertDialogBuilder(ctx)
+        val inv = voiceInventory ?: LocalVoiceEngine.cachedModels()
+        val pass1State = ctx.getString(
+            if (inv?.streaming != null) R.string.voice_model_state_installed
+            else R.string.voice_model_state_not_installed
+        )
+        val pass2State = ctx.getString(
+            if (inv?.refine != null) R.string.voice_model_state_installed
+            else R.string.voice_model_state_not_installed
+        )
+
+        val onSurface = MaterialColors.getColor(ctx, com.google.android.material.R.attr.colorOnSurface, 0xFF1F1F1F.toInt())
+        val onSurfaceVar = MaterialColors.getColor(ctx, com.google.android.material.R.attr.colorOnSurfaceVariant, 0xFF666666.toInt())
+        val primary = MaterialColors.getColor(ctx, androidx.appcompat.R.attr.colorPrimary, 0xFF1A73E8.toInt())
+
+        val container = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ctx.dp(20), ctx.dp(12), ctx.dp(20), ctx.dp(4))
+        }
+        val intro = TextView(ctx).apply {
+            text = ctx.getString(R.string.voice_quick_deploy_body)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(onSurfaceVar)
+            setLineSpacing(ctx.dp(2).toFloat(), 1f)
+            setPadding(ctx.dp(4), 0, ctx.dp(4), ctx.dp(12))
+        }
+        container.addView(intro)
+
+        var dialog: androidx.appcompat.app.AlertDialog? = null
+        fun addActionRow(title: String, subtitle: String, emphasizeTitle: Boolean = false, onClick: () -> Unit) {
+            val outValue = TypedValue()
+            ctx.theme.resolveAttribute(android.R.attr.selectableItemBackground, outValue, true)
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(outValue.resourceId)
+                isClickable = true
+                isFocusable = true
+                setPadding(ctx.dp(8), ctx.dp(11), ctx.dp(8), ctx.dp(11))
+                setOnClickListener {
+                    dialog?.dismiss()
+                    onClick()
+                }
+            }
+            val titleTv = TextView(ctx).apply {
+                text = title
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(if (emphasizeTitle) primary else onSurface)
+            }
+            val subTv = TextView(ctx).apply {
+                text = subtitle
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(onSurfaceVar)
+                setPadding(0, ctx.dp(2), 0, 0)
+            }
+            row.addView(titleTv)
+            row.addView(subTv)
+            container.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        addActionRow(
+            title = ctx.getString(R.string.voice_download_pass1),
+            subtitle = ctx.getString(R.string.voice_download_pass1_sub, pass1State),
+            onClick = { openExternalUrl(DEFAULT_VOICE_PASS1_URL) }
+        )
+        addActionRow(
+            title = ctx.getString(R.string.voice_download_pass2),
+            subtitle = ctx.getString(R.string.voice_download_pass2_sub, pass2State),
+            onClick = { openExternalUrl(DEFAULT_VOICE_PASS2_URL) }
+        )
+        addActionRow(
+            title = ctx.getString(R.string.voice_import_downloaded),
+            subtitle = ctx.getString(R.string.voice_import_downloaded_sub),
+            emphasizeTitle = true,
+            onClick = { launchVoiceZipPicker() }
+        )
+
+        dialog = MaterialAlertDialogBuilder(ctx)
             .setTitle(R.string.voice_quick_deploy_title)
-            .setMessage(R.string.voice_quick_deploy_body)
-            .setPositiveButton(R.string.voice_import_downloaded) { _, _ -> launchVoiceZipPicker() }
-            .setNeutralButton(R.string.voice_download_pass1) { _, _ -> openExternalUrl(DEFAULT_VOICE_PASS1_URL) }
-            .setNegativeButton(R.string.voice_download_pass2) { _, _ -> openExternalUrl(DEFAULT_VOICE_PASS2_URL) }
+            .setView(container)
+            .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
@@ -147,6 +241,8 @@ class KeyboardSettingsFragment : SettingsScreenFragment() {
         // Candidates
         section(R.string.settings_cat_candidates)
         slider(R.string.candidate_font_size, kb.candidateFontSize)
+        switch(R.string.candidate_highlight_first, kb.candidateHighlightFirst, R.string.candidate_highlight_first_summary)
+        switch(R.string.candidate_bold_first, kb.candidateBoldFirst, R.string.candidate_bold_first_summary)
         enumChoice(R.string.candidate_emoji_mode, kb.candidateEmojiMode, CandidateEmojiMode.entries)
 
         // Voice Input
@@ -286,7 +382,7 @@ class KeyboardSettingsFragment : SettingsScreenFragment() {
 
     companion object {
         private const val DEFAULT_VOICE_PASS1_URL =
-            "https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models"
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30.tar.bz2"
         private const val DEFAULT_VOICE_PASS2_URL =
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
     }

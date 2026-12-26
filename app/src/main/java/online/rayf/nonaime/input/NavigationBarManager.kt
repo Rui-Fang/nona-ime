@@ -22,18 +22,29 @@ class NavigationBarManager {
 
     private var shouldUpdateNavbarForeground = false
     private var shouldUpdateNavbarBackground = false
+    private var lastWindowHash = 0
+    private var lastDecorFits: Boolean? = null
+    private var lastEnforceContrast: Boolean? = null
+    private var lastLightNav: Boolean? = null
+    private var lastNavColor: Int? = null
 
-    private fun Window.useSystemNavbarBackground(enabled: Boolean) {
+    private fun Window.useSystemNavbarBackground(enabled: Boolean): Boolean {
         // On Android 15+ (SDK 35+), edge-to-edge is enforced; explicitly disable decorFitsSystemWindows
         // so IME views consistently receive navigation bar window insets (except One UI 7).
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            WindowCompat.setDecorFitsSystemWindows(this, enabled)
-        } else if (!DeviceUtil.isSamsungOneUI) {
-            WindowCompat.setDecorFitsSystemWindows(this, false)
+        val target = when {
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM -> enabled
+            !DeviceUtil.isSamsungOneUI -> false
+            else -> return false
         }
+        if (lastDecorFits == target) return false
+        lastDecorFits = target
+        WindowCompat.setDecorFitsSystemWindows(this, target)
+        return true
     }
 
-    private fun Window.setNavbarBackgroundColor(@ColorInt color: Int) {
+    private fun Window.setNavbarBackgroundColor(@ColorInt color: Int): Boolean {
+        if (lastNavColor == color) return false
+        lastNavColor = color
         /**
          * Why on earth does it deprecated? It says
          * https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-15.0.0_r3/core/java/android/view/Window.java#2720
@@ -42,65 +53,86 @@ class NavigationBarManager {
          */
         @Suppress("DEPRECATION")
         navigationBarColor = color
+        return true
     }
 
-    private fun Window.enforceNavbarContrast(enforced: Boolean) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            isNavigationBarContrastEnforced = enforced
-        }
+    private fun Window.enforceNavbarContrast(enforced: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        if (lastEnforceContrast == enforced) return false
+        lastEnforceContrast = enforced
+        isNavigationBarContrastEnforced = enforced
+        return true
     }
 
-    private fun evaluateWithVirtualKeyboard(window: Window) {
+    private fun evaluateWithVirtualKeyboard(window: Window): Boolean {
+        var changed = false
         when (navbarBackground) {
             NavbarBackground.None -> {
                 shouldUpdateNavbarForeground = false
                 shouldUpdateNavbarBackground = false
-                window.useSystemNavbarBackground(true)
-                window.enforceNavbarContrast(true)
+                if (window.useSystemNavbarBackground(true)) changed = true
+                if (window.enforceNavbarContrast(true)) changed = true
             }
             NavbarBackground.ColorOnly -> {
                 shouldUpdateNavbarForeground = true
                 shouldUpdateNavbarBackground = true
-                window.useSystemNavbarBackground(true)
-                window.enforceNavbarContrast(false)
+                if (window.useSystemNavbarBackground(true)) changed = true
+                if (window.enforceNavbarContrast(false)) changed = true
             }
             NavbarBackground.Full -> {
                 shouldUpdateNavbarForeground = true
                 shouldUpdateNavbarBackground = false
-                window.useSystemNavbarBackground(false)
-                window.setNavbarBackgroundColor(Color.TRANSPARENT)
-                window.enforceNavbarContrast(false)
+                if (window.useSystemNavbarBackground(false)) changed = true
+                if (window.setNavbarBackgroundColor(Color.TRANSPARENT)) changed = true
+                if (window.enforceNavbarContrast(false)) changed = true
                 // it seems One UI 7.0 (Android 15) does not allow drawing behind navbar
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && DeviceUtil.isSamsungOneUI) {
                     shouldUpdateNavbarBackground = true
                 }
             }
         }
+        return changed
     }
 
-    fun evaluate(window: Window, isVirtualKeyboard: Boolean) {
+    fun evaluate(window: Window, isVirtualKeyboard: Boolean): Boolean {
+        val wh = System.identityHashCode(window)
+        if (wh != lastWindowHash) {
+            lastWindowHash = wh
+            lastDecorFits = null
+            lastEnforceContrast = null
+            lastLightNav = null
+            lastNavColor = null
+        }
+        var changed = false
         if (isVirtualKeyboard) {
-            evaluateWithVirtualKeyboard(window)
+            if (evaluateWithVirtualKeyboard(window)) changed = true
         } else {
             // always color navbar to avoid CandidatesView being drawn behind it
             shouldUpdateNavbarForeground = true
             shouldUpdateNavbarBackground = true
-            window.useSystemNavbarBackground(true)
-            window.enforceNavbarContrast(false)
+            if (window.useSystemNavbarBackground(true)) changed = true
+            if (window.enforceNavbarContrast(false)) changed = true
         }
-        update(window)
+        if (update(window)) changed = true
+        return changed
     }
 
-    private fun update(window: Window) {
+    private fun update(window: Window): Boolean {
+        var changed = false
         val theme = ThemeManager.activeTheme
         if (shouldUpdateNavbarForeground) {
-            WindowCompat.getInsetsController(window, window.decorView)
-                .isAppearanceLightNavigationBars = !theme.isDark
+            val wantLight = !theme.isDark
+            if (lastLightNav != wantLight) {
+                lastLightNav = wantLight
+                WindowCompat.getInsetsController(window, window.decorView)
+                    .isAppearanceLightNavigationBars = wantLight
+                changed = true
+            }
         }
         if (shouldUpdateNavbarBackground) {
-            window.setNavbarBackgroundColor(
-                if (!keyBorder && theme is Theme.Builtin) theme.keyboardColor else theme.backgroundColor
-            )
+            val targetColor = if (!keyBorder && theme is Theme.Builtin) theme.keyboardColor else theme.backgroundColor
+            if (window.setNavbarBackgroundColor(targetColor)) changed = true
         }
+        return changed
     }
 }

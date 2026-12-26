@@ -2,12 +2,18 @@ package online.rayf.nonaime.input
 
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.os.Build
+import android.os.Bundle
 import android.os.SystemClock
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InlineSuggestionsRequest
+import android.view.inputmethod.InlineSuggestionsResponse
 import androidx.annotation.Keep
+import androidx.annotation.RequiresApi
 import androidx.core.view.ViewCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -30,8 +36,19 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     private val cursorTracker = CursorTracker()
     private var isSelecting = false
     private var manualSelecting = false
+    private var isPasswordField = false
     private var rawHostSelEnd = 0
     private var lastConfig: Configuration? = null
+    private var pendingInlineResponse: Any? = null
+
+    // Backspace glide-delete session state
+    private var glideDeleteActive = false
+    private var lastGlideEndMs = 0L
+    private var glideBeforeText = ""
+    private var glideSteps = IntArray(0)
+    private var glideCurrentLen = 0
+    private var glideHostAnchor = -1
+    private var glideUsingHostSelection = false
 
     @Keep
     private val onThemeChangeListener = ThemeManager.OnThemeChangeListener { theme ->
@@ -159,6 +176,7 @@ class NonaInputMethodService : LifecycleInputMethodService() {
                 variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
                 variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             ) || (cls == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+        isPasswordField = isPassword
 
         val isEmailOrUri = cls == InputType.TYPE_CLASS_TEXT && (
             variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
@@ -188,7 +206,40 @@ class NonaInputMethodService : LifecycleInputMethodService() {
             enterActionLabel = enterLabel,
             surroundingBefore = surrounding
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val pending = pendingInlineResponse as? InlineSuggestionsResponse
+            if (pending != null) {
+                pendingInlineResponse = null
+                view.onInlineSuggestionsResponse(pending)
+            }
+        }
         updateNavigationBar(ThemeManager.activeTheme)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest? {
+        if (!NonaPrefs.getInstance().keyboard.inlineSuggestions.getValue()) {
+            return null
+        }
+        pendingInlineResponse = null
+        InlineAutofillHelper.cancelPendingInflations()
+        inputView?.clearInlineSuggestions()
+        return InlineAutofillHelper.createRequest(this, ThemeManager.activeTheme)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        if (!NonaPrefs.getInstance().keyboard.inlineSuggestions.getValue()) {
+            return false
+        }
+        val view = inputView
+        return if (view != null) {
+            pendingInlineResponse = null
+            view.onInlineSuggestionsResponse(response)
+        } else {
+            pendingInlineResponse = response
+            true
+        }
     }
 
     override fun onUpdateSelection(
@@ -201,26 +252,33 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         rawHostSelEnd = newSelEnd.coerceAtLeast(0)
-        // Sync text-editing selection state with host editor while preserving manual Shift-toggle across anchor crossings
-        val hasSelection = newSelStart != newSelEnd
-        if (!hasSelection && isSelecting && oldSelStart != oldSelEnd && !manualSelecting) {
-            setTextSelecting(false)
-        } else if (hasSelection && !isSelecting) {
-            setTextSelecting(true)
+        if (glideDeleteActive) {
+            cursorTracker.consume(newSelStart, newSelEnd)
+            return
         }
+        val nowMs = SystemClock.uptimeMillis()
+        var matchedOwn = false
         if (!NonaPrefs.getInstance().advanced.ignoreSystemCursor.getValue()) {
-            val matchedOwn = cursorTracker.onHostSelectionUpdate(
+            matchedOwn = cursorTracker.onHostSelectionUpdate(
                 oldSelStart = oldSelStart,
                 oldSelEnd = oldSelEnd,
                 newSelStart = newSelStart,
                 newSelEnd = newSelEnd,
                 candidatesStart = candidatesStart,
                 candidatesEnd = candidatesEnd,
-                nowMs = SystemClock.uptimeMillis()
+                nowMs = nowMs
             )
             if (oldSelStart != newSelStart || oldSelEnd != newSelEnd) {
                 inputView?.onExternalCursorJump(fromOwnCommit = matchedOwn)
             }
+        }
+        // Sync text-editing selection state with host editor while ignoring transient own glide-delete selections
+        val recentGlide = lastGlideEndMs > 0L && (nowMs - lastGlideEndMs) in 0L..250L
+        val hasSelection = newSelStart != newSelEnd
+        if (!hasSelection && isSelecting && oldSelStart != oldSelEnd && !manualSelecting) {
+            setTextSelecting(false)
+        } else if (hasSelection && !isSelecting && !matchedOwn && !recentGlide) {
+            setTextSelecting(true)
         }
     }
 
@@ -244,6 +302,12 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        cancelGlideDelete()
+        isPasswordField = false
+        pendingInlineResponse = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            InlineAutofillHelper.cancelPendingInflations()
+        }
         manualSelecting = false
         setTextSelecting(false)
         inputView?.onFinishInput()
@@ -254,6 +318,12 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     }
 
     override fun onFinishInput() {
+        cancelGlideDelete()
+        isPasswordField = false
+        pendingInlineResponse = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            InlineAutofillHelper.cancelPendingInflations()
+        }
         manualSelecting = false
         setTextSelecting(false)
         inputView?.onFinishInput()
@@ -308,6 +378,179 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     fun readSurroundingContextBeforeCursor(): String = runCatching {
         SurroundingContextExtractor.extractContextBeforeCursor(currentInputConnection)
     }.getOrDefault("")
+
+    fun peekCharBeforeCursor(): Char? = runCatching {
+        currentInputConnection?.getTextBeforeCursor(1, 0)?.firstOrNull()
+    }.getOrNull()
+
+    fun peekTextBeforeCursor(maxChars: Int): String = runCatching {
+        currentInputConnection?.getTextBeforeCursor(maxChars, 0)?.toString()
+    }.getOrNull().orEmpty()
+
+    fun shouldAutoCapitalizeEnglish(): Boolean {
+        val info = currentInputEditorInfo ?: return false
+        val ic = currentInputConnection ?: return false
+        val inputType = info.inputType
+        val cls = inputType and InputType.TYPE_MASK_CLASS
+        if (cls != InputType.TYPE_CLASS_TEXT) return false
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        if (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
+            variation == InputType.TYPE_TEXT_VARIATION_URI ||
+            variation == InputType.TYPE_TEXT_VARIATION_FILTER
+        ) {
+            return false
+        }
+        val explicitCaps = inputType and (
+            InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or
+                InputType.TYPE_TEXT_FLAG_CAP_WORDS or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            )
+        val reqModes = if (explicitCaps != 0) explicitCaps else InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        return runCatching { ic.getCursorCapsMode(reqModes) != 0 }.getOrDefault(false)
+    }
+
+    fun replaceBeforeCursor(deleteChars: Int, replacement: String) {
+        val ic = currentInputConnection ?: return
+        val del = deleteChars.coerceAtLeast(0)
+        val now = SystemClock.uptimeMillis()
+        val base = (cursorTracker.latest.start - del).coerceAtLeast(0)
+        cursorTracker.onDelete(now)
+        cursorTracker.predict(base, base)
+        if (replacement.isNotEmpty()) {
+            cursorTracker.onCommitText(replacement.length, now)
+        }
+        ic.beginBatchEdit()
+        try {
+            if (del > 0) {
+                ic.deleteSurroundingText(del, 0)
+            }
+            if (replacement.isNotEmpty()) {
+                ic.commitText(replacement, 1)
+            }
+        } finally {
+            ic.endBatchEdit()
+        }
+    }
+
+    private fun resetGlideDeleteState() {
+        glideDeleteActive = false
+        glideBeforeText = ""
+        glideSteps = IntArray(0)
+        glideCurrentLen = 0
+        glideHostAnchor = -1
+        glideUsingHostSelection = false
+    }
+
+    fun beginGlideDeleteSession(): Boolean {
+        if (isPasswordField) return false
+        val ic = currentInputConnection ?: return false
+        val existingSel = runCatching { ic.getSelectedText(0) }.getOrNull()
+        if (!existingSel.isNullOrEmpty()) return false
+        val before = runCatching { ic.getTextBeforeCursor(160, 0)?.toString() }.getOrNull().orEmpty()
+        if (before.isEmpty()) return false
+        val steps = SmartPunctuation.computeBackwardDeletionSteps(before, maxSteps = 32)
+        if (steps.isEmpty()) return false
+
+        val anchor = when {
+            rawHostSelEnd > 0 -> rawHostSelEnd
+            cursorTracker.latest.end > 0 -> cursorTracker.latest.end
+            else -> {
+                val req = ExtractedTextRequest().apply {
+                    hintMaxChars = 1
+                    hintMaxLines = 1
+                }
+                val extracted = runCatching { ic.getExtractedText(req, 0) }.getOrNull()
+                if (extracted != null && extracted.selectionEnd >= 0 && extracted.selectionStart == extracted.selectionEnd) {
+                    extracted.startOffset.coerceAtLeast(0) + extracted.selectionEnd
+                } else {
+                    -1
+                }
+            }
+        }
+        glideDeleteActive = true
+        glideBeforeText = before
+        glideSteps = steps
+        glideCurrentLen = 0
+        glideHostAnchor = anchor
+        glideUsingHostSelection = anchor >= 0
+        return true
+    }
+
+    fun updateGlideDeleteSteps(steps: Int): String? {
+        if (!glideDeleteActive && !beginGlideDeleteSession()) {
+            return null
+        }
+        var delLen = if (steps <= 0 || glideSteps.isEmpty()) {
+            0
+        } else {
+            glideSteps[(steps - 1).coerceIn(0, glideSteps.lastIndex)]
+        }
+        if (glideUsingHostSelection && glideHostAnchor >= 0) {
+            delLen = delLen.coerceAtMost(glideHostAnchor)
+        }
+        delLen = delLen.coerceAtMost(glideBeforeText.length)
+        if (delLen != glideCurrentLen) {
+            glideCurrentLen = delLen
+            if (glideUsingHostSelection && glideHostAnchor >= delLen) {
+                val start = glideHostAnchor - delLen
+                cursorTracker.predict(start, glideHostAnchor)
+                runCatching { currentInputConnection?.setSelection(start, glideHostAnchor) }
+            }
+        }
+        return if (glideCurrentLen > 0) glideBeforeText.takeLast(glideCurrentLen) else ""
+    }
+
+    fun commitGlideDelete(): String? {
+        if (!glideDeleteActive) return null
+        val ic = currentInputConnection
+        val delLen = glideCurrentLen
+        val deleted = if (delLen > 0 && delLen <= glideBeforeText.length) {
+            glideBeforeText.takeLast(delLen)
+        } else {
+            ""
+        }
+        val usedSel = glideUsingHostSelection && glideHostAnchor >= delLen
+        val anchor = glideHostAnchor
+        lastGlideEndMs = SystemClock.uptimeMillis()
+        resetGlideDeleteState()
+        if (ic == null || deleted.isEmpty()) {
+            if (ic != null && usedSel && anchor >= 0) {
+                cursorTracker.predict(anchor, anchor)
+                runCatching { ic.setSelection(anchor, anchor) }
+            }
+            return null
+        }
+        val now = SystemClock.uptimeMillis()
+        val nextPos = if (anchor >= delLen) anchor - delLen else (cursorTracker.latest.start - delLen).coerceAtLeast(0)
+        cursorTracker.onDelete(now)
+        cursorTracker.predict(nextPos, nextPos)
+        val selectedText = if (usedSel) runCatching { ic.getSelectedText(0) }.getOrNull() else null
+        if (!selectedText.isNullOrEmpty() && selectedText.length == delLen) {
+            ic.commitText("", 1)
+        } else {
+            if (usedSel && anchor >= 0) {
+                runCatching { ic.setSelection(anchor, anchor) }
+            }
+            ic.deleteSurroundingText(delLen, 0)
+        }
+        return deleted
+    }
+
+    fun cancelGlideDelete() {
+        if (!glideDeleteActive) return
+        val usedSel = glideUsingHostSelection && glideHostAnchor >= 0
+        val anchor = glideHostAnchor
+        lastGlideEndMs = SystemClock.uptimeMillis()
+        resetGlideDeleteState()
+        if (usedSel) {
+            cursorTracker.predict(anchor, anchor)
+            runCatching { currentInputConnection?.setSelection(anchor, anchor) }
+        }
+    }
 
     private fun setTextSelecting(active: Boolean) {
         if (isSelecting != active) {

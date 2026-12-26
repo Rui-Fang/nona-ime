@@ -178,29 +178,193 @@ impl EnglishTable {
         // Sort: exact match first, then prefix matches (by freq), then DL-1 typo corrections (by tier, freq)
         matches.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
 
-        let alpha_count = prefix.bytes().filter(|b| b.is_ascii_alphabetic()).count();
-        let all_upper = alpha_count > 1 && prefix.bytes().all(|b| !b.is_ascii_lowercase());
-        let first_upper = prefix.as_bytes()[0].is_ascii_uppercase();
-
         matches
             .into_iter()
             .take(limit)
-            .map(|(word, _, _)| {
-                if all_upper {
-                    word.to_ascii_uppercase()
-                } else if first_upper && word.bytes().all(|b| !b.is_ascii_uppercase()) {
-                    let mut s = String::with_capacity(word.len());
-                    let mut chars = word.chars();
-                    if let Some(c0) = chars.next() {
-                        s.push(c0.to_ascii_uppercase());
-                        s.push_str(chars.as_str());
-                    }
-                    s
-                } else {
-                    word.to_string()
-                }
-            })
+            .map(|(word, _, _)| apply_query_casing(word, prefix))
             .collect()
+    }
+
+    /// Returns a high-confidence English auto-correction (transposition or QWERTY-adjacent 1-char typo
+    /// matching a high-frequency dictionary word with `freq >= 2000`) only when `raw` is neither an exact
+    /// dictionary word nor a prefix of any known word. Prevents false corrections on OOV acronyms/names
+    /// such as `apk`, `llm`, `adb`, or `nona`.
+    pub fn high_confidence_autocorrect(&self, raw: &str) -> Option<String> {
+        if raw.len() < 3
+            || self.en_count == 0
+            || !raw.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        if self.has_exact_word(raw) || self.has_prefix_match(raw) {
+            return None;
+        }
+        let lower = raw.to_ascii_lowercase();
+        let q = lower.as_bytes();
+        let qlen = q.len();
+        let r = self.backing.as_bytes();
+        let str_base = self.strings_off;
+
+        let mut best: Option<(&str, u16)> = None;
+        for idx in 0..self.en_count {
+            let o = HEADER_SIZE + idx * 12;
+            let w_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
+            if w_len < 3 || w_len.abs_diff(qlen) > 1 {
+                continue;
+            }
+            let freq = u16::from_le_bytes([r[o + 6], r[o + 7]]);
+            if freq < 2000 {
+                continue;
+            }
+            let w_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
+            let Some(w) = r.get(str_base + w_off..str_base + w_off + w_len) else {
+                continue;
+            };
+            if damerau_levenshtein_1_lower(w, q) == Some(2) {
+                if let Ok(s) = std::str::from_utf8(w) {
+                    if best.map(|(_, bf)| freq > bf).unwrap_or(true) {
+                        best = Some((s, freq));
+                    }
+                }
+            }
+        }
+        best.map(|(w, _)| apply_query_casing(w, raw))
+    }
+
+    /// Fast O(log N) check whether `word` exists case-insensitively in `en_words.ntab`.
+    pub fn has_exact_word(&self, word: &str) -> bool {
+        if word.is_empty() || self.en_count == 0 {
+            return false;
+        }
+        let lower = word.to_ascii_lowercase();
+        let q = lower.as_bytes();
+        let r = self.backing.as_bytes();
+        let str_base = self.strings_off;
+
+        let mut lo = 0usize;
+        let mut hi = self.en_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let o = HEADER_SIZE + mid * 12;
+            let w_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
+            let w_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
+            let w = r.get(str_base + w_off..str_base + w_off + w_len).unwrap_or(&[]);
+            match cmp_ascii_lower(w, q) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+
+    /// Fast O(log N) check whether any dictionary entry begins with `prefix` (case-insensitive).
+    pub fn has_prefix_match(&self, prefix: &str) -> bool {
+        if prefix.is_empty() || self.en_count == 0 {
+            return false;
+        }
+        let lower = prefix.to_ascii_lowercase();
+        let q = lower.as_bytes();
+        let r = self.backing.as_bytes();
+        let str_base = self.strings_off;
+
+        let mut lo = 0usize;
+        let mut hi = self.en_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let o = HEADER_SIZE + mid * 12;
+            let w_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
+            let w_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
+            let w = r.get(str_base + w_off..str_base + w_off + w_len).unwrap_or(&[]);
+            if cmp_ascii_lower(w, q).is_lt() {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < self.en_count {
+            let o = HEADER_SIZE + lo * 12;
+            let w_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
+            let w_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
+            let w = r.get(str_base + w_off..str_base + w_off + w_len).unwrap_or(&[]);
+            return starts_with_ascii_lower(w, q);
+        }
+        false
+    }
+
+    /// Curated exact + high-frequency prefix lookup for 26-key Chinese-English mixed input.
+    /// Avoids noisy DL-1 fuzzy guesses so valid Chinese pinyin is never polluted.
+    pub fn lookup_qwerty_mixed(&self, query: &str, limit: usize) -> Vec<String> {
+        if query.len() < 2 || limit == 0 || !query.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Vec::new();
+        }
+        let lower = query.to_ascii_lowercase();
+        let mut out: Vec<String> = Vec::with_capacity(limit);
+
+        if let Some(canon) = canonical_mixed_case(&lower) {
+            out.push(canon.to_string());
+            if out.len() >= limit {
+                return out;
+            }
+        }
+
+        if self.en_count == 0 {
+            return out;
+        }
+        let q = lower.as_bytes();
+        let r = self.backing.as_bytes();
+        let str_base = self.strings_off;
+
+        let mut lo = 0usize;
+        let mut hi = self.en_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let o = HEADER_SIZE + mid * 12;
+            let w_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
+            let w_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
+            let w = r.get(str_base + w_off..str_base + w_off + w_len).unwrap_or(&[]);
+            if cmp_ascii_lower(w, q).is_lt() {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        let mut matches: Vec<(&str, u16, bool)> = Vec::new();
+        for idx in lo..self.en_count {
+            let o = HEADER_SIZE + idx * 12;
+            let w_off = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;
+            let w_len = u16::from_le_bytes([r[o + 4], r[o + 5]]) as usize;
+            let w = r.get(str_base + w_off..str_base + w_off + w_len).unwrap_or(&[]);
+            if !starts_with_ascii_lower(w, q) {
+                break;
+            }
+            let freq = u16::from_le_bytes([r[o + 6], r[o + 7]]);
+            let exact = w.len() == q.len();
+            if exact || (q.len() >= 3 && freq >= 250) {
+                if let Ok(s) = std::str::from_utf8(w) {
+                    matches.push((s, freq, exact));
+                }
+            }
+        }
+        matches.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+        for (word, _, _) in matches {
+            let formatted = canonical_mixed_case(&word.to_ascii_lowercase())
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| word.to_string());
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&formatted)) {
+                out.push(formatted);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Lightweight offline English next-word prediction based on common high-frequency bigrams.
+    pub fn predict_next_word(&self, prev_word: &str, limit: usize) -> Vec<&'static str> {
+        predict_next_english_word(prev_word, limit)
     }
 
     /// Exact lookup in curated T9 Chinese-English mixed lexicon (e.g. `"778"` -> `["PPT"]`).
@@ -477,6 +641,178 @@ fn qwerty_pos(b: u8) -> Option<(i8, i8)> {
 }
 
 #[inline]
+fn apply_query_casing(word: &str, query: &str) -> String {
+    let alpha_count = query.bytes().filter(|b| b.is_ascii_alphabetic()).count();
+    let all_upper = alpha_count > 1 && query.bytes().all(|b| !b.is_ascii_lowercase());
+    let first_upper = query.as_bytes().first().map(|b| b.is_ascii_uppercase()).unwrap_or(false);
+    if all_upper {
+        word.to_ascii_uppercase()
+    } else if first_upper && word.bytes().all(|b| !b.is_ascii_uppercase()) {
+        let mut s = String::with_capacity(word.len());
+        let mut chars = word.chars();
+        if let Some(c0) = chars.next() {
+            s.push(c0.to_ascii_uppercase());
+            s.push_str(chars.as_str());
+        }
+        s
+    } else {
+        word.to_string()
+    }
+}
+
+fn canonical_mixed_case(lower: &str) -> Option<&'static str> {
+    Some(match lower {
+        "ok" => "OK",
+        "wifi" => "WiFi",
+        "ppt" => "PPT",
+        "pdf" => "PDF",
+        "ios" => "iOS",
+        "ai" => "AI",
+        "github" => "GitHub",
+        "iphone" => "iPhone",
+        "ipad" => "iPad",
+        "macos" => "macOS",
+        "wechat" => "WeChat",
+        "api" => "API",
+        "sql" => "SQL",
+        "cpu" => "CPU",
+        "gpu" => "GPU",
+        "usb" => "USB",
+        "url" => "URL",
+        "html" => "HTML",
+        "css" => "CSS",
+        "json" => "JSON",
+        "http" => "HTTP",
+        "https" => "HTTPS",
+        "vpn" => "VPN",
+        "app" => "App",
+        "id" => "ID",
+        "vip" => "VIP",
+        "ceo" => "CEO",
+        "hr" => "HR",
+        "ui" => "UI",
+        "ux" => "UX",
+        "sdk" => "SDK",
+        "apk" => "APK",
+        "ram" => "RAM",
+        "ssd" => "SSD",
+        "llm" => "LLM",
+        "gpt" => "GPT",
+        "rust" => "Rust",
+        "python" => "Python",
+        "java" => "Java",
+        "kotlin" => "Kotlin",
+        "linux" => "Linux",
+        "android" => "Android",
+        "google" => "Google",
+        "gboard" => "Gboard",
+        "nona" => "Nona",
+        "vscode" => "VSCode",
+        _ => return None,
+    })
+}
+
+/// Offline high-frequency English next-word bigram suggestions (zero extra assets).
+pub fn predict_next_english_word(prev_word: &str, limit: usize) -> Vec<&'static str> {
+    if prev_word.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let lower = prev_word.trim().to_ascii_lowercase();
+    let list: &[&'static str] = match lower.as_str() {
+        "i" => &["am", "have", "will", "think", "can", "don't"],
+        "i'm" => &["not", "sorry", "good", "going", "sure", "here"],
+        "you" => &["are", "can", "have", "know", "want", "will"],
+        "we" => &["are", "can", "have", "will", "need", "should"],
+        "they" => &["are", "have", "will", "can", "were"],
+        "he" => &["is", "was", "has", "will", "can"],
+        "she" => &["is", "was", "has", "will", "can"],
+        "it" => &["is", "was", "will", "would", "can", "works"],
+        "it's" => &["a", "not", "ok", "good", "fine", "great"],
+        "this" => &["is", "was", "will", "week", "morning", "one"],
+        "that" => &["is", "was", "would", "will", "sounds", "makes"],
+        "there" => &["is", "are", "was", "were", "will"],
+        "thank" => &["you", "so", "god"],
+        "thanks" => &["for", "a", "so", "again", "very"],
+        "good" => &["morning", "night", "idea", "luck", "job", "afternoon"],
+        "happy" => &["birthday", "new", "to", "with"],
+        "how" => &["are", "about", "much", "many", "long", "do"],
+        "what" => &["is", "are", "do", "about", "time", "a"],
+        "where" => &["are", "is", "do", "did", "can"],
+        "when" => &["you", "is", "do", "will", "can"],
+        "why" => &["not", "is", "are", "do", "did"],
+        "can" => &["you", "I", "we", "be", "do", "help"],
+        "could" => &["you", "be", "have", "I", "we"],
+        "would" => &["you", "be", "like", "have", "love"],
+        "should" => &["be", "we", "I", "have", "work"],
+        "will" => &["be", "you", "do", "have", "get", "check"],
+        "have" => &["a", "to", "been", "you", "the", "some"],
+        "has" => &["been", "a", "to", "the"],
+        "are" => &["you", "we", "they", "the", "there"],
+        "is" => &["a", "the", "it", "not", "that", "this"],
+        "was" => &["a", "the", "not", "just", "very"],
+        "do" => &["you", "not", "it", "we", "that"],
+        "did" => &["you", "not", "it", "that"],
+        "don't" => &["know", "worry", "think", "want", "have", "mind"],
+        "doesn't" => &["matter", "work", "have", "mean"],
+        "can't" => &["wait", "believe", "find", "see", "do"],
+        "won't" => &["be", "work", "have", "do"],
+        "let" => &["me", "us", "you", "it"],
+        "let's" => &["go", "do", "see", "get", "check", "meet"],
+        "please" => &["let", "check", "send", "help", "note", "see"],
+        "sorry" => &["for", "about", "to", "I"],
+        "no" => &["problem", "worries", "way", "one", "need"],
+        "see" => &["you", "the", "if", "what", "how"],
+        "nice" => &["to", "work", "job", "day"],
+        "sounds" => &["good", "great", "like", "fine"],
+        "looking" => &["forward", "for", "at"],
+        "forward" => &["to", "the"],
+        "make" => &["sure", "a", "it", "sense"],
+        "talk" => &["to", "about", "later", "soon"],
+        "call" => &["me", "you", "back"],
+        "send" => &["me", "you", "it", "the"],
+        "check" => &["the", "out", "if", "it", "this"],
+        "going" => &["to", "on", "out", "back"],
+        "want" => &["to", "a", "you", "some"],
+        "need" => &["to", "a", "some", "help", "more"],
+        "like" => &["to", "a", "the", "this", "it"],
+        "think" => &["about", "it", "so", "that", "we"],
+        "know" => &["what", "how", "if", "that", "about"],
+        "get" => &["the", "a", "back", "it", "to"],
+        "come" => &["back", "on", "over", "to"],
+        "go" => &["to", "back", "ahead", "out"],
+        "in" => &["the", "a", "this", "my", "fact"],
+        "to" => &["be", "do", "get", "the", "go", "see"],
+        "of" => &["the", "course", "a", "my"],
+        "for" => &["the", "you", "me", "a", "your"],
+        "with" => &["the", "you", "me", "a", "my"],
+        "on" => &["the", "my", "this", "time"],
+        "at" => &["the", "least", "all", "home", "work"],
+        "by" => &["the", "way", "tomorrow"],
+        "as" => &["soon", "well", "a"],
+        "soon" => &["as", "possible"],
+        "right" => &["now", "away", "here"],
+        "too" => &["much", "many", "bad", "late"],
+        "very" => &["good", "much", "well", "nice"],
+        "so" => &["much", "good", "far", "sorry"],
+        "a" => &["lot", "few", "good", "new", "great"],
+        "lot" => &["of"],
+        "all" => &["the", "right", "good", "of"],
+        "my" => &["name", "phone", "email", "friend", "work"],
+        "your" => &["name", "email", "time", "help", "work"],
+        "our" => &["team", "work", "meeting", "plan"],
+        "not" => &["sure", "yet", "only", "a", "really"],
+        "just" => &["a", "want", "got", "let", "now"],
+        "more" => &["than", "time", "details", "information"],
+        "next" => &["week", "time", "day", "month", "year"],
+        "last" => &["week", "night", "time", "year", "month"],
+        "great" => &["job", "idea", "work", "day", "time"],
+        "best" => &["regards", "wishes", "way", "time"],
+        _ => &[],
+    };
+    list.iter().copied().take(limit).collect()
+}
+
+#[inline]
 fn is_qwerty_adjacent(a: u8, b: u8) -> bool {
     match (qwerty_pos(a), qwerty_pos(b)) {
         (Some((x1, y1)), Some((x2, y2))) => (x1 - x2).abs() <= 1 && (y1 - y2).abs() <= 1,
@@ -527,6 +863,19 @@ mod tests {
 
         let fro_hits = tbl.complete_prefix("fro", 5);
         assert_eq!(fro_hits.first().map(|s| s.as_str()), Some("from"), "fro -> {:?}", fro_hits);
+
+        assert!(tbl.has_exact_word("hello"));
+        assert!(!tbl.has_exact_word("helo"));
+        assert!(tbl.has_prefix_match("hel"));
+        assert!(!tbl.has_prefix_match("teh"));
+
+        let mixed = tbl.lookup_qwerty_mixed("wifi", 3);
+        assert_eq!(mixed.first().map(|s| s.as_str()), Some("WiFi"));
+        let mixed_hello = tbl.lookup_qwerty_mixed("hello", 3);
+        assert_eq!(mixed_hello.first().map(|s| s.as_str()), Some("hello"));
+
+        let pred = tbl.predict_next_word("Thank", 3);
+        assert_eq!(pred.first().copied(), Some("you"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

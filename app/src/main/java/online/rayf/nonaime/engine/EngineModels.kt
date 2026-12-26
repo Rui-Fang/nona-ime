@@ -92,6 +92,7 @@ data class EngineCandidate(
         const val SOURCE_CHAIZI = 4
         const val SOURCE_ENGLISH_WORD = 5
         const val SOURCE_PREDICTION = 6
+        const val SOURCE_SYNTHETIC_DIRECT = 100
     }
 }
 

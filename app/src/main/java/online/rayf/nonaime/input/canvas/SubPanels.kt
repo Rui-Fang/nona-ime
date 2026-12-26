@@ -20,6 +20,8 @@ import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.DrawableCompat
 import androidx.core.os.UserManagerCompat
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.StaggeredGridLayoutManager
@@ -29,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import online.rayf.nonaime.R
 import online.rayf.nonaime.data.InputFeedbacks
 import online.rayf.nonaime.data.RecentlyUsed
 import online.rayf.nonaime.data.clipboard.ClipboardManager
@@ -151,12 +154,11 @@ class ClipboardPanelView(
 
     private fun formatClipDisplay(entry: ClipboardEntry): String {
         val maskSensitive = NonaPrefs.getInstance().clipboard.clipboardMaskSensitive.getValue()
-        val body = if (entry.sensitive && maskSensitive) {
+        return if (entry.sensitive && maskSensitive) {
             "••••••••"
         } else {
             entry.text.trim().replace('\n', ' ')
         }
-        return if (entry.pinned) "📌 $body" else body
     }
 
     private fun launchEditActivity(intent: Intent) {
@@ -197,13 +199,31 @@ class ClipboardPanelView(
                 is PanelItem.Clip -> item.entry.text
                 is PanelItem.Phrase -> item.phrase.text
             }
+            val isPinned = when (item) {
+                is PanelItem.Clip -> item.entry.pinned
+                is PanelItem.Phrase -> item.phrase.pinned
+            }
             holder.tv.text = when (item) {
                 is PanelItem.Clip -> formatClipDisplay(item.entry)
-                is PanelItem.Phrase -> if (item.phrase.pinned) "📌 ${item.phrase.text}" else item.phrase.text
+                is PanelItem.Phrase -> item.phrase.text
             }
             theme?.let { t ->
                 holder.tv.setTextColor(t.keyTextColor)
                 holder.tv.background = makeRippleDrawable(t.clipboardEntryColor, t.keyPressHighlightColor, radiusPx)
+                if (isPinned) {
+                    val rawPin = ContextCompat.getDrawable(holder.tv.context, R.drawable.ic_baseline_push_pin_24)
+                    val pin = rawPin?.mutate()?.let { d ->
+                        val w = DrawableCompat.wrap(d)
+                        DrawableCompat.setTint(w, t.accentKeyBackgroundColor)
+                        val sz = dp(14)
+                        w.setBounds(0, 0, sz, sz)
+                        w
+                    }
+                    holder.tv.setCompoundDrawablesRelative(pin, null, null, null)
+                    holder.tv.compoundDrawablePadding = dp(5)
+                } else {
+                    holder.tv.setCompoundDrawablesRelative(null, null, null, null)
+                }
             }
             holder.tv.setOnClickListener {
                 InputFeedbacks.hapticFeedback(holder.tv)
@@ -767,11 +787,11 @@ class SymbolPickerPanelView(
             openMode(PickerKind.EMOTICON, t)
             onModeChanged?.invoke(PickerKind.EMOTICON)
         }, LayoutParams(0, dp(32), 1.1f).apply { marginEnd = dp(4) })
-        val bsBtn = TextView(context).apply {
-            text = "⌫"
-            textSize = 15f
-            gravity = Gravity.CENTER
-            setTextColor(t.altKeyTextColor)
+        val bsBtn = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setImageResource(R.drawable.ic_baseline_backspace_24)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setColorFilter(t.altKeyTextColor)
             background = makeRippleDrawable(cardColor, t.keyPressHighlightColor, radiusPx)
             setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
@@ -882,6 +902,13 @@ class TextEditingPanelView(
             listOf("剪切" to EditAction.CUT, "↓" to EditAction.DOWN, "粘贴" to EditAction.PASTE),
             listOf("行首" to EditAction.HOME, "行尾" to EditAction.END, "⌫" to EditAction.BACKSPACE)
         )
+        val iconForAction = mapOf(
+            EditAction.UP to R.drawable.ic_baseline_arrow_upward_24,
+            EditAction.DOWN to R.drawable.ic_baseline_arrow_downward_24,
+            EditAction.LEFT to R.drawable.ic_baseline_arrow_back_24,
+            EditAction.RIGHT to R.drawable.ic_baseline_arrow_forward_24,
+            EditAction.BACKSPACE to R.drawable.ic_baseline_backspace_24
+        )
         for (rowSpec in rows) {
             val row = LinearLayout(context).apply { orientation = HORIZONTAL }
             for ((label, act) in rowSpec) {
@@ -891,47 +918,57 @@ class TextEditingPanelView(
                     keyBorder -> t.keyBackgroundColor
                     else -> t.altKeyBackgroundColor
                 }
-                val tv = TextView(context).apply {
-                    text = label
-                    textSize = 15f
-                    gravity = Gravity.CENTER
-                    setTextColor(if (active) t.accentKeyTextColor else t.keyTextColor)
-                    background = makeRippleDrawable(fill, t.keyPressHighlightColor, radiusPx)
-                    if (isRepeatable(act)) {
-                        setOnTouchListener { v, ev ->
-                            when (ev.actionMasked) {
-                                MotionEvent.ACTION_DOWN -> {
-                                    InputFeedbacks.hapticFeedback(v)
-                                    repeatAction = act
-                                    repeatConsumed = false
-                                    handler.removeCallbacks(repeatRunnable)
-                                    handler.postDelayed(repeatRunnable, 340L)
-                                    true
-                                }
-                                MotionEvent.ACTION_UP -> {
-                                    repeatAction = null
-                                    handler.removeCallbacks(repeatRunnable)
-                                    if (!repeatConsumed) {
-                                        onEditAction(act)
-                                    }
-                                    true
-                                }
-                                MotionEvent.ACTION_CANCEL -> {
-                                    repeatAction = null
-                                    handler.removeCallbacks(repeatRunnable)
-                                    true
-                                }
-                                else -> false
-                            }
-                        }
-                    } else {
-                        setOnClickListener {
-                            InputFeedbacks.hapticFeedback(this)
-                            onEditAction(act)
-                        }
+                val iconRes = iconForAction[act]
+                val btnView: View = if (iconRes != null) {
+                    ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.CENTER_INSIDE
+                        setImageResource(iconRes)
+                        setColorFilter(if (active) t.accentKeyTextColor else t.keyTextColor)
+                        background = makeRippleDrawable(fill, t.keyPressHighlightColor, radiusPx)
+                    }
+                } else {
+                    TextView(context).apply {
+                        text = label
+                        textSize = 15f
+                        gravity = Gravity.CENTER
+                        setTextColor(if (active) t.accentKeyTextColor else t.keyTextColor)
+                        background = makeRippleDrawable(fill, t.keyPressHighlightColor, radiusPx)
                     }
                 }
-                row.addView(tv, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+                if (isRepeatable(act)) {
+                    btnView.setOnTouchListener { v, ev ->
+                        when (ev.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> {
+                                InputFeedbacks.hapticFeedback(v)
+                                repeatAction = act
+                                repeatConsumed = false
+                                handler.removeCallbacks(repeatRunnable)
+                                handler.postDelayed(repeatRunnable, 340L)
+                                true
+                            }
+                            MotionEvent.ACTION_UP -> {
+                                repeatAction = null
+                                handler.removeCallbacks(repeatRunnable)
+                                if (!repeatConsumed) {
+                                    onEditAction(act)
+                                }
+                                true
+                            }
+                            MotionEvent.ACTION_CANCEL -> {
+                                repeatAction = null
+                                handler.removeCallbacks(repeatRunnable)
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                } else {
+                    btnView.setOnClickListener {
+                        InputFeedbacks.hapticFeedback(btnView)
+                        onEditAction(act)
+                    }
+                }
+                row.addView(btnView, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
                     setMargins(dp(4), dp(4), dp(4), dp(4))
                 })
             }

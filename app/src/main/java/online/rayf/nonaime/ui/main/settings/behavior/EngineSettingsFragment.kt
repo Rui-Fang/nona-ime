@@ -37,7 +37,14 @@ class EngineSettingsFragment : SettingsScreenFragment() {
         }
         switch(R.string.enable_prediction, eng.enablePrediction)
         switch(R.string.enable_t9_mixed_english, eng.enableT9MixedEnglish)
-        switch(R.string.enable_english_completion, eng.enableEnglishCompletion)
+        switch(R.string.enable_english_completion, eng.enableEnglishCompletion, R.string.enable_english_completion_summary)
+        if (eng.enableEnglishCompletion.getValue()) {
+            switch(R.string.enable_english_autocorrect, eng.enableEnglishAutoCorrect, R.string.enable_english_autocorrect_summary)
+        }
+        switch(R.string.enable_english_autocaps, eng.enableEnglishAutoCaps, R.string.enable_english_autocaps_summary)
+        switch(R.string.enable_double_space_period, eng.enableDoubleSpacePeriod, R.string.enable_double_space_period_summary)
+        switch(R.string.enable_smart_punctuation, eng.enableSmartPunctuation, R.string.enable_smart_punctuation_summary)
+        switch(R.string.enable_dynamic_datetime, eng.enableDynamicDateTime, R.string.enable_dynamic_datetime_summary)
         switch(R.string.enable_user_learning, eng.enableLearning)
         switch(R.string.enable_touch_drift_correction, eng.touchDriftCorrection, R.string.enable_touch_drift_correction_summary)
         TouchDriftStore.ensureLoaded(context)

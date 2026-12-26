@@ -370,7 +370,11 @@ impl NonaSession {
                 self.refresh_outputs();
             }
         } else if had_predictions {
-            if self.config.enable_prediction {
+            if self.config.input_mode == InputMode::EnglishQwerty {
+                if !self.config.enable_prediction || !self.config.enable_english_completion {
+                    self.candidates.clear();
+                }
+            } else if self.config.enable_prediction {
                 self.populate_predictions();
             } else {
                 self.candidates.clear();
@@ -834,8 +838,15 @@ impl NonaSession {
                     self.surrounding_learnable = false;
                 }
                 self.reset();
-                if self.config.enable_prediction && triggers_predict {
-                    self.populate_predictions();
+                if self.config.enable_prediction {
+                    if self.config.input_mode == InputMode::EnglishQwerty
+                        && self.config.enable_english_completion
+                        && matches!(item.source, CandidateSource::EnglishWord | CandidateSource::Prediction)
+                    {
+                        self.populate_english_predictions(&committed);
+                    } else if triggers_predict {
+                        self.populate_predictions();
+                    }
                 }
                 self.pending_commit = Some(committed.clone());
                 return Some(committed);
@@ -1153,36 +1164,81 @@ impl NonaSession {
         if !self.config.enable_english_completion || self.raw_buffer.is_empty() {
             return;
         }
-        // Always offer literal typed word first
         let mut seen = FxHashSet::default();
-        seen.insert(self.raw_buffer.clone());
-        self.candidates.push(CandidateItem {
-            display: self.raw_buffer.clone(),
-            raw_simplified: self.raw_buffer.clone(),
-            comment: String::new(),
-            source: CandidateSource::EnglishWord,
-            consume_end: self.raw_buffer.len() as u16,
-            syllables: SmallVec::new(),
-            is_user_word: false,
-            score_q1000: 0,
-            segments: Vec::new(),
-        });
-        if let Some(ref en) = self.resources.english {
-            for w in en.complete_prefix(&self.raw_buffer, 24) {
-                if seen.insert(w.clone()) {
-                    self.candidates.push(CandidateItem {
-                        display: w.clone(),
-                        raw_simplified: w,
-                        comment: String::new(),
-                        source: CandidateSource::EnglishWord,
-                        consume_end: self.raw_buffer.len() as u16,
-                        syllables: SmallVec::new(),
-                        is_user_word: false,
-                        score_q1000: 0,
-                        segments: Vec::new(),
-                    });
-                }
+        let completions = self
+            .resources
+            .english
+            .as_ref()
+            .map(|en| en.complete_prefix(&self.raw_buffer, 24))
+            .unwrap_or_default();
+        let autocorrect_top = self
+            .resources
+            .english
+            .as_ref()
+            .and_then(|en| en.high_confidence_autocorrect(&self.raw_buffer));
+
+        if let Some(top) = autocorrect_top {
+            if seen.insert(top.clone()) {
+                self.candidates.push(CandidateItem {
+                    display: top.clone(),
+                    raw_simplified: top,
+                    comment: String::new(),
+                    source: CandidateSource::EnglishWord,
+                    consume_end: self.raw_buffer.len() as u16,
+                    syllables: SmallVec::new(),
+                    is_user_word: false,
+                    score_q1000: 0,
+                    segments: Vec::new(),
+                });
             }
+        }
+        if seen.insert(self.raw_buffer.clone()) {
+            self.candidates.push(CandidateItem {
+                display: self.raw_buffer.clone(),
+                raw_simplified: self.raw_buffer.clone(),
+                comment: String::new(),
+                source: CandidateSource::EnglishWord,
+                consume_end: self.raw_buffer.len() as u16,
+                syllables: SmallVec::new(),
+                is_user_word: false,
+                score_q1000: 0,
+                segments: Vec::new(),
+            });
+        }
+        for w in completions {
+            if seen.insert(w.clone()) {
+                self.candidates.push(CandidateItem {
+                    display: w.clone(),
+                    raw_simplified: w,
+                    comment: String::new(),
+                    source: CandidateSource::EnglishWord,
+                    consume_end: self.raw_buffer.len() as u16,
+                    syllables: SmallVec::new(),
+                    is_user_word: false,
+                    score_q1000: 0,
+                    segments: Vec::new(),
+                });
+            }
+        }
+    }
+
+    fn populate_english_predictions(&mut self, prev_word: &str) {
+        self.candidates.clear();
+        self.cached_tail_state = None;
+        self.cached_tail_start = 0;
+        let preds = nona_text::english::predict_next_english_word(prev_word, 6);
+        for w in preds {
+            self.candidates.push(CandidateItem {
+                display: w.to_string(),
+                raw_simplified: w.to_string(),
+                comment: String::new(),
+                source: CandidateSource::Prediction,
+                consume_end: 0,
+                syllables: SmallVec::new(),
+                is_user_word: false,
+                score_q1000: 0,
+                segments: Vec::new(),
+            });
         }
     }
 
@@ -1815,8 +1871,8 @@ impl NonaSession {
                 }
             }
 
-            // Re-sync `seen` only if T9 mixed English runs next
-            if self.config.input_mode == InputMode::ChineseT9
+            // Re-sync `seen` only if T9 or 26-key mixed English runs next
+            if matches!(self.config.input_mode, InputMode::ChineseT9 | InputMode::ChineseQwerty)
                 && self.config.enable_t9_mixed_english
                 && !has_committed_prefix
             {
@@ -1849,7 +1905,11 @@ impl NonaSession {
             }
         }
 
-        // 5. Non-preemptive T9 Chinese-English mixed candidates (inserted after top-4 Chinese candidates)
+        // 5. Chinese-English mixed candidates:
+        //    - T9: non-preemptive curated T9 mixed lexicon after top-4 Chinese candidates
+        //    - 26-key QWERTY: if input has no contiguous full-pinyin decode (e.g. `wifi`/`python`/`ok`),
+        //      promote English hits to rank 0; if input is valid Chinese pinyin (`ai`/`he`/`can`),
+        //      insert exact English matches non-preemptively after top-4 Chinese candidates.
         if self.config.input_mode == InputMode::ChineseT9
             && self.config.enable_t9_mixed_english
             && !has_committed_prefix
@@ -1869,6 +1929,90 @@ impl NonaSession {
                                 CandidateItem {
                                     display: w.to_string(),
                                     raw_simplified: w.to_string(),
+                                    comment: String::new(),
+                                    source: CandidateSource::MixedEnglish,
+                                    consume_end: input.len() as u16,
+                                    syllables: SmallVec::new(),
+                                    is_user_word: false,
+                                    score_q1000: 0,
+                                    segments: Vec::new(),
+                                },
+                            );
+                            inserted += 1;
+                        }
+                    }
+                    if inserted > 0 && self.cached_tail_state.is_some() {
+                        if insert_pos <= self.cached_tail_start {
+                            self.cached_tail_start += inserted;
+                        } else {
+                            self.cached_tail_state = None;
+                            self.cached_tail_start = 0;
+                        }
+                    }
+                }
+            }
+        } else if self.config.input_mode == InputMode::ChineseQwerty
+            && self.config.enable_t9_mixed_english
+            && !has_committed_prefix
+            && input.len() >= 2
+            && input.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            if let Some(ref en) = self.resources.english {
+                // Only promote mixed English to Rank #0 when Chinese decoding does not form a strong
+                // full-span match (e.g. `wifi`, `python`, `github`, `ok`). Keep full-pinyin (`ai`, `he`)
+                // and real whole-phrase abbreviations (`wom` -> `我们`, `my` -> `没有`, `key` -> `可以`)
+                // at Rank #0 while placing exact English words non-preemptively at slot 4.
+                let strong_chinese = nbest.first().map(|p| {
+                    if (p.end_col as usize) != input.len() || p.segments.is_empty() {
+                        return false;
+                    }
+                    let mut expected_pos = 0u16;
+                    let mut all_full = true;
+                    let mut all_abbrev_in_phrases = true;
+                    for seg in &p.segments {
+                        if seg.start != expected_pos || seg.syllables.is_empty() {
+                            return false;
+                        }
+                        let seg_has_abbrev = seg.syllables.iter().any(|s| s.is_abbrev());
+                        if seg_has_abbrev {
+                            all_full = false;
+                            if seg.word.chars().count() < 2 {
+                                all_abbrev_in_phrases = false;
+                            }
+                        }
+                        expected_pos = seg.end;
+                    }
+                    expected_pos as usize == input.len()
+                        && (all_full || p.segments.len() == 1 || all_abbrev_in_phrases)
+                }).unwrap_or(false);
+
+                let raw_mixed = en.lookup_qwerty_mixed(&input, 3);
+                let filtered: Vec<String> = if strong_chinese {
+                    raw_mixed
+                        .into_iter()
+                        .filter(|w| w.eq_ignore_ascii_case(&input))
+                        .collect()
+                } else {
+                    raw_mixed
+                };
+                if !filtered.is_empty() {
+                    let insert_pos = if strong_chinese {
+                        self.candidates.len().min(4)
+                    } else {
+                        0
+                    };
+                    let mut inserted = 0usize;
+                    for w in filtered {
+                        let dup = seen.contains(w.as_str())
+                            || (self.cached_tail_state.is_some()
+                                && self.cached_tail_raw.contains(w.as_str()));
+                        if !dup && seen.insert(w.clone()) {
+                            let target = (insert_pos + inserted).min(self.candidates.len());
+                            self.candidates.insert(
+                                target,
+                                CandidateItem {
+                                    display: w.clone(),
+                                    raw_simplified: w,
                                     comment: String::new(),
                                     source: CandidateSource::MixedEnglish,
                                     consume_end: input.len() as u16,
@@ -2466,5 +2610,77 @@ ngram 2=2
             !snap.entries.iter().any(|e| e.word == "乐色"),
             "Forgotten word must not be re-persisted from pending_learning"
         );
+    }
+
+    #[test]
+    fn test_qwerty_mixed_english_and_english_autocorrect_prediction() {
+        let mut res = make_mini_resources();
+        let dir = std::env::temp_dir().join(format!("nona_session_en_mix_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let en_txt = dir.join("en.txt");
+        let t9_txt = dir.join("t9.txt");
+        let en_out = dir.join("en.ntab");
+        std::fs::write(
+            &en_txt,
+            "60000 the\n50000 thank\n40000 wifi\n35000 python\n30000 ok\n25000 hello\n20000 less\n18000 ask\n500 elm\n",
+        )
+        .unwrap();
+        std::fs::write(&t9_txt, "PPT\n").unwrap();
+        nona_text::EnglishTable::compile(&en_txt, &t9_txt, &en_out, 1000).unwrap();
+        res.english = Some(Arc::new(nona_text::EnglishTable::from_file(&en_out).unwrap()));
+
+        // 1. 26-key Chinese mode: non-pinyin `wifi` promotes `WiFi` to top-1;
+        //    real Chinese phrase with trailing initial (`les` -> `乐色`) stays #0 and is NOT hijacked by `less`.
+        let mut cfg = EngineConfig::default();
+        cfg.input_mode = InputMode::ChineseQwerty;
+        cfg.enable_t9_mixed_english = true;
+        cfg.enable_english_completion = true;
+        let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg.clone());
+        for ch in "wifi".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("WiFi"));
+
+        session.reset();
+        for ch in "les".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("乐色"));
+
+        // 2. English mode: high-confidence typo `teh` promotes `the` at #0 and keeps literal `teh` at #1;
+        //    OOV acronyms (`apk`, `llm`) are NOT auto-corrected to low-confidence DL-1 neighbors (`ask`, `elm`).
+        cfg.input_mode = InputMode::EnglishQwerty;
+        session.set_config(cfg.clone());
+        for ch in "teh".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("the"));
+        assert_eq!(session.candidates().get(1).map(|c| c.display.as_str()), Some("teh"));
+
+        for oov in ["apk", "llm"] {
+            session.reset();
+            for ch in oov.chars() {
+                session.push_char(ch);
+            }
+            assert_eq!(
+                session.candidates().first().map(|c| c.display.as_str()),
+                Some(oov),
+                "OOV token `{}` must stay at #0 without false autocorrect",
+                oov
+            );
+        }
+
+        // 3. Selecting `thank` in English mode populates next-word prediction `you`,
+        //    and calling set_config without changing mode preserves English predictions.
+        session.reset();
+        for ch in "thank".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.select_candidate(0, 1000).as_deref(), Some("thank"));
+        assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("you"));
+        session.set_config(cfg);
+        assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("you"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

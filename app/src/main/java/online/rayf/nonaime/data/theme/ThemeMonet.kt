@@ -13,7 +13,7 @@ object ThemeMonet {
             Theme.Monet(
                 isDark = false,
                 surfaceContainer = appContext.getColor(android.R.color.system_surface_container_light),
-                surfaceContainerHigh = appContext.getColor(android.R.color.system_surface_container_highest_light),
+                surfaceContainerHigh = appContext.getColor(android.R.color.system_surface_container_light),
                 surfaceBright = appContext.getColor(android.R.color.system_surface_bright_light),
                 onSurface = appContext.getColor(android.R.color.system_on_surface_light),
                 primary = appContext.getColor(android.R.color.system_primary_light),

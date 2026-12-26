@@ -29,6 +29,8 @@ import online.rayf.nonaime.data.theme.ThemeManager
 import online.rayf.nonaime.engine.EngineCandidate
 import online.rayf.nonaime.engine.T9SyllableOption
 import online.rayf.nonaime.input.candidates.CandidateEmojiMode
+import online.rayf.nonaime.input.candidates.DynamicCandidateProvider
+import online.rayf.nonaime.input.popup.EmojiModifier
 import online.rayf.nonaime.utils.dp
 import kotlin.math.ceil
 import kotlin.math.max
@@ -64,6 +66,8 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
     private var theme: Theme? = null
     private var customTypeface: Typeface? = null
     private var rawCandidates: List<EngineCandidate> = emptyList()
+    private var lastRawQuery: String = ""
+    private var lastIsComposing: Boolean = false
     private var currentCandidates: List<DisplayCandidate> = emptyList()
     private var currentT9Options: List<T9SyllableOption> = emptyList()
     private var currentHasLocks: Boolean = false
@@ -248,7 +252,7 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
             }
             if (t != null) {
                 holder.tv.setTextColor(
-                    if (item.engineIndex == primaryEngineIndex) t.accentKeyBackgroundColor else t.candidateTextColor
+                    if (item.engineIndex >= 0 && item.engineIndex == primaryEngineIndex) t.accentKeyBackgroundColor else t.candidateTextColor
                 )
                 holder.commentTv.setTextColor(t.candidateCommentColor)
                 holder.root.background = touchRipple(t, 6f)
@@ -258,6 +262,9 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
                 listener?.onCandidateClick(item.engineIndex, c)
             }
             holder.root.setOnLongClickListener {
+                if (item.engineIndex < 0 || c.source == EngineCandidate.SOURCE_SYNTHETIC_DIRECT) {
+                    return@setOnLongClickListener false
+                }
                 InputFeedbacks.hapticFeedback(holder.root, longPress = true)
                 listener?.onCandidateLongPress(item.engineIndex, c)
                 true
@@ -274,7 +281,7 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
     }
 
     private val gridDividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = dp(1).toFloat()
+        strokeWidth = max(1f, 0.6f * resources.displayMetrics.density)
     }
 
     private val recyclerView = RecyclerView(context).apply {
@@ -283,16 +290,16 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         itemAnimator = null
         addItemDecoration(object : RecyclerView.ItemDecoration() {
             override fun onDrawOver(c: Canvas, parent: RecyclerView, state: RecyclerView.State) {
+                var lastBottom = Int.MIN_VALUE
                 val inset = dp(8).toFloat()
+                val rightEdge = parent.width - inset
                 for (i in 0 until parent.childCount) {
                     val child = parent.getChildAt(i)
-                    c.drawLine(
-                        child.left + inset,
-                        child.bottom.toFloat(),
-                        child.right - inset,
-                        child.bottom.toFloat(),
-                        gridDividerPaint
-                    )
+                    val b = child.bottom
+                    if (b != lastBottom) {
+                        lastBottom = b
+                        c.drawLine(inset, b.toFloat(), rightEdge, b.toFloat(), gridDividerPaint)
+                    }
                 }
             }
         })
@@ -428,17 +435,27 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         } else {
             setBackgroundColor(if (keyBorder) t.backgroundColor else t.keyboardColor)
         }
-        leftColumn.background = if (keyBorder) {
-            GradientDrawable().apply {
+        val keyRadiusPx = dp(ThemeManager.prefs.keyRadius.getValue().toFloat())
+        val leftLp = leftColumn.layoutParams as LayoutParams
+        if (keyBorder) {
+            val inset = dp(4)
+            leftLp.setMargins(inset, inset, dp(2), inset)
+            leftColumn.layoutParams = leftLp
+            leftColumn.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
+                cornerRadius = keyRadiusPx
                 setColor(t.altKeyBackgroundColor)
             }
         } else {
-            null
+            leftLp.setMargins(0, 0, 0, 0)
+            leftColumn.layoutParams = leftLp
+            leftColumn.background = null
         }
         railDivider.setBackgroundColor(t.dividerColor)
         pinnedDivider.setBackgroundColor(t.dividerColor)
         rightDivider.setBackgroundColor(t.dividerColor)
+        rightDivider.visibility = if (keyBorder) GONE else VISIBLE
+        railDivider.visibility = if (!keyBorder && leftColumn.visibility == VISIBLE) VISIBLE else GONE
         gridDividerPaint.color = t.dividerColor
 
         val altCard = if (keyBorder) actionCardBg(t.altKeyBackgroundColor, t) else touchRipple(t, 6f)
@@ -475,9 +492,13 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         candidates: List<EngineCandidate>,
         t9Options: List<T9SyllableOption> = emptyList(),
         hasLocks: Boolean = false,
-        offset: Int = 0
+        offset: Int = 0,
+        rawQuery: String = "",
+        isComposing: Boolean = false
     ) {
         rawCandidates = candidates
+        lastRawQuery = rawQuery
+        lastIsComposing = isComposing
         currentHasLocks = hasLocks
         currentOffset = offset.coerceAtLeast(0)
 
@@ -490,8 +511,10 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         val optionsChanged = currentT9Options != t9Options
         currentT9Options = t9Options
         val showLeft = t9Options.isNotEmpty() || hasLocks || singleCharOnly || candidates.any { isSingleCjk(it.display) }
+        val keyBorder = ThemeManager.prefs.keyBorder.getValue()
         leftColumn.visibility = if (showLeft) VISIBLE else GONE
-        railDivider.visibility = if (showLeft) VISIBLE else GONE
+        railDivider.visibility = if (showLeft && !keyBorder) VISIBLE else GONE
+        rightDivider.visibility = if (keyBorder) GONE else VISIBLE
         syllableRailView.visibility = if (t9Options.isNotEmpty()) VISIBLE else GONE
         pinnedDivider.visibility = if (t9Options.isNotEmpty()) VISIBLE else GONE
         (recyclerView.layoutParams as LayoutParams).weight = if (showLeft) 0.66f else 0.825f
@@ -513,24 +536,26 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
     }
 
     private fun rebuildCandidateList() {
-        val emojiMode = NonaPrefs.getInstance().keyboard.candidateEmojiMode.getValue()
+        val prefs = NonaPrefs.getInstance()
+        val emojiMode = prefs.keyboard.candidateEmojiMode.getValue()
+        val enableDateTime = prefs.engine.enableDynamicDateTime.getValue()
         val totalSpan = gridLayoutManager.spanCount
-        val primary = ArrayList<DisplayCandidate>(rawCandidates.size)
-        val demoted = ArrayList<DisplayCandidate>()
-        for (i in rawCandidates.indices) {
-            val c = rawCandidates[i]
-            val hasEmoji = CandidateStripView.isEmojiCandidate(c.display)
-            if (hasEmoji && emojiMode == CandidateEmojiMode.Off) continue
+        val resolved = DynamicCandidateProvider.augment(
+            rawCandidates = rawCandidates,
+            rawQuery = lastRawQuery,
+            isComposing = lastIsComposing,
+            emojiMode = emojiMode,
+            enableDateTime = enableDateTime,
+            isEmojiCandidate = CandidateStripView::isEmojiCandidate,
+            isValidEmoji = EmojiModifier::isValidEmoji
+        )
+        val primary = ArrayList<DisplayCandidate>(resolved.size)
+        for (r in resolved) {
+            val c = r.candidate
             if (singleCharOnly && !isSingleCjk(c.display)) continue
-            val item = DisplayCandidate(i, c, computeSpanUnits(c.display, totalSpan))
-            if (hasEmoji && emojiMode == CandidateEmojiMode.Demoted) {
-                demoted.add(item)
-            } else {
-                primary.add(item)
-            }
+            primary.add(DisplayCandidate(r.engineIndex, c, computeSpanUnits(c.display, totalSpan)))
         }
-        primary.addAll(demoted)
-        primaryEngineIndex = primary.firstOrNull()?.engineIndex ?: 0
+        primaryEngineIndex = primary.firstOrNull { it.engineIndex >= 0 }?.engineIndex ?: 0
 
         // Skip candidates already visible in top bar when not filtering (matching v0.1 dedup offset)
         val startIdx = if (!singleCharOnly && currentOffset in 1 until primary.size) currentOffset else 0

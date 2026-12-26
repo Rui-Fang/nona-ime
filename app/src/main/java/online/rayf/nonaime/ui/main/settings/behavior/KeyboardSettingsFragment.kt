@@ -135,6 +135,11 @@ class KeyboardSettingsFragment : SettingsScreenFragment() {
         enumChoice(R.string.t9_long_press_composing_behavior, kb.t9LongPressComposingBehavior, T9LongPressComposingBehavior.entries)
         enumChoice(R.string.space_long_press_behavior, kb.spaceKeyLongPressBehavior, SpaceLongPressBehavior.entries)
         switch(R.string.space_swipe_move_cursor, kb.spaceSwipeMoveCursor)
+        switch(R.string.keyboard_flick_up_secondary, kb.flickUpSecondary, R.string.keyboard_flick_up_secondary_summary)
+        switch(R.string.keyboard_key_popup_preview, kb.keyPopupPreview, R.string.keyboard_key_popup_preview_summary)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            switch(R.string.keyboard_inline_suggestions, kb.inlineSuggestions, R.string.keyboard_inline_suggestions_summary)
+        }
         slider(R.string.keyboard_long_press_delay, kb.longPressDelay)
         switch(R.string.keep_keyboard_letters_uppercase, kb.keepLettersUppercase)
         switch(R.string.reset_keyboard_on_focus_change, kb.focusChangeResetKeyboard)

@@ -2,10 +2,13 @@ package online.rayf.nonaime.input.canvas
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.content.res.ColorStateList
+import android.os.Build
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -16,6 +19,9 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.annotation.DrawableRes
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.DrawableCompat
 import online.rayf.nonaime.R
 import online.rayf.nonaime.data.InputFeedbacks
 import online.rayf.nonaime.data.prefs.NonaPrefs
@@ -49,6 +55,10 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         fun onVoiceDoneClick() {}
         fun onVoiceFallbackSystemClick() {}
         fun onVoiceOpenSettingsClick() {}
+        fun onUndoDeleteClick(deletedText: String) {}
+        fun onInlineSuggestionsDismissed() {}
+        fun onEmojiSearchResultClick(emoji: String) {}
+        fun onEmojiSearchClose() {}
     }
 
     var listener: Listener? = null
@@ -57,7 +67,15 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
     private var openCcMode: OpenCcModeOption = OpenCcModeOption.Off
     private var isExpanded = false
     private var panelTitle: String? = null
+    private var titleActionLabel: String? = null
+    private var titleActionCallback: (() -> Unit)? = null
     private var inlineVoiceVisible = false
+    private var glideDeletePreviewText: String? = null
+    private var emojiSearchActive = false
+    private var emojiSearchQuery = ""
+    private var emojiSearchResults: List<String> = emptyList()
+    private var inlineSuggestionViews: List<View> = emptyList()
+    private var undoDeletedText: String? = null
     private var clipSuggestionRaw: String? = null
     private var clipSuggestionDisplay: String? = null
     private val clipDismissRunnable = Runnable {
@@ -66,10 +84,124 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         listener?.onClipboardSuggestionDismissed()
         rebuildIdleButtons()
     }
+    private val undoDismissRunnable = Runnable {
+        undoDeletedText = null
+        rebuildIdleButtons()
+    }
 
     private val idleRow = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
+    }
+
+    private val inlineRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(6), dp(3), dp(4), dp(3))
+        visibility = GONE
+    }
+
+    private val inlineChipsContainer = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+
+    private val inlineScrollView = HorizontalScrollView(context).apply {
+        isHorizontalScrollBarEnabled = false
+        addView(inlineChipsContainer, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        setOnScrollChangeListener { _, _, _, _, _ -> updateInlineChipClipBounds() }
+        addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateInlineChipClipBounds() }
+    }
+
+    private val inlineDismissBtn = ImageView(context).apply {
+        scaleType = ImageView.ScaleType.CENTER_INSIDE
+        setImageResource(R.drawable.ic_baseline_close_24)
+        setOnClickListener {
+            InputFeedbacks.hapticFeedback(this)
+            clearInlineSuggestions()
+            listener?.onInlineSuggestionsDismissed()
+        }
+    }
+
+    private val glideDeleteRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(10), dp(4), dp(10), dp(4))
+        visibility = GONE
+    }
+
+    private val glideDeleteLabel = TextView(context).apply {
+        textSize = 13f
+        gravity = Gravity.CENTER_VERTICAL
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.START
+        setPadding(dp(10), dp(4), dp(12), dp(4))
+        compoundDrawablePadding = dp(6)
+    }
+
+    private val emojiSearchRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(4), dp(3), dp(4), dp(3))
+        visibility = GONE
+    }
+
+    private val emojiSearchBackBtn = ImageView(context).apply {
+        scaleType = ImageView.ScaleType.CENTER_INSIDE
+        setImageResource(R.drawable.ic_baseline_arrow_back_24)
+        setOnClickListener {
+            InputFeedbacks.hapticFeedback(this)
+            listener?.onEmojiSearchClose()
+        }
+    }
+
+    private val emojiSearchQueryChip = TextView(context).apply {
+        textSize = 13f
+        gravity = Gravity.CENTER_VERTICAL
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        setPadding(dp(10), dp(4), dp(10), dp(4))
+        compoundDrawablePadding = dp(5)
+    }
+
+    private val emojiSearchResultsRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+
+    private val emojiSearchScroll = HorizontalScrollView(context).apply {
+        isHorizontalScrollBarEnabled = false
+        addView(emojiSearchResultsRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+    }
+
+    private val undoChip = TextView(context).apply {
+        textSize = 13f
+        typeface = Typeface.DEFAULT_BOLD
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(10), dp(4), dp(12), dp(4))
+        compoundDrawablePadding = dp(5)
+        visibility = GONE
+        setOnClickListener {
+            val txt = undoDeletedText ?: return@setOnClickListener
+            InputFeedbacks.hapticFeedback(this)
+            clearUndoDeleteChip()
+            listener?.onUndoDeleteClick(txt)
+        }
+    }
+
+    private val titleActionPill = TextView(context).apply {
+        textSize = 12.5f
+        gravity = Gravity.CENTER_VERTICAL
+        maxLines = 1
+        setPadding(dp(10), dp(4), dp(12), dp(4))
+        compoundDrawablePadding = dp(5)
+        visibility = GONE
+        setOnClickListener {
+            InputFeedbacks.hapticFeedback(this)
+            titleActionCallback?.invoke()
+        }
     }
 
     private val candidateRow = LinearLayout(context).apply {
@@ -236,10 +368,9 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         }
 
         candidateStrip.onOverflowChanged = { hasOverflow, displayedCount ->
-            if (!inlineVoiceVisible && panelTitle == null) {
+            if (!inlineVoiceVisible && glideDeletePreviewText == null && !emojiSearchActive && panelTitle == null) {
                 if (displayedCount == 0 && !isExpanded) {
-                    candidateRow.visibility = GONE
-                    idleRow.visibility = VISIBLE
+                    updateRowVisibility(hasCandidates = false)
                 } else {
                     expandButton.visibility = if (isExpanded || hasOverflow) VISIBLE else INVISIBLE
                     if (isExpanded) {
@@ -248,6 +379,23 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
                 }
             }
         }
+
+        inlineRow.addView(inlineScrollView, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        inlineRow.addView(inlineDismissBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
+
+        glideDeleteRow.addView(
+            glideDeleteLabel,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30))
+        )
+
+        emojiSearchRow.addView(emojiSearchBackBtn, LinearLayout.LayoutParams(dp(38), dp(36)))
+        emojiSearchRow.addView(
+            emojiSearchQueryChip,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
+                marginEnd = dp(6)
+            }
+        )
+        emojiSearchRow.addView(emojiSearchScroll, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
 
         candidateRow.addView(
             candidateStrip,
@@ -268,6 +416,12 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
                 marginStart = dp(4)
             }
         )
+        titleRow.addView(
+            titleActionPill,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
+                marginEnd = dp(8)
+            }
+        )
 
         voiceRow.addView(voiceWaveform, LinearLayout.LayoutParams(dp(34), dp(24)).apply {
             marginEnd = dp(8)
@@ -286,9 +440,32 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         voiceRow.addView(voiceDoneBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)))
 
         addView(idleRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(inlineRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(candidateRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(titleRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(emojiSearchRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(glideDeleteRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(voiceRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    }
+
+    private fun updateRowVisibility(hasCandidates: Boolean = candidateStrip.displayedItemCount() > 0) {
+        idleRow.visibility = GONE
+        inlineRow.visibility = GONE
+        candidateRow.visibility = GONE
+        titleRow.visibility = GONE
+        emojiSearchRow.visibility = GONE
+        glideDeleteRow.visibility = GONE
+        voiceRow.visibility = GONE
+
+        when {
+            inlineVoiceVisible -> voiceRow.visibility = VISIBLE
+            glideDeletePreviewText != null -> glideDeleteRow.visibility = VISIBLE
+            emojiSearchActive -> emojiSearchRow.visibility = VISIBLE
+            panelTitle != null -> titleRow.visibility = VISIBLE
+            hasCandidates || isExpanded -> candidateRow.visibility = VISIBLE
+            inlineSuggestionViews.isNotEmpty() -> inlineRow.visibility = VISIBLE
+            else -> idleRow.visibility = VISIBLE
+        }
     }
 
     private fun roundedTouchBg(t: Theme): RippleDrawable {
@@ -298,6 +475,37 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
             setColor(0xFFFFFFFF.toInt())
         }
         return RippleDrawable(ColorStateList.valueOf(t.keyPressHighlightColor), null, mask)
+    }
+
+    private fun tintedIcon(@DrawableRes resId: Int, color: Int, sizeDp: Int): Drawable? {
+        val raw = ContextCompat.getDrawable(context, resId) ?: return null
+        val wrapped = DrawableCompat.wrap(raw.mutate())
+        DrawableCompat.setTint(wrapped, color)
+        val px = dp(sizeDp)
+        wrapped.setBounds(0, 0, px, px)
+        return wrapped
+    }
+
+    private fun stadiumPillBg(fillColor: Int, strokeColor: Int = 0, radiusDp: Float = 16f): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp)
+            setColor(fillColor)
+            if (strokeColor != 0) {
+                setStroke(dp(1), strokeColor)
+            }
+        }
+
+    private fun updateInlineChipClipBounds() {
+        val visLeft = inlineScrollView.scrollX
+        val visRight = visLeft + inlineScrollView.width
+        if (visRight <= visLeft) return
+        for (i in 0 until inlineChipsContainer.childCount) {
+            val child = inlineChipsContainer.getChildAt(i)
+            val cLeft = (visLeft - child.left).coerceAtLeast(0)
+            val cRight = (visRight - child.left).coerceIn(cLeft, child.width)
+            child.clipBounds = Rect(cLeft, 0, cRight, child.height)
+        }
     }
 
     fun applyTheme(t: Theme, typeface: Typeface? = null) {
@@ -313,14 +521,61 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         titleBackBtn.setColorFilter(t.altKeyTextColor)
         titleBackBtn.background = roundedTouchBg(t)
         titleTextView.setTextColor(t.keyTextColor)
+
+        val chipFill = if (t.clipboardEntryColor == t.barColor) t.altKeyBackgroundColor else t.clipboardEntryColor
         clipChip.setTextColor(t.keyTextColor)
-        clipChip.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(8).toFloat()
-            setColor(t.clipboardEntryColor)
-        }
+        clipChip.background = stadiumPillBg(chipFill, strokeColor = t.dividerColor)
+        clipChip.setCompoundDrawablesRelative(tintedIcon(R.drawable.ic_clipboard, t.altKeyTextColor, 15), null, null, null)
+        clipChip.compoundDrawablePadding = dp(6)
+
+        val undoFill = ((if (t.isDark) 0x2E else 0x1E) shl 24) or (t.accentKeyBackgroundColor and 0x00FFFFFF)
+        val undoStroke = (0x44 shl 24) or (t.accentKeyBackgroundColor and 0x00FFFFFF)
+        undoChip.setTextColor(t.accentKeyBackgroundColor)
+        undoChip.background = stadiumPillBg(undoFill, strokeColor = undoStroke)
+        undoChip.setCompoundDrawablesRelative(tintedIcon(R.drawable.ic_baseline_undo_24, t.accentKeyBackgroundColor, 16), null, null, null)
+
+        titleActionPill.setTextColor(t.altKeyTextColor)
+        titleActionPill.background = stadiumPillBg(chipFill, strokeColor = t.dividerColor)
+        titleActionPill.setCompoundDrawablesRelative(tintedIcon(R.drawable.ic_baseline_search_24, t.altKeyTextColor, 15), null, null, null)
+
+        inlineDismissBtn.setColorFilter(t.altKeyTextColor)
+        inlineDismissBtn.background = roundedTouchBg(t)
+        applyGlideDeleteStyle(glideDeletePreviewText)
+        emojiSearchBackBtn.setColorFilter(t.altKeyTextColor)
+        emojiSearchBackBtn.background = roundedTouchBg(t)
+        emojiSearchQueryChip.setTextColor(t.keyTextColor)
+        emojiSearchQueryChip.background = stadiumPillBg(chipFill, strokeColor = t.dividerColor)
+        emojiSearchQueryChip.setCompoundDrawablesRelative(tintedIcon(R.drawable.ic_baseline_search_24, t.altKeyTextColor, 15), null, null, null)
         applyVoiceRowTheme(t, inCancelZone = false)
+        rebuildEmojiSearchResults()
         rebuildIdleButtons()
+    }
+
+    private fun applyGlideDeleteStyle(previewText: String?) {
+        val t = theme ?: return
+        if (!previewText.isNullOrEmpty()) {
+            val dangerRed = 0xFFD93025.toInt()
+            glideDeleteLabel.setTextColor(dangerRed)
+            glideDeleteLabel.background = stadiumPillBg(
+                fillColor = (0x1C shl 24) or (dangerRed and 0x00FFFFFF),
+                strokeColor = (0x38 shl 24) or (dangerRed and 0x00FFFFFF)
+            )
+            glideDeleteLabel.setCompoundDrawablesRelative(
+                tintedIcon(R.drawable.ic_baseline_backspace_24, dangerRed, 15),
+                null,
+                null,
+                null
+            )
+        } else {
+            glideDeleteLabel.setTextColor(t.altKeyTextColor)
+            glideDeleteLabel.background = null
+            glideDeleteLabel.setCompoundDrawablesRelative(
+                tintedIcon(R.drawable.ic_baseline_backspace_24, t.altKeyTextColor, 15),
+                null,
+                null,
+                null
+            )
+        }
     }
 
     private fun pillBg(color: Int): GradientDrawable = GradientDrawable().apply {
@@ -362,10 +617,7 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         missingModel: Boolean = false
     ) {
         inlineVoiceVisible = true
-        idleRow.visibility = GONE
-        candidateRow.visibility = GONE
-        titleRow.visibility = GONE
-        voiceRow.visibility = VISIBLE
+        updateRowVisibility()
 
         theme?.let { applyVoiceRowTheme(it, inCancelZone) }
         voiceStatusText.text = status
@@ -405,15 +657,128 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
     fun hideInlineVoice(hasCandidates: Boolean) {
         inlineVoiceVisible = false
         voiceWaveform.setAnimating(false)
-        voiceRow.visibility = GONE
-        if (panelTitle != null) {
-            titleRow.visibility = VISIBLE
-        } else if (hasCandidates) {
-            candidateRow.visibility = VISIBLE
-            idleRow.visibility = GONE
-        } else {
-            candidateRow.visibility = GONE
-            idleRow.visibility = VISIBLE
+        updateRowVisibility(hasCandidates = hasCandidates)
+    }
+
+    fun showInlineSuggestions(views: List<View>) {
+        inlineChipsContainer.removeAllViews()
+        inlineSuggestionViews = views
+        for (v in views) {
+            (v.parent as? android.view.ViewGroup)?.removeView(v)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                (v as? android.widget.inline.InlineContentView)?.setZOrderedOnTop(false)
+            }
+            inlineChipsContainer.addView(
+                v,
+                LinearLayout.LayoutParams(
+                    LayoutParams.WRAP_CONTENT,
+                    dp(36)
+                ).apply {
+                    marginEnd = dp(4)
+                }
+            )
+        }
+        updateRowVisibility()
+        inlineScrollView.post { updateInlineChipClipBounds() }
+    }
+
+    fun clearInlineSuggestions() {
+        if (inlineSuggestionViews.isEmpty() && inlineChipsContainer.childCount == 0) return
+        inlineChipsContainer.removeAllViews()
+        inlineSuggestionViews = emptyList()
+        updateRowVisibility()
+    }
+
+    fun showGlideDeletePreview(previewText: String?) {
+        glideDeletePreviewText = previewText
+        if (previewText != null) {
+            glideDeleteLabel.text = if (previewText.isEmpty()) {
+                "向左滑动选择要删除的文字"
+            } else {
+                val snippet = previewText.replace('\n', ' ').let {
+                    if (it.length > 22) "…" + it.takeLast(22) else it
+                }
+                "松手删除：「$snippet」"
+            }
+            applyGlideDeleteStyle(previewText)
+        }
+        updateRowVisibility()
+    }
+
+    fun clearGlideDeletePreview() {
+        if (glideDeletePreviewText == null) return
+        glideDeletePreviewText = null
+        updateRowVisibility()
+    }
+
+    fun showUndoDeleteChip(deletedText: String, timeoutMs: Long = 8000L) {
+        if (deletedText.isEmpty()) return
+        removeCallbacks(undoDismissRunnable)
+        undoDeletedText = deletedText
+        if (timeoutMs > 0L) {
+            postDelayed(undoDismissRunnable, timeoutMs)
+        }
+        rebuildIdleButtons()
+        updateRowVisibility()
+    }
+
+    fun clearUndoDeleteChip() {
+        removeCallbacks(undoDismissRunnable)
+        val had = undoDeletedText != null || undoChip.parent != null
+        undoDeletedText = null
+        undoChip.visibility = GONE
+        if (had) {
+            rebuildIdleButtons()
+        }
+    }
+
+    fun showEmojiSearch(queryText: String, matchedEmojis: List<String>) {
+        emojiSearchActive = true
+        emojiSearchQuery = queryText
+        emojiSearchResults = matchedEmojis
+        emojiSearchQueryChip.text = if (queryText.isEmpty()) "搜索表情" else queryText
+        rebuildEmojiSearchResults()
+        updateRowVisibility()
+    }
+
+    fun hideEmojiSearch(hasCandidates: Boolean = candidateStrip.displayedItemCount() > 0) {
+        if (!emojiSearchActive) return
+        emojiSearchActive = false
+        emojiSearchQuery = ""
+        emojiSearchResults = emptyList()
+        emojiSearchResultsRow.removeAllViews()
+        updateRowVisibility(hasCandidates = hasCandidates)
+    }
+
+    private fun rebuildEmojiSearchResults() {
+        emojiSearchResultsRow.removeAllViews()
+        val t = theme ?: return
+        if (!emojiSearchActive) return
+        if (emojiSearchResults.isEmpty()) {
+            val hint = TextView(context).apply {
+                text = if (emojiSearchQuery.isEmpty()) "键入中文/拼音/英文" else "未找到匹配表情"
+                textSize = 12.5f
+                setTextColor(t.altKeyTextColor)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), 0, dp(6), 0)
+            }
+            emojiSearchResultsRow.addView(hint, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            return
+        }
+        for (em in emojiSearchResults) {
+            val btn = TextView(context).apply {
+                text = em
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setPadding(dp(8), 0, dp(8), 0)
+                background = roundedTouchBg(t)
+                setOnClickListener {
+                    InputFeedbacks.hapticFeedback(this)
+                    listener?.onEmojiSearchResultClick(em)
+                }
+            }
+            emojiSearchResultsRow.addView(btn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)))
         }
     }
 
@@ -434,22 +799,55 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
                     item.actionName == ToolbarItem.ACTION_PINYIN_PREDICTION
             }
 
-        if (!clipSuggestionRaw.isNullOrEmpty()) {
-            val icon = ImageView(context).apply {
-                scaleType = ImageView.ScaleType.CENTER_INSIDE
-                setImageResource(R.drawable.ic_clipboard)
-                setColorFilter(t.altKeyTextColor)
+        if (!undoDeletedText.isNullOrEmpty()) {
+            val preview = undoDeletedText!!.replace('\n', ' ').let {
+                if (it.length > 14) "…" + it.takeLast(14) else it
             }
-            idleRow.addView(icon, LinearLayout.LayoutParams(dp(28), dp(28)).apply {
-                marginStart = dp(8)
-            })
+            undoChip.text = "撤销「$preview」"
+            undoChip.visibility = VISIBLE
+            (undoChip.parent as? android.view.ViewGroup)?.removeView(undoChip)
+            val holder = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    undoChip,
+                    LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(32))
+                )
+            }
+            idleRow.addView(
+                holder,
+                LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+                    marginStart = dp(8)
+                    marginEnd = dp(4)
+                }
+            )
+            val dismissBtn = makeIconButton(R.drawable.ic_baseline_close_24, t) {
+                clearUndoDeleteChip()
+            }
+            idleRow.addView(dismissBtn, LinearLayout.LayoutParams(dp(38), dp(36)))
+            val more = makeIconButton(R.drawable.ic_baseline_more_horiz_24, t) {
+                listener?.onToolbarItemClick(ToolbarItem.BuiltinItem(ToolbarItem.Builtin.StatusArea))
+            }
+            idleRow.addView(more, LinearLayout.LayoutParams(dp(42), dp(36)))
+            return
+        }
+
+        if (!clipSuggestionRaw.isNullOrEmpty()) {
             clipChip.text = clipSuggestionDisplay ?: clipSuggestionRaw
             clipChip.visibility = VISIBLE
             (clipChip.parent as? android.view.ViewGroup)?.removeView(clipChip)
+            val holder = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    clipChip,
+                    LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(32))
+                )
+            }
             idleRow.addView(
-                clipChip,
-                LinearLayout.LayoutParams(0, dp(32), 1f).apply {
-                    marginStart = dp(4)
+                holder,
+                LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+                    marginStart = dp(8)
                     marginEnd = dp(4)
                 }
             )
@@ -556,6 +954,7 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
 
     override fun onDetachedFromWindow() {
         removeCallbacks(clipDismissRunnable)
+        removeCallbacks(undoDismissRunnable)
         super.onDetachedFromWindow()
     }
 
@@ -570,17 +969,28 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
         }
     }
 
-    fun showCandidates(candidates: List<EngineCandidate>, expanded: Boolean) {
+    fun showCandidates(
+        candidates: List<EngineCandidate>,
+        expanded: Boolean,
+        rawQuery: String = "",
+        isComposing: Boolean = false,
+        highlightFirst: Boolean = isComposing
+    ) {
         isExpanded = expanded
         panelTitle = null
-        if (inlineVoiceVisible) return
-        titleRow.visibility = GONE
+        titleActionLabel = null
+        titleActionCallback = null
+        titleActionPill.visibility = GONE
         if (candidates.isNotEmpty()) {
-            candidateStrip.updateCandidates(candidates)
+            candidateStrip.updateCandidates(
+                candidates,
+                rawQuery = rawQuery,
+                isComposing = isComposing,
+                highlightFirst = highlightFirst
+            )
             val displayed = candidateStrip.displayedItemCount()
             if (displayed == 0 && !expanded) {
-                candidateRow.visibility = GONE
-                idleRow.visibility = VISIBLE
+                updateRowVisibility(hasCandidates = false)
                 return
             }
             expandButton.setImageResource(
@@ -588,33 +998,36 @@ class InputTopBarView(context: Context) : FrameLayout(context) {
                 else R.drawable.ic_baseline_expand_more_24
             )
             expandButton.visibility = if (expanded || candidateStrip.hasOverflow()) VISIBLE else INVISIBLE
-            idleRow.visibility = GONE
-            candidateRow.visibility = VISIBLE
+            updateRowVisibility(hasCandidates = true)
         } else {
-            candidateRow.visibility = GONE
-            idleRow.visibility = VISIBLE
+            candidateStrip.updateCandidates(emptyList())
+            updateRowVisibility(hasCandidates = false)
         }
     }
 
-    fun showPanelTitle(title: String) {
+    fun showPanelTitle(
+        title: String,
+        actionLabel: String? = null,
+        onAction: (() -> Unit)? = null
+    ) {
         panelTitle = title
         titleTextView.text = title
-        if (inlineVoiceVisible) return
-        idleRow.visibility = GONE
-        candidateRow.visibility = GONE
-        titleRow.visibility = VISIBLE
+        titleActionLabel = actionLabel
+        titleActionCallback = onAction
+        if (!actionLabel.isNullOrEmpty() && onAction != null) {
+            titleActionPill.text = actionLabel
+            titleActionPill.visibility = VISIBLE
+        } else {
+            titleActionPill.visibility = GONE
+        }
+        updateRowVisibility()
     }
 
     fun clearPanelTitle(hasCandidates: Boolean) {
         panelTitle = null
-        titleRow.visibility = GONE
-        if (inlineVoiceVisible) return
-        if (hasCandidates) {
-            candidateRow.visibility = VISIBLE
-            idleRow.visibility = GONE
-        } else {
-            candidateRow.visibility = GONE
-            idleRow.visibility = VISIBLE
-        }
+        titleActionLabel = null
+        titleActionCallback = null
+        titleActionPill.visibility = GONE
+        updateRowVisibility(hasCandidates = hasCandidates)
     }
 }

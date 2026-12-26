@@ -105,6 +105,13 @@ pub fn dequantize_q8_row(row_bytes: &[u8], dst: &mut [f32]) {
 /// Quantize a single f32 row (`row.len() == k`) into `[k/32]` `ActQ8Block`s.
 #[inline]
 pub fn quantize_row_q8(row: &[f32], out_row: &mut [ActQ8Block]) {
+    let nb = out_row.len();
+    assert!(
+        row.len() >= nb * GROUP_SIZE,
+        "quantize_row_q8 row len {} < {}",
+        row.len(),
+        nb * GROUP_SIZE
+    );
     #[cfg(target_arch = "aarch64")]
     unsafe {
         quantize_row_q8_neon(row, out_row);
@@ -112,7 +119,6 @@ pub fn quantize_row_q8(row: &[f32], out_row: &mut [ActQ8Block]) {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let nb = out_row.len();
         for b in 0..nb {
             let s = &row[b * GROUP_SIZE..(b + 1) * GROUP_SIZE];
             let mut max_abs = 0.0f32;
@@ -237,9 +243,7 @@ unsafe fn pack_activations_i8mm_into(
     let num_pairs = (m + 1) / 2;
     let total = num_pairs * nb;
     pairs.clear();
-    if pairs.capacity() < total {
-        pairs.reserve(total - pairs.capacity());
-    }
+    pairs.reserve(total);
     let zero8 = vdup_n_s8(0);
 
     for p in 0..num_pairs {
@@ -248,7 +252,6 @@ unsafe fn pack_activations_i8mm_into(
         let has_r1 = r1 < m;
         let a0 = act_q8.as_ptr().add(r0 * nb);
         let a1 = if has_r1 { act_q8.as_ptr().add(r1 * nb) } else { a0 };
-        let dst = pairs.as_mut_ptr().add(p * nb);
 
         for b in 0..nb {
             let p0 = &*a0.add(b);
@@ -273,13 +276,12 @@ unsafe fn pack_activations_i8mm_into(
                 )
             };
             let sc_arr = [p0.scale, s1, p0.scale, s1];
-            dst.add(b).write(ActI8mmPairBlock {
+            pairs.push(ActI8mmPairBlock {
                 c: [c0, c1, c2, c3],
                 sc: vld1q_f32(sc_arr.as_ptr()),
             });
         }
     }
-    pairs.set_len(total);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2060,6 +2062,34 @@ mod tests {
         for &(tid, pi, slot) in &targets {
             let expected = dense[pi * vocab + tid];
             assert!((got_logits[slot] - expected).abs() < 1e-4, "target logit mismatch at slot {slot}");
+        }
+
+        // 4. Reusing `ActPackBuf` across >2x K growth (`nb = 3` -> `nb = 10`, mimicking hidden -> inter down_proj)
+        let k_big = 320usize;
+        let nb_big = k_big / GROUP_SIZE;
+        let n_out = 16usize;
+        let mut act_big = vec![0.0f32; m * k_big];
+        for (i, v) in act_big.iter_mut().enumerate() {
+            *v = (((i * 17 + 3) % 160) as f32 - 80.0) * 0.02;
+        }
+        let mut act_big_q8 = Vec::new();
+        quantize_activations_q8(&act_big, m, k_big, &mut act_big_q8);
+        let mut w_big = vec![0u8; n_out * nb_big * Q4_0_BLOCK_BYTES];
+        for row in 0..n_out {
+            for b in 0..nb_big {
+                let off = (row * nb_big + b) * Q4_0_BLOCK_BYTES;
+                w_big[off..off + 2].copy_from_slice(&0x3000u16.to_le_bytes());
+                for j in 0..16 {
+                    w_big[off + 2 + j] = (((row + b + j) % 15) as u8) | ((((row * 3 + b + j) % 15) as u8) << 4);
+                }
+            }
+        }
+        let mut out_big = vec![0.0f32; m * n_out];
+        let mut ref_big = vec![0.0f32; m * n_out];
+        gemm_q4_q8_with_pack(&w_big, &act_big_q8, &mut out_big, m, n_out, k_big, &mut pack);
+        gemm_q4_q8_row_chunk_scalar(&w_big, &act_big_q8, ref_big.as_mut_ptr(), m, 0, n_out, n_out, nb_big);
+        for i in 0..out_big.len() {
+            assert!((out_big[i] - ref_big[i]).abs() < 1e-3, "ActPackBuf growth mismatch at {i}");
         }
     }
 }

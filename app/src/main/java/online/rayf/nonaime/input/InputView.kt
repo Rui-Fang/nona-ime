@@ -7,11 +7,13 @@ import android.os.Build
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.InlineSuggestionsResponse
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.Toast
+import androidx.annotation.RequiresApi
 import androidx.core.os.UserManagerCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -24,6 +26,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import online.rayf.nonaime.R
 import online.rayf.nonaime.data.InputFeedbacks
+import online.rayf.nonaime.data.RecentlyUsed
 import online.rayf.nonaime.data.clipboard.ClipboardManager
 import online.rayf.nonaime.data.prefs.NonaPrefs
 import online.rayf.nonaime.data.theme.FontManager
@@ -38,6 +41,8 @@ import online.rayf.nonaime.engine.NonaInputMode
 import online.rayf.nonaime.engine.ShuangpinSchemeOption
 import online.rayf.nonaime.engine.T9SyllableOption
 import online.rayf.nonaime.input.bar.ToolbarItem
+import online.rayf.nonaime.input.candidates.OfflineEmojiCatalog
+import online.rayf.nonaime.input.canvas.CandidateStripView
 import online.rayf.nonaime.input.canvas.ClipboardPanelView
 import online.rayf.nonaime.input.canvas.ExpandedCandidatePanelView
 import online.rayf.nonaime.input.canvas.InputTopBarView
@@ -51,6 +56,7 @@ import online.rayf.nonaime.input.keyboard.PairedSymbols
 import online.rayf.nonaime.input.keyboard.SpaceLongPressBehavior
 import online.rayf.nonaime.input.keyboard.T9LongPressComposingBehavior
 import online.rayf.nonaime.input.keyboard.TouchDriftStore
+import online.rayf.nonaime.input.popup.EmojiModifier
 import online.rayf.nonaime.input.voice.LocalVoiceEngine
 import online.rayf.nonaime.input.voice.VoiceEngineStage
 import online.rayf.nonaime.input.voice.VoiceInputEngine
@@ -91,6 +97,19 @@ class InputView(
     private var sensitiveField: Boolean = false
     private var passwordField: Boolean = false
     private var lastShiftTapTimeMs: Long = 0L
+
+    // English mode smart UX state (double-space period + autocorrect revert)
+    private var lastEnglishSpaceTimeMs: Long = 0L
+    private var lastEnglishSpaceEligible: Boolean = false
+    private var lastDoubleSpaceRevertPending: Boolean = false
+    private var lastAutoCorrectRaw: String? = null
+    private var lastAutoCorrectCommitted: String? = null
+
+    // Offline Emoji search mode (active in top bar while main keyboard remains usable)
+    private var emojiSearchActive: Boolean = false
+    private var emojiSearchRawEnglish: String = ""
+    private var emojiSearchLastResults: List<String> = emptyList()
+    private val recentEmojiStore by lazy { runCatching { RecentlyUsed("Emoji", 42) }.getOrNull() }
 
     // Inline Gboard-style voice dictation state (keyboard stays visible; live text streams via setComposingText)
     private var activeTouchPointerId: Int = MotionEvent.INVALID_POINTER_ID
@@ -192,6 +211,10 @@ class InputView(
     override fun onDetachedFromWindow() {
         cancelPendingNeuralRescore()
         cancelVoiceIfRunning()
+        exitEmojiSearchMode(resetEngine = false)
+        topBar.clearGlideDeletePreview()
+        topBar.clearUndoDeleteChip()
+        topBar.clearInlineSuggestions()
         topBar.clearClipboardSuggestion()
         super.onDetachedFromWindow()
     }
@@ -385,7 +408,7 @@ class InputView(
             enableLearning = !sensitiveField && prefs.engine.enableLearning.getValue(),
             enableNeuralRescore = !sensitiveField && prefs.engine.enableNeuralRescore.getValue()
         )
-        keyboardView.refreshTouchDriftSetting()
+        keyboardView.refreshInteractionSettings()
     }
 
     fun refreshClipboardPrefState() {
@@ -424,10 +447,17 @@ class InputView(
     ) {
         sensitiveField = isSensitive
         passwordField = isPassword
+        clearEnglishTransientStates()
+        topBar.clearUndoDeleteChip()
+        topBar.clearGlideDeletePreview()
+        if (!restarting) {
+            exitEmojiSearchMode(resetEngine = false)
+        }
         confirmPendingCommitLearning()
         surroundingContextDirty = false
         TouchDriftStore.ensureLoaded(context)
         keyboardView.touchLearningEnabled = !isSensitive && !isPassword
+        keyboardView.suppressKeyPopupPreview = isPassword
         keyboardView.discardTouchSupervisionSession()
         rescoreCadence.resetBurst()
         if (isPassword && voiceActive) {
@@ -485,10 +515,27 @@ class InputView(
             NonaEngineManager.setSurroundingContext("")
         }
         renderSnapshot(snap)
+        maybeApplyEnglishAutoCaps()
         ViewCompat.requestApplyInsets(this)
     }
 
+    @RequiresApi(Build.VERSION_CODES.R)
+    fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        return InlineAutofillHelper.inflateResponse(context, response) { views ->
+            topBar.showInlineSuggestions(views)
+        }
+    }
+
+    fun clearInlineSuggestions() {
+        topBar.clearInlineSuggestions()
+    }
+
     fun onFinishInput() {
+        clearEnglishTransientStates()
+        exitEmojiSearchMode(resetEngine = false)
+        topBar.clearGlideDeletePreview()
+        topBar.clearUndoDeleteChip()
+        topBar.clearInlineSuggestions()
         confirmPendingCommitLearning()
         surroundingContextDirty = false
         cancelPendingNeuralRescore()
@@ -538,6 +585,7 @@ class InputView(
             return
         }
         if (fromOwnCommit) return
+        clearEnglishTransientStates()
         surroundingContextDirty = true
         if (lastSnapshot.composing || lastSnapshot.candidates.isNotEmpty()) {
             NonaEngineManager.setSurroundingContext("")
@@ -555,11 +603,15 @@ class InputView(
     }
 
     fun canHandleBackKey(): Boolean =
-        voiceActive || activePanel != ActivePanel.KEYBOARD || lastSnapshot.composing
+        voiceActive || emojiSearchActive || activePanel != ActivePanel.KEYBOARD || lastSnapshot.composing
 
     fun handleBackKey(): Boolean {
         if (voiceActive) {
             cancelVoiceIfRunning()
+            return true
+        }
+        if (emojiSearchActive) {
+            exitEmojiSearchMode(resetEngine = true)
             return true
         }
         if (activePanel != ActivePanel.KEYBOARD) {
@@ -571,6 +623,110 @@ class InputView(
             return true
         }
         return false
+    }
+
+    private fun currentRawQuery(snap: EngineSnapshot): String =
+        snap.preeditSpans.joinToString("") { it.text }
+
+    private fun clearEnglishTransientStates() {
+        lastEnglishSpaceEligible = false
+        lastDoubleSpaceRevertPending = false
+        lastAutoCorrectRaw = null
+        lastAutoCorrectCommitted = null
+    }
+
+    private fun maybeApplyEnglishAutoCaps() {
+        if (keyboardView.layoutKind != KeyboardCanvasView.LayoutKind.ENGLISH) return
+        if (passwordField || emojiSearchActive) return
+        if (!NonaPrefs.getInstance().engine.enableEnglishAutoCaps.getValue()) return
+        if (keyboardView.shiftState != KeyboardCanvasView.ShiftState.LOWER) return
+        if (service.shouldAutoCapitalizeEnglish()) {
+            keyboardView.setLayout(
+                KeyboardCanvasView.LayoutKind.ENGLISH,
+                KeyboardCanvasView.ShiftState.UPPER
+            )
+        }
+    }
+
+    private fun shouldHighlightTopCandidate(snap: EngineSnapshot): Boolean {
+        if (!snap.composing) return false
+        if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH &&
+            !NonaPrefs.getInstance().engine.enableEnglishAutoCorrect.getValue()
+        ) {
+            val raw = currentRawQuery(snap)
+            val top = snap.candidates.firstOrNull()?.display
+            if (top != null && top != raw) return false
+        }
+        return true
+    }
+
+    private fun maybeSmartPunctuation(text: String): String {
+        if (text != "。" && text != "：") return text
+        val isChinese = keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.T9_ZH ||
+            keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.QWERTY_ZH ||
+            keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.SHUANGPIN_ZH
+        if (!isChinese) return text
+        val enabled = NonaPrefs.getInstance().engine.enableSmartPunctuation.getValue()
+        if (!enabled) return text
+        return SmartPunctuation.transform(text, service.peekCharBeforeCursor(), true)
+    }
+
+    private fun enterEmojiSearchMode() {
+        if (voiceActive) cancelVoiceIfRunning()
+        emojiSearchRawEnglish = ""
+        emojiSearchActive = true
+        if (activePanel != ActivePanel.KEYBOARD) {
+            showPanel(ActivePanel.KEYBOARD)
+        }
+        val snap = NonaEngineManager.reset()
+        lastSnapshot = snap
+        preeditBar.updateSpans(emptyList())
+        keyboardView.setEngineState(composing = false, locks = false, options = emptyList())
+        updateEmojiSearchResults()
+    }
+
+    private fun exitEmojiSearchMode(resetEngine: Boolean) {
+        if (!emojiSearchActive) return
+        emojiSearchActive = false
+        emojiSearchRawEnglish = ""
+        emojiSearchLastResults = emptyList()
+        if (resetEngine) {
+            val snap = NonaEngineManager.reset()
+            lastSnapshot = snap
+            preeditBar.updateSpans(emptyList())
+            keyboardView.setEngineState(composing = false, locks = false, options = emptyList())
+            topBar.hideEmojiSearch(hasCandidates = false)
+        } else {
+            topBar.hideEmojiSearch(hasCandidates = lastSnapshot.candidates.isNotEmpty())
+        }
+    }
+
+    private fun updateEmojiSearchResults() {
+        if (!emojiSearchActive) return
+        val raw = if (emojiSearchRawEnglish.isNotEmpty()) emojiSearchRawEnglish else currentRawQuery(lastSnapshot)
+        val decoded = lastSnapshot.candidates.take(6).map { it.display }
+        val results = if (raw.isEmpty() && decoded.isEmpty()) {
+            OfflineEmojiCatalog.entries
+                .asSequence()
+                .map { it.emoji }
+                .filter { EmojiModifier.isValidEmoji(it) }
+                .take(24)
+                .toList()
+        } else {
+            OfflineEmojiCatalog.search(
+                query = raw,
+                decodedCandidates = decoded,
+                limit = 36,
+                isValidEmoji = EmojiModifier::isValidEmoji
+            )
+        }
+        emojiSearchLastResults = results
+        val displayQuery = when {
+            decoded.isNotEmpty() && keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.T9_ZH -> decoded[0]
+            raw.isNotEmpty() -> raw
+            else -> ""
+        }
+        topBar.showEmojiSearch(displayQuery, results)
     }
 
     fun showClipboardSuggestion(rawText: String?, displayText: String? = rawText, timeoutSeconds: Int = 30) {
@@ -594,6 +750,13 @@ class InputView(
         }
         keyboardView.setLayout(kind, shift)
         syncEngineConfig()
+        if (kind == KeyboardCanvasView.LayoutKind.ENGLISH) {
+            if (shift == KeyboardCanvasView.ShiftState.LOWER) {
+                maybeApplyEnglishAutoCaps()
+            }
+        } else {
+            clearEnglishTransientStates()
+        }
     }
 
     fun onSelectionStateChanged(selecting: Boolean) {
@@ -603,6 +766,9 @@ class InputView(
     private fun showPanel(panel: ActivePanel, title: String? = null) {
         if (voiceActive && panel != ActivePanel.KEYBOARD) {
             cancelVoiceIfRunning()
+        }
+        if (emojiSearchActive && panel != ActivePanel.KEYBOARD) {
+            exitEmojiSearchMode(resetEngine = true)
         }
         if (lastSnapshot.composing &&
             (panel == ActivePanel.SYMBOLS ||
@@ -627,7 +793,13 @@ class InputView(
                     bodySlot.addView(keyboardView, lp)
                 }
                 topBar.clearPanelTitle(lastSnapshot.candidates.isNotEmpty())
-                topBar.showCandidates(lastSnapshot.candidates, expanded = false)
+                topBar.showCandidates(
+                    lastSnapshot.candidates,
+                    expanded = false,
+                    rawQuery = currentRawQuery(lastSnapshot),
+                    isComposing = lastSnapshot.composing,
+                    highlightFirst = shouldHighlightTopCandidate(lastSnapshot)
+                )
             }
             ActivePanel.EXPANDED_CANDIDATES -> {
                 val p = expandedPanel ?: ExpandedCandidatePanelView(context).also { ep ->
@@ -635,7 +807,7 @@ class InputView(
                     ep.setEnterLabel(keyboardView.enterLabel)
                     ep.listener = object : ExpandedCandidatePanelView.Listener {
                         override fun onCandidateClick(engineIndex: Int, candidate: EngineCandidate) {
-                            handleSelectCandidate(engineIndex)
+                            handleSelectCandidate(engineIndex, candidate = candidate)
                         }
                         override fun onCandidateLongPress(engineIndex: Int, candidate: EngineCandidate) {
                             handleForgetCandidate(engineIndex, candidate)
@@ -674,9 +846,23 @@ class InputView(
                 lastSnapshot = snap
                 fullCandidatesLoadedRevision = snap.revision
                 keyboardView.setEngineState(snap.composing, snap.hasLocks, snap.t9Options)
-                p.update(snap.candidates, snap.t9Options, hasLocks = snap.hasLocks, offset = offset)
+                val q = currentRawQuery(snap)
+                p.update(
+                    snap.candidates,
+                    snap.t9Options,
+                    hasLocks = snap.hasLocks,
+                    offset = offset,
+                    rawQuery = q,
+                    isComposing = snap.composing
+                )
                 bodySlot.addView(p, lp)
-                topBar.showCandidates(snap.candidates, expanded = true)
+                topBar.showCandidates(
+                    snap.candidates,
+                    expanded = true,
+                    rawQuery = q,
+                    isComposing = snap.composing,
+                    highlightFirst = shouldHighlightTopCandidate(snap)
+                )
             }
             ActivePanel.QUICK_SETTINGS -> {
                 val p = quickSettingsPanel ?: QuickSettingsPanelView(context).also { qp ->
@@ -725,7 +911,13 @@ class InputView(
                     },
                     onClose = { showPanel(ActivePanel.KEYBOARD) },
                     onModeChanged = { kind ->
-                        topBar.showPanelTitle(kind.title)
+                        if (kind == SymbolPickerPanelView.PickerKind.EMOJI) {
+                            topBar.showPanelTitle(kind.title, actionLabel = "搜索表情") {
+                                enterEmojiSearchMode()
+                            }
+                        } else {
+                            topBar.showPanelTitle(kind.title)
+                        }
                     },
                     isIncognito = { sensitiveField }
                 ).also { symbolPanel = it }
@@ -736,7 +928,13 @@ class InputView(
                 }
                 p.openMode(initialKind, theme)
                 bodySlot.addView(p, lp)
-                topBar.showPanelTitle(initialKind.title)
+                if (initialKind == SymbolPickerPanelView.PickerKind.EMOJI) {
+                    topBar.showPanelTitle(initialKind.title, actionLabel = "搜索表情") {
+                        enterEmojiSearchMode()
+                    }
+                } else {
+                    topBar.showPanelTitle(initialKind.title)
+                }
             }
             ActivePanel.TEXT_EDIT -> {
                 val p = textEditPanel ?: TextEditingPanelView(context) { act ->
@@ -784,7 +982,7 @@ class InputView(
     }
 
     private fun maybeScheduleNeuralRescore(snap: EngineSnapshot) {
-        if (!snap.composing || voiceActive) return
+        if (!snap.composing || voiceActive || emojiSearchActive) return
         if (activePanel != ActivePanel.KEYBOARD && activePanel != ActivePanel.EXPANDED_CANDIDATES) return
         if (!NonaEngineManager.currentEnableNeuralRescore || !NonaEngineManager.hasNeuralModel) return
         if (snap.revision == rescoreRequestedRevision) return
@@ -833,29 +1031,58 @@ class InputView(
         cancelPendingNeuralRescore()
         lastSnapshot = snap
         fullCandidatesLoadedRevision = if (fullLoaded) snap.revision else -1L
+        if (emojiSearchActive) {
+            preeditBar.updateSpans(snap.preeditSpans)
+            keyboardView.setEngineState(snap.composing, snap.hasLocks, snap.t9Options)
+            updateEmojiSearchResults()
+            return
+        }
         if (!fromNeuralRescore && !snap.composing) {
             rescoreRequestedRevision = -1L
             keyboardView.discardTouchSupervisionSession()
         }
         if (snap.commitText.isNotEmpty()) {
             topBar.clearClipboardSuggestion()
+            topBar.clearUndoDeleteChip()
             service.commitText(snap.commitText)
         } else if (snap.composing) {
             topBar.clearClipboardSuggestion()
+            topBar.clearUndoDeleteChip()
         }
         preeditBar.updateSpans(snap.preeditSpans)
         keyboardView.setEngineState(snap.composing, snap.hasLocks, snap.t9Options)
 
+        val q = currentRawQuery(snap)
+        val highlightFirst = shouldHighlightTopCandidate(snap)
         if (activePanel == ActivePanel.EXPANDED_CANDIDATES) {
             if (snap.candidates.isEmpty()) {
                 showPanel(ActivePanel.KEYBOARD)
             } else {
-                topBar.showCandidates(snap.candidates, expanded = true)
+                topBar.showCandidates(
+                    snap.candidates,
+                    expanded = true,
+                    rawQuery = q,
+                    isComposing = snap.composing,
+                    highlightFirst = highlightFirst
+                )
                 val offset = topBar.candidateStrip.visibleFullyFitCount()
-                expandedPanel?.update(snap.candidates, snap.t9Options, hasLocks = snap.hasLocks, offset = offset)
+                expandedPanel?.update(
+                    snap.candidates,
+                    snap.t9Options,
+                    hasLocks = snap.hasLocks,
+                    offset = offset,
+                    rawQuery = q,
+                    isComposing = snap.composing
+                )
             }
         } else if (activePanel == ActivePanel.KEYBOARD) {
-            topBar.showCandidates(snap.candidates, expanded = false)
+            topBar.showCandidates(
+                snap.candidates,
+                expanded = false,
+                rawQuery = q,
+                isComposing = snap.composing,
+                highlightFirst = highlightFirst
+            )
         }
         if (!fromNeuralRescore) {
             maybeScheduleNeuralRescore(snap)
@@ -863,7 +1090,10 @@ class InputView(
     }
 
     private fun handleForgetCandidate(engineIndex: Int, candidate: EngineCandidate) {
-        if (candidate.display.isEmpty()) return
+        if (engineIndex < 0 ||
+            candidate.source == EngineCandidate.SOURCE_SYNTHETIC_DIRECT ||
+            candidate.display.isEmpty()
+        ) return
         val anchor: View = if (activePanel == ActivePanel.EXPANDED_CANDIDATES) {
             expandedPanel ?: topBar
         } else {
@@ -883,7 +1113,33 @@ class InputView(
         popup.show()
     }
 
-    private fun handleSelectCandidate(index: Int, appendEnglishSpace: Boolean = true) {
+    private fun handleSelectCandidate(
+        index: Int,
+        candidate: EngineCandidate? = null,
+        appendEnglishSpace: Boolean = true
+    ) {
+        if (index < 0 || candidate?.source == EngineCandidate.SOURCE_SYNTHETIC_DIRECT) {
+            val text = candidate?.display?.takeIf { it.isNotEmpty() } ?: return
+            // Preserve any partially-selected Chinese committed_prefix before resetting engine
+            val committedPrefix = lastSnapshot.preeditSpans
+                .takeWhile { sp -> sp.locked && sp.text.any { ch -> ch.code > 0x7F } }
+                .joinToString("") { it.text }
+            val fullCommit = committedPrefix + text
+            clearEnglishTransientStates()
+            confirmPendingCommitLearning()
+            topBar.clearClipboardSuggestion()
+            topBar.clearUndoDeleteChip()
+            service.commitText(fullCommit)
+            if (CandidateStripView.isEmojiCandidate(text) && !sensitiveField) {
+                recentEmojiStore?.insert(text)
+            }
+            surroundingContextDirty = true
+            renderSnapshot(NonaEngineManager.reset())
+            if (activePanel == ActivePanel.EXPANDED_CANDIDATES) {
+                showPanel(ActivePanel.KEYBOARD)
+            }
+            return
+        }
         val prevSnapshot = lastSnapshot
         val wasEnglish = keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH
         val isExpanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
@@ -905,6 +1161,9 @@ class InputView(
         renderSnapshot(snap, fullLoaded = isExpanded)
         if (wasEnglish && appendEnglishSpace && snap.commitText.isNotEmpty()) {
             service.commitText(" ")
+            lastEnglishSpaceTimeMs = SystemClock.uptimeMillis()
+            lastEnglishSpaceEligible = snap.commitText.lastOrNull()?.isLetterOrDigit() == true
+            lastDoubleSpaceRevertPending = false
         }
         if (!snap.composing && activePanel == ActivePanel.EXPANDED_CANDIDATES) {
             showPanel(ActivePanel.KEYBOARD)
@@ -918,11 +1177,16 @@ class InputView(
             return
         }
         val wasEnglish = keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH
+        val enAutoCorrectOn = NonaPrefs.getInstance().engine.enableEnglishAutoCorrect.getValue()
         var guard = 0
         while (lastSnapshot.composing && guard < 16) {
             guard++
-            val snap = if (lastSnapshot.candidates.isNotEmpty()) {
-                NonaEngineManager.selectCandidate(primaryDisplayedCandidateIndex())
+            val primaryIdx = primaryDisplayedCandidateIndex()
+            val topCand = lastSnapshot.candidates.getOrNull(primaryIdx)
+            val skipAutoCorrect = wasEnglish && !enAutoCorrectOn &&
+                topCand != null && topCand.display != currentRawQuery(lastSnapshot)
+            val snap = if (lastSnapshot.candidates.isNotEmpty() && !skipAutoCorrect) {
+                NonaEngineManager.selectCandidate(primaryIdx)
             } else {
                 NonaEngineManager.commitRawInput()
             }
@@ -938,8 +1202,10 @@ class InputView(
 
     private fun commitTextDirect(text: String, checkPairedCursor: Boolean = false) {
         flushComposingBeforeDirectCommit(clearOnly = false)
+        clearEnglishTransientStates()
         confirmPendingCommitLearning()
         topBar.clearClipboardSuggestion()
+        topBar.clearUndoDeleteChip()
         service.commitText(text)
         surroundingContextDirty = true
         clearStalePredictions()
@@ -958,7 +1224,13 @@ class InputView(
                 val snap = NonaEngineManager.refreshSnapshot(maxCands = NonaEngineManager.UNLIMITED_CANDS)
                 lastSnapshot = snap
                 fullCandidatesLoadedRevision = snap.revision
-                topBar.candidateStrip.updateCandidates(snap.candidates, preserveScroll = true)
+                topBar.candidateStrip.updateCandidates(
+                    snap.candidates,
+                    rawQuery = currentRawQuery(snap),
+                    isComposing = snap.composing,
+                    highlightFirst = shouldHighlightTopCandidate(snap),
+                    preserveScroll = true
+                )
             }
         }
         topBar.listener = object : InputTopBarView.Listener {
@@ -1022,7 +1294,7 @@ class InputView(
             }
 
             override fun onCandidateClick(engineIndex: Int, candidate: EngineCandidate) {
-                handleSelectCandidate(engineIndex)
+                handleSelectCandidate(engineIndex, candidate = candidate)
             }
 
             override fun onCandidateLongPress(engineIndex: Int, candidate: EngineCandidate) {
@@ -1033,6 +1305,27 @@ class InputView(
                 if (activePanel == ActivePanel.EXPANDED_CANDIDATES) {
                     expandedPanel?.updateOffset(visibleFitCount)
                 }
+            }
+
+            override fun onUndoDeleteClick(deletedText: String) {
+                clearEnglishTransientStates()
+                topBar.clearClipboardSuggestion()
+                service.commitText(deletedText)
+                surroundingContextDirty = true
+            }
+
+            override fun onEmojiSearchResultClick(emoji: String) {
+                topBar.clearClipboardSuggestion()
+                topBar.clearUndoDeleteChip()
+                service.commitText(emoji)
+                if (!sensitiveField) {
+                    recentEmojiStore?.insert(emoji)
+                }
+                surroundingContextDirty = true
+            }
+
+            override fun onEmojiSearchClose() {
+                exitEmojiSearchMode(resetEngine = true)
             }
 
             override fun onVoiceCancelClick() {
@@ -1057,6 +1350,8 @@ class InputView(
         keyboardView.listener = object : KeyboardCanvasView.Listener {
             override fun onT9Digit(digit: Char, altsPacked: Long) {
                 if (voiceActive) finalizeVoiceImmediatelyForTyping()
+                topBar.clearUndoDeleteChip()
+                clearEnglishTransientStates()
                 // In T9, key '1' (分词) is a syllable separator during composing only; ignore when idle
                 if (digit == '1' && !lastSnapshot.composing) {
                     clearStalePredictions()
@@ -1072,11 +1367,26 @@ class InputView(
 
             override fun onAlphaChar(ch: Char, altsPacked: Long) {
                 if (voiceActive) finalizeVoiceImmediatelyForTyping()
+                topBar.clearUndoDeleteChip()
+                clearEnglishTransientStates()
+                if (emojiSearchActive && keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
+                    if (!NonaPrefs.getInstance().engine.enableEnglishCompletion.getValue() || passwordField) {
+                        emojiSearchRawEnglish += ch.lowercaseChar()
+                        updateEmojiSearchResults()
+                    } else {
+                        renderSnapshot(NonaEngineManager.pushChar(ch))
+                    }
+                    if (keyboardView.shiftState == KeyboardCanvasView.ShiftState.UPPER) {
+                        keyboardView.setLayout(KeyboardCanvasView.LayoutKind.ENGLISH, KeyboardCanvasView.ShiftState.LOWER)
+                    }
+                    return
+                }
                 if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
                     // Static read-only en_words.ntab works everywhere except password fields
                     confirmPendingCommitLearning()
                     if (!NonaPrefs.getInstance().engine.enableEnglishCompletion.getValue() || passwordField) {
                         topBar.clearClipboardSuggestion()
+                        clearStalePredictions()
                         service.commitText(ch.toString())
                         surroundingContextDirty = true
                     } else {
@@ -1097,6 +1407,11 @@ class InputView(
 
             override fun onDirectCommit(text: String, fromLongPressPopup: Boolean) {
                 if (voiceActive) finalizeVoiceImmediatelyForTyping()
+                if (emojiSearchActive) {
+                    exitEmojiSearchMode(resetEngine = true)
+                }
+                clearEnglishTransientStates()
+                topBar.clearUndoDeleteChip()
                 val isT9 = keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.T9_ZH
                 val clearOnly = fromLongPressPopup && isT9 &&
                     NonaPrefs.getInstance().keyboard.t9LongPressComposingBehavior.getValue() ==
@@ -1104,25 +1419,67 @@ class InputView(
                 flushComposingBeforeDirectCommit(clearOnly = clearOnly)
                 confirmPendingCommitLearning()
                 topBar.clearClipboardSuggestion()
-                service.commitText(text)
+                val finalText = maybeSmartPunctuation(text)
+                service.commitText(finalText)
                 surroundingContextDirty = true
                 clearStalePredictions()
-                if (PairedSymbols.isPaired(text)) {
+                if (PairedSymbols.isPaired(finalText)) {
                     service.moveCursorBy(-1)
                 }
             }
 
             override fun onBackspace() {
                 keyboardView.discardTouchSupervisionSession()
+                topBar.clearUndoDeleteChip()
                 if (voiceActive) {
                     // Tapping Backspace during hands-free inline voice cancels the unconfirmed speech draft
                     cancelVoiceIfRunning()
+                    return
+                }
+                if (emojiSearchActive) {
+                    if (emojiSearchRawEnglish.isNotEmpty()) {
+                        emojiSearchRawEnglish = emojiSearchRawEnglish.dropLast(1)
+                        updateEmojiSearchResults()
+                    } else if (lastSnapshot.composing) {
+                        renderSnapshot(NonaEngineManager.backspace())
+                    } else {
+                        exitEmojiSearchMode(resetEngine = true)
+                    }
                     return
                 }
                 if (lastSnapshot.composing) {
                     val isExpanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
                     val maxC = if (isExpanded) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
                     renderSnapshot(NonaEngineManager.backspace(maxCands = maxC), fullLoaded = isExpanded)
+                } else if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
+                    // English mode: single Backspace reverts double-space `. ` or Space auto-correction
+                    if (lastDoubleSpaceRevertPending) {
+                        lastDoubleSpaceRevertPending = false
+                        if (service.peekTextBeforeCursor(2) == ". ") {
+                            service.replaceBeforeCursor(2, "  ")
+                            clearStalePredictions()
+                            surroundingContextDirty = true
+                            return
+                        }
+                    }
+                    val acRaw = lastAutoCorrectRaw
+                    val acCommitted = lastAutoCorrectCommitted
+                    if (acRaw != null && acCommitted != null) {
+                        lastAutoCorrectRaw = null
+                        lastAutoCorrectCommitted = null
+                        if (service.peekTextBeforeCursor(acCommitted.length) == acCommitted) {
+                            service.replaceBeforeCursor(acCommitted.length, acRaw)
+                            clearStalePredictions()
+                            surroundingContextDirty = true
+                            return
+                        }
+                    }
+                    clearEnglishTransientStates()
+                    clearStalePredictions()
+                    cancelPendingCommitLearning()
+                    surroundingContextDirty = true
+                    service.sendBackspaceKey()
+                    maybeApplyEnglishAutoCaps()
                 } else if (lastSnapshot.candidates.isNotEmpty()) {
                     // Match fcitx5 two-stage Backspace: 1st tap dismisses next-word predictions without deleting text;
                     // preserve pending commit learning until a subsequent tap actually deletes the committed text.
@@ -1137,8 +1494,19 @@ class InputView(
 
             override fun onBackspaceSwipeLeft() {
                 keyboardView.discardTouchSupervisionSession()
+                topBar.clearUndoDeleteChip()
+                clearEnglishTransientStates()
                 if (voiceActive) {
                     cancelVoiceIfRunning()
+                    return
+                }
+                if (emojiSearchActive) {
+                    emojiSearchRawEnglish = ""
+                    if (lastSnapshot.composing) {
+                        renderSnapshot(NonaEngineManager.reset())
+                    } else {
+                        updateEmojiSearchResults()
+                    }
                     return
                 }
                 if (lastSnapshot.composing) {
@@ -1154,11 +1522,70 @@ class InputView(
                 }
             }
 
+            override fun onBackspaceGlideUpdate(steps: Int) {
+                keyboardView.discardTouchSupervisionSession()
+                if (passwordField) return
+                if (voiceActive) {
+                    cancelVoiceIfRunning()
+                    return
+                }
+                if (emojiSearchActive) {
+                    if (emojiSearchRawEnglish.isNotEmpty() || lastSnapshot.composing) {
+                        emojiSearchRawEnglish = ""
+                        if (lastSnapshot.composing) {
+                            renderSnapshot(NonaEngineManager.reset())
+                        } else {
+                            updateEmojiSearchResults()
+                        }
+                    }
+                    return
+                }
+                clearEnglishTransientStates()
+                cancelPendingCommitLearning()
+                clearStalePredictions()
+                topBar.clearUndoDeleteChip()
+                val preview = service.updateGlideDeleteSteps(steps)
+                if (preview != null) {
+                    topBar.showGlideDeletePreview(preview)
+                }
+            }
+
+            override fun onBackspaceGlideCommit() {
+                if (passwordField || emojiSearchActive) {
+                    topBar.clearGlideDeletePreview()
+                    return
+                }
+                topBar.clearGlideDeletePreview()
+                val deleted = service.commitGlideDelete()
+                if (!deleted.isNullOrEmpty()) {
+                    surroundingContextDirty = true
+                    topBar.showUndoDeleteChip(deleted)
+                    maybeApplyEnglishAutoCaps()
+                }
+            }
+
+            override fun onBackspaceGlideCancel() {
+                topBar.clearGlideDeletePreview()
+                service.cancelGlideDelete()
+            }
+
             override fun onEnter() {
                 if (voiceActive) {
                     finishVoiceAndCommit()
                     return
                 }
+                if (emojiSearchActive) {
+                    val top = emojiSearchLastResults.firstOrNull()
+                    if (top != null) {
+                        service.commitText(top)
+                        if (!sensitiveField) recentEmojiStore?.insert(top)
+                        surroundingContextDirty = true
+                    }
+                    exitEmojiSearchMode(resetEngine = true)
+                    return
+                }
+                clearEnglishTransientStates()
+                topBar.clearUndoDeleteChip()
                 if (lastSnapshot.composing) {
                     when (keyboardView.layoutKind) {
                         KeyboardCanvasView.LayoutKind.T9_ZH -> {
@@ -1173,6 +1600,7 @@ class InputView(
                             // Match v0.1 English: commit word and immediately execute Enter/Search/Send
                             renderSnapshot(NonaEngineManager.commitRawInput())
                             service.sendEnterKey()
+                            maybeApplyEnglishAutoCaps()
                         }
                         else -> {
                             renderSnapshot(NonaEngineManager.commitRawInput())
@@ -1184,6 +1612,7 @@ class InputView(
                     service.sendEnterKey()
                     surroundingContextDirty = true
                     clearStalePredictions()
+                    maybeApplyEnglishAutoCaps()
                 }
             }
 
@@ -1192,8 +1621,51 @@ class InputView(
                     finishVoiceAndCommit()
                     return
                 }
+                if (emojiSearchActive) {
+                    val top = emojiSearchLastResults.firstOrNull()
+                    if (top != null) {
+                        service.commitText(top)
+                        if (!sensitiveField) recentEmojiStore?.insert(top)
+                        surroundingContextDirty = true
+                    }
+                    exitEmojiSearchMode(resetEngine = true)
+                    return
+                }
+                topBar.clearUndoDeleteChip()
                 if (lastSnapshot.composing) {
-                    if (lastSnapshot.candidates.isNotEmpty()) {
+                    if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
+                        val rawWord = currentRawQuery(lastSnapshot)
+                        val primaryIdx = primaryDisplayedCandidateIndex()
+                        val topCand = lastSnapshot.candidates.getOrNull(primaryIdx)
+                        val autoCorrectOn = NonaPrefs.getInstance().engine.enableEnglishAutoCorrect.getValue()
+                        lastDoubleSpaceRevertPending = false
+                        if (topCand != null && topCand.display != rawWord && !autoCorrectOn) {
+                            lastAutoCorrectRaw = null
+                            lastAutoCorrectCommitted = null
+                            renderSnapshot(NonaEngineManager.commitRawInput())
+                            service.commitText(" ")
+                            lastEnglishSpaceTimeMs = SystemClock.uptimeMillis()
+                            lastEnglishSpaceEligible = rawWord.lastOrNull()?.isLetterOrDigit() == true
+                        } else if (topCand != null) {
+                            val didCorrect = topCand.display != rawWord
+                            handleSelectCandidate(primaryIdx, candidate = topCand, appendEnglishSpace = true)
+                            if (didCorrect) {
+                                lastAutoCorrectRaw = rawWord
+                                lastAutoCorrectCommitted = "${topCand.display} "
+                            } else {
+                                lastAutoCorrectRaw = null
+                                lastAutoCorrectCommitted = null
+                            }
+                        } else {
+                            lastAutoCorrectRaw = null
+                            lastAutoCorrectCommitted = null
+                            renderSnapshot(NonaEngineManager.commitRawInput())
+                            service.commitText(" ")
+                            lastEnglishSpaceTimeMs = SystemClock.uptimeMillis()
+                            lastEnglishSpaceEligible = rawWord.lastOrNull()?.isLetterOrDigit() == true
+                        }
+                        maybeApplyEnglishAutoCaps()
+                    } else if (lastSnapshot.candidates.isNotEmpty()) {
                         handleSelectCandidate(primaryDisplayedCandidateIndex(), appendEnglishSpace = true)
                     } else {
                         renderSnapshot(NonaEngineManager.commitRawInput())
@@ -1201,9 +1673,39 @@ class InputView(
                 } else {
                     confirmPendingCommitLearning()
                     topBar.clearClipboardSuggestion()
+                    if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH &&
+                        !passwordField &&
+                        NonaPrefs.getInstance().engine.enableDoubleSpacePeriod.getValue()
+                    ) {
+                        val now = SystemClock.uptimeMillis()
+                        if (lastEnglishSpaceEligible && (now - lastEnglishSpaceTimeMs) in 0L..450L) {
+                            val before = service.peekTextBeforeCursor(2)
+                            if (before.length == 2 && before[1] == ' ' &&
+                                (before[0].isLetterOrDigit() || before[0] == ')' || before[0] == '"' || before[0] == '\'')
+                            ) {
+                                service.replaceBeforeCursor(1, ". ")
+                                lastEnglishSpaceEligible = false
+                                lastDoubleSpaceRevertPending = true
+                                lastAutoCorrectRaw = null
+                                lastAutoCorrectCommitted = null
+                                surroundingContextDirty = true
+                                clearStalePredictions()
+                                maybeApplyEnglishAutoCaps()
+                                return
+                            }
+                        }
+                        val prevCh = service.peekCharBeforeCursor()
+                        lastEnglishSpaceEligible = prevCh != null &&
+                            (prevCh.isLetterOrDigit() || prevCh == ')' || prevCh == '"')
+                        lastEnglishSpaceTimeMs = now
+                        lastDoubleSpaceRevertPending = false
+                        lastAutoCorrectRaw = null
+                        lastAutoCorrectCommitted = null
+                    }
                     service.commitText(" ")
                     surroundingContextDirty = true
                     clearStalePredictions()
+                    maybeApplyEnglishAutoCaps()
                 }
             }
 
@@ -1238,6 +1740,9 @@ class InputView(
             }
 
             override fun onToggleNumberLayout() {
+                if (emojiSearchActive) {
+                    exitEmojiSearchMode(resetEngine = true)
+                }
                 if (lastSnapshot.composing) {
                     flushComposingBeforeDirectCommit(clearOnly = false)
                 } else {
@@ -1251,6 +1756,17 @@ class InputView(
             }
 
             override fun onToggleLang() {
+                if (emojiSearchActive) {
+                    emojiSearchRawEnglish = ""
+                    val nextLayout = if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
+                        lastChineseLayout
+                    } else {
+                        KeyboardCanvasView.LayoutKind.ENGLISH
+                    }
+                    setActiveLayout(nextLayout)
+                    renderSnapshot(NonaEngineManager.reset())
+                    return
+                }
                 if (lastSnapshot.composing) {
                     if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.T9_ZH && lastSnapshot.candidates.isNotEmpty()) {
                         flushComposingBeforeDirectCommit(clearOnly = false)
@@ -1298,7 +1814,7 @@ class InputView(
                     KeyboardCanvasView.LayoutKind.QWERTY_ZH -> {
                         if (lastSnapshot.composing) {
                             renderSnapshot(NonaEngineManager.pushChar('\''))
-                        } else {
+                        } else if (!emojiSearchActive) {
                             commitTextDirect("'")
                         }
                     }
@@ -1488,6 +2004,9 @@ class InputView(
     ) {
         // Gate voice only on password fields (never silently block browser address/search bars)
         if (passwordField) return
+        if (emojiSearchActive) {
+            exitEmojiSearchMode(resetEngine = true)
+        }
         val engine = NonaPrefs.getInstance().keyboard.voiceInputEngine.getValue()
         if (engine == VoiceInputEngine.SystemVoiceIme) {
             switchToSystemVoiceIme()

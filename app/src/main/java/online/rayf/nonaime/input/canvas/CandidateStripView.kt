@@ -16,6 +16,8 @@ import online.rayf.nonaime.data.prefs.NonaPrefs
 import online.rayf.nonaime.data.theme.Theme
 import online.rayf.nonaime.engine.EngineCandidate
 import online.rayf.nonaime.input.candidates.CandidateEmojiMode
+import online.rayf.nonaime.input.candidates.DynamicCandidateProvider
+import online.rayf.nonaime.input.popup.EmojiModifier
 import kotlin.math.abs
 
 /**
@@ -87,6 +89,9 @@ class CandidateStripView(context: Context) : View(context) {
 
     private val items = ArrayList<DisplayItem>(48)
     private var rawCandidates: List<EngineCandidate> = emptyList()
+    private var lastRawQuery: String = ""
+    private var lastIsComposing: Boolean = false
+    private var highlightFirstCandidate: Boolean = false
     private var contentWidth = 0f
     private var scrollXPos = 0f
     private var pressedIdx = -1
@@ -110,9 +115,12 @@ class CandidateStripView(context: Context) : View(context) {
 
     private val longPressRunnable = Runnable {
         if (!dragging && pressedIdx in items.indices) {
+            val item = items[pressedIdx]
+            if (item.engineIndex < 0 || item.candidate.source == EngineCandidate.SOURCE_SYNTHETIC_DIRECT) {
+                return@Runnable
+            }
             longPressFired = true
             InputFeedbacks.hapticFeedback(this, longPress = true)
-            val item = items[pressedIdx]
             listener?.onCandidateLongPress(item.engineIndex, item.candidate)
             pressedIdx = -1
             invalidate()
@@ -132,34 +140,50 @@ class CandidateStripView(context: Context) : View(context) {
         textPaint.typeface = effectiveTypeface
         commentPaint.typeface = effectiveTypeface
         if (rawCandidates.isNotEmpty()) {
-            updateCandidates(rawCandidates)
+            updateCandidates(
+                rawCandidates,
+                rawQuery = lastRawQuery,
+                isComposing = lastIsComposing,
+                highlightFirst = highlightFirstCandidate,
+                preserveScroll = true
+            )
         } else {
             recomputeLayout()
             invalidate()
         }
     }
 
-    fun updateCandidates(raw: List<EngineCandidate>, preserveScroll: Boolean = false) {
+    fun updateCandidates(
+        raw: List<EngineCandidate>,
+        rawQuery: String = "",
+        isComposing: Boolean = false,
+        highlightFirst: Boolean = isComposing,
+        preserveScroll: Boolean = false
+    ) {
         rawCandidates = raw
-        val emojiMode = NonaPrefs.getInstance().keyboard.candidateEmojiMode.getValue()
-        val fontSp = NonaPrefs.getInstance().keyboard.candidateFontSize.getValue().toFloat()
+        lastRawQuery = rawQuery
+        lastIsComposing = isComposing
+        highlightFirstCandidate = highlightFirst
+        val prefs = NonaPrefs.getInstance()
+        val emojiMode = prefs.keyboard.candidateEmojiMode.getValue()
+        val enableDateTime = prefs.engine.enableDynamicDateTime.getValue()
+        val fontSp = prefs.keyboard.candidateFontSize.getValue().toFloat()
         textPaint.textSize = fontSp * scaledDensity
         commentPaint.textSize = (fontSp * 0.62f) * scaledDensity
 
+        val resolved = DynamicCandidateProvider.augment(
+            rawCandidates = raw,
+            rawQuery = rawQuery,
+            isComposing = isComposing,
+            emojiMode = emojiMode,
+            enableDateTime = enableDateTime,
+            isEmojiCandidate = Companion::isEmojiCandidate,
+            isValidEmoji = EmojiModifier::isValidEmoji
+        )
         items.clear()
-        val demoted = ArrayList<DisplayItem>()
-        for (i in raw.indices) {
-            val c = raw[i]
-            val hasEmoji = isEmojiCandidate(c.display)
-            if (hasEmoji && emojiMode == CandidateEmojiMode.Off) continue
-            val item = DisplayItem(i, c, sanitizeDisplay(c.display))
-            if (hasEmoji && emojiMode == CandidateEmojiMode.Demoted) {
-                demoted.add(item)
-            } else {
-                items.add(item)
-            }
+        for (r in resolved) {
+            items.add(DisplayItem(r.engineIndex, r.candidate, sanitizeDisplay(r.candidate.display)))
         }
-        items.addAll(demoted)
         recomputeLayout()
         if (preserveScroll) {
             scrollXPos = scrollXPos.coerceIn(0f, maxScroll())
@@ -175,7 +199,7 @@ class CandidateStripView(context: Context) : View(context) {
 
     fun displayedItemCount(): Int = items.size
 
-    fun firstEngineIndexOrZero(): Int = items.firstOrNull()?.engineIndex ?: 0
+    fun firstEngineIndexOrZero(): Int = items.firstOrNull { it.engineIndex >= 0 }?.engineIndex ?: 0
 
     override fun onDetachedFromWindow() {
         removeCallbacks(longPressRunnable)
@@ -217,8 +241,8 @@ class CandidateStripView(context: Context) : View(context) {
     }
 
     private fun recomputeLayout() {
-        val padH = 12f * density
-        val minW = 42f * density
+        val padH = 13f * density
+        val minW = 44f * density
         var x = 4f * density
         for (item in items) {
             val tw = textPaint.measureText(item.displayLabel)
@@ -257,10 +281,8 @@ class CandidateStripView(context: Context) : View(context) {
         if (items.isEmpty()) return
         val fm = textPaint.fontMetrics
         val baseline = height * 0.5f - (fm.ascent + fm.descent) * 0.5f
-        val divTop = height * 0.28f
-        val divBot = height * 0.72f
-        val radius = 6f * density
-        val padH = 12f * density
+        val radius = 8f * density
+        val padH = 13f * density
 
         canvas.save()
         canvas.translate(-scrollXPos, 0f)
@@ -285,18 +307,19 @@ class CandidateStripView(context: Context) : View(context) {
             val startX = item.left + ((item.right - item.left) - totalTextW) * 0.5f
 
             val origColor = textPaint.color
-            if (i == 0 && theme != null) {
+            val emphasizeFirst = i == 0 && highlightFirstCandidate && theme != null
+            if (emphasizeFirst) {
                 textPaint.color = theme!!.accentKeyBackgroundColor
+                textPaint.isFakeBoldText = true
             }
             canvas.drawText(disp, startX.coerceAtLeast(item.left + padH * 0.5f), baseline, textPaint)
-            textPaint.color = origColor
+            if (emphasizeFirst) {
+                textPaint.isFakeBoldText = false
+                textPaint.color = origColor
+            }
 
             if (comm.isNotEmpty()) {
                 canvas.drawText(comm, startX + tw + 4f * density, baseline, commentPaint)
-            }
-
-            if (i < items.lastIndex) {
-                canvas.drawLine(item.right, divTop, item.right, divBot, dividerPaint)
             }
         }
         canvas.restore()

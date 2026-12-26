@@ -66,6 +66,11 @@ class NonaPrefs(private val sp: SharedPreferences) {
         val enablePrediction = bool("engine_enable_prediction", true)
         val enableT9MixedEnglish = bool("engine_enable_t9_mixed", true)
         val enableEnglishCompletion = bool("engine_enable_en_comp", true)
+        val enableEnglishAutoCorrect = bool("engine_enable_en_autocorrect", true)
+        val enableEnglishAutoCaps = bool("engine_enable_en_autocaps", true)
+        val enableDoubleSpacePeriod = bool("engine_enable_double_space_period", true)
+        val enableSmartPunctuation = bool("engine_enable_smart_punctuation", true)
+        val enableDynamicDateTime = bool("engine_enable_dynamic_datetime", true)
         val enableLearning = bool("engine_enable_learning", true)
         val touchDriftCorrection = bool("engine_touch_drift_correction", true)
         val enableNeuralRescore = bool("engine_enable_neural_rescore", true)
@@ -146,6 +151,9 @@ class NonaPrefs(private val sp: SharedPreferences) {
             }
         }
         val spaceSwipeMoveCursor = bool("space_swipe_move_cursor", true)
+        val flickUpSecondary = bool("keyboard_flick_up_secondary", true)
+        val keyPopupPreview = bool("keyboard_key_popup_preview", true)
+        val inlineSuggestions = bool("keyboard_inline_suggestions", true)
 
         val keyboardHeightPercent = int("keyboard_height_percent", 25, 15, 75, 1, "%")
         val keyboardHeightPercentLandscape = int("keyboard_height_percent_landscape", 49, 15, 75, 1, "%")
@@ -186,11 +194,11 @@ class NonaPrefs(private val sp: SharedPreferences) {
         val keyBorderStroke = bool("key_border_stroke", false)
         val keyHorizontalMargin = int("key_horizontal_margin", 2, 0, 24, 1, "dp")
         val keyHorizontalMarginLandscape = int("key_horizontal_margin_landscape", 2, 0, 24, 1, "dp")
-        val keyVerticalMargin = int("key_vertical_margin", 2, 0, 24, 1, "dp")
+        val keyVerticalMargin = int("key_vertical_margin", 3, 0, 24, 1, "dp")
         val keyVerticalMarginLandscape = int("key_vertical_margin_landscape", 2, 0, 24, 1, "dp")
-        val keyRadius = int("key_radius", 5, 0, 48, 1, "dp")
-        val textEditingButtonRadius = int("text_editing_button_radius", 5, 0, 48, 1, "dp")
-        val clipboardEntryRadius = int("clipboard_entry_radius", 5, 0, 48, 1, "dp")
+        val keyRadius = int("key_radius", 7, 0, 48, 1, "dp")
+        val textEditingButtonRadius = int("text_editing_button_radius", 10, 0, 48, 1, "dp")
+        val clipboardEntryRadius = int("clipboard_entry_radius", 10, 0, 48, 1, "dp")
         val navbarBackground = enum(
             "navbar_background",
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) NavbarBackground.Full else NavbarBackground.ColorOnly

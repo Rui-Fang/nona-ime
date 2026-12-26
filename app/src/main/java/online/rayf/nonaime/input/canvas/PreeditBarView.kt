@@ -8,7 +8,6 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.View
 import online.rayf.nonaime.data.theme.Theme
-import online.rayf.nonaime.data.theme.ThemeManager
 import online.rayf.nonaime.engine.PreeditSpan
 import kotlin.math.ceil
 
@@ -29,11 +28,15 @@ class PreeditBarView(context: Context) : View(context) {
     private val scaledDensity = resources.displayMetrics.scaledDensity
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = (0.75f * density).coerceAtLeast(1f)
+    }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = 14.5f * scaledDensity
     }
     private val underlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = 1.4f * density
+        strokeWidth = 1.6f * density
         strokeCap = Paint.Cap.ROUND
     }
     private val tabRect = RectF()
@@ -43,12 +46,12 @@ class PreeditBarView(context: Context) : View(context) {
 
     fun applyTheme(t: Theme, typeface: Typeface? = null) {
         theme = t
-        val keyBorder = ThemeManager.prefs.keyBorder.getValue()
-        val baseColor = if (!keyBorder && t is Theme.Builtin) t.barColor else t.backgroundColor
-        // 0.78f alpha (~0xC7), matching v0.1 PreeditComponent
-        bgPaint.color = (0xC7 shl 24) or (baseColor and 0x00FFFFFF)
+        // Merge seamlessly into InputTopBarView's barColor at ~92% opacity (0xEB) so host text never bleeds through
+        val baseColor = t.barColor
+        bgPaint.color = (0xEB shl 24) or (baseColor and 0x00FFFFFF)
+        borderPaint.color = t.dividerColor
         textPaint.color = t.keyTextColor
-        underlinePaint.color = t.keyTextColor
+        underlinePaint.color = t.accentKeyBackgroundColor
         textPaint.typeface = typeface ?: Typeface.DEFAULT
         invalidate()
     }
@@ -109,6 +112,7 @@ class PreeditBarView(context: Context) : View(context) {
         tabPath.reset()
         tabPath.addRoundRect(tabRect, tabRadii, Path.Direction.CW)
         canvas.drawPath(tabPath, bgPaint)
+        canvas.drawPath(tabPath, borderPaint)
 
         canvas.save()
         canvas.clipRect(tabRect.left + padLeft * 0.5f, 0f, tabRect.right - padRight * 0.5f, height.toFloat())

@@ -9,6 +9,7 @@ import android.view.Gravity
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.graphics.ColorUtils
 import online.rayf.nonaime.R
 import online.rayf.nonaime.data.InputFeedbacks
 import online.rayf.nonaime.data.prefs.NonaPrefs
@@ -116,7 +117,7 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
             TileSpec(ActionId.USER_DICT, R.drawable.ic_baseline_list_alt_24, "个人词库"),
             TileSpec(ActionId.TOGGLE_PREDICTION, R.drawable.ic_baseline_auto_awesome_24, "下词联想", predOn),
             TileSpec(ActionId.TOGGLE_BORDER, R.drawable.ic_baseline_dashboard_24, "按键边框", borderOn),
-            TileSpec(ActionId.TOGGLE_T9_MIXED, R.drawable.ic_baseline_language_24, "中英混输", mixedOn),
+            TileSpec(ActionId.TOGGLE_T9_MIXED, R.drawable.ic_baseline_spellcheck_24, "中英混输", mixedOn),
             TileSpec(ActionId.TOOLBAR_SETTINGS, R.drawable.ic_baseline_tune_24, "工具栏"),
             TileSpec(ActionId.EMOJI, R.drawable.ic_baseline_tag_faces_24, "符号表情"),
             TileSpec(ActionId.SWITCH_IME, R.drawable.ic_baseline_language_24, "切换输入法"),
@@ -136,8 +137,15 @@ class QuickSettingsPanelView(context: Context) : LinearLayout(context) {
                     setPadding(dp(2), dp(6), dp(2), dp(6))
                     val card = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(8).toFloat()
-                        setColor(if (spec.active) theme.altKeyBackgroundColor else theme.keyBackgroundColor)
+                        cornerRadius = dp(10).toFloat()
+                        if (spec.active) {
+                            val blendRatio = if (theme.isDark) 0.24f else 0.16f
+                            val tinted = ColorUtils.blendARGB(theme.keyBackgroundColor, theme.accentKeyBackgroundColor, blendRatio)
+                            setColor(tinted)
+                            setStroke(dp(1), (0x55 shl 24) or (theme.accentKeyBackgroundColor and 0x00FFFFFF))
+                        } else {
+                            setColor(theme.keyBackgroundColor)
+                        }
                     }
                     background = RippleDrawable(ColorStateList.valueOf(theme.keyPressHighlightColor), card, card)
                     setOnClickListener {

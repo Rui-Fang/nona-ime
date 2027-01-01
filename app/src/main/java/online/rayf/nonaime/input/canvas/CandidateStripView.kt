@@ -6,6 +6,8 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.text.TextPaint
+import android.text.TextUtils
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
@@ -106,7 +108,7 @@ class CandidateStripView(context: Context) : View(context) {
     var onScrollNearEnd: (() -> Unit)? = null
     private var nearEndNotified = false
 
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private val commentPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -253,16 +255,23 @@ class CandidateStripView(context: Context) : View(context) {
         return contentWidth > width + 2f * density
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        notifyOverflow()
-    }
-
     private fun notifyOverflow() {
         onOverflowChanged?.invoke(hasOverflow(), items.size)
     }
 
+    private var primaryCappedText: String? = null
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw) {
+            recomputeLayout()
+            scrollXPos = scrollXPos.coerceIn(0f, maxScroll())
+        }
+        notifyOverflow()
+    }
+
     private fun recomputeLayout() {
+        primaryCappedText = null
         val padH = 13f * density
         val minW = 44f * density
         var x = 4f * density
@@ -271,13 +280,22 @@ class CandidateStripView(context: Context) : View(context) {
             val useBold = i == 0 && highlightFirstCandidate && firstBoldEnabled
             if (useBold) textPaint.isFakeBoldText = true
             val tw = textPaint.measureText(item.displayLabel)
-            if (useBold) textPaint.isFakeBoldText = false
             val cw = if (item.candidate.comment.isNotEmpty()) {
                 commentPaint.measureText(item.candidate.comment) + 4f * density
             } else {
                 0f
             }
-            val w = (tw + cw + padH * 2f).coerceAtLeast(minW)
+            var w = (tw + cw + padH * 2f).coerceAtLeast(minW)
+            if (i == 0 && width > 0 && items.size >= 2 && w > width * 0.68f &&
+                item.displayLabel.codePointCount(0, item.displayLabel.length) >= 5
+            ) {
+                w = width * 0.68f
+                primaryCappedText = TextUtils.ellipsize(
+                    item.displayLabel, textPaint, (w - cw - 2f * padH).coerceAtLeast(0f),
+                    TextUtils.TruncateAt.END
+                ).toString()
+            }
+            if (useBold) textPaint.isFakeBoldText = false
             item.left = x
             item.right = x + w
             x += w
@@ -325,7 +343,7 @@ class CandidateStripView(context: Context) : View(context) {
                 canvas.drawRoundRect(pressRect, radius, radius, pressPaint)
             }
 
-            val disp = item.displayLabel
+            val disp = if (i == 0) primaryCappedText ?: item.displayLabel else item.displayLabel
             val comm = item.candidate.comment
             val origColor = textPaint.color
             val isPrimary = i == 0 && highlightFirstCandidate && theme != null

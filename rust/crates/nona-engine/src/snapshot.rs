@@ -41,7 +41,7 @@ pub fn encode_snapshot_to_buf(
     let stroke = session.stroke_filter();
     let preedits = session.preedit_spans();
     let t9_opts = session.t9_options();
-    let cands = session.candidates();
+    let cands = session.display_order();
     let cand_n = cands.len().min(max_candidates).min(u16::MAX as usize);
 
     let mut flags = 0u32;
@@ -106,7 +106,8 @@ pub fn encode_snapshot_to_buf(
     }
 
     let mut cand_written = 0u16;
-    for c in &cands[..cand_n] {
+    for &index in &cands[..cand_n] {
+        let c = &session.canonical_candidates()[index];
         let db = c.display.as_bytes();
         let cb = c.comment.as_bytes();
         if db.len() > u16::MAX as usize

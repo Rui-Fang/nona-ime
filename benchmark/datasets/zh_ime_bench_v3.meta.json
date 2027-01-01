@@ -1,0 +1,37 @@
+{
+  "bucket": {
+    "head": 403,
+    "mid": 1050,
+    "noise_track": 100,
+    "tail_oov": 190
+  },
+  "count": 1743,
+  "dev_groups": 115,
+  "domain": {
+    "abbrev": 180,
+    "colloquial": 500,
+    "contextual": 193,
+    "long_prefix_interaction": 100,
+    "mixed_zh_en": 80,
+    "modern_entities": 150,
+    "t9_light_noise": 100,
+    "written": 440
+  },
+  "groups": 581,
+  "layouts": {
+    "qwerty": 1634,
+    "t9": 1743
+  },
+  "pypinyin": "0.55.0",
+  "schema_version": 3,
+  "sha256": "b5001ea551bb58822173f8206e53b05609764a16a8ba3267a480f31219c3d487",
+  "source": {
+    "curated": 803,
+    "public_articles_2026-12-14.txt": 440,
+    "zhihu_hotlist_2026-11-18.txt": 500
+  },
+  "split": {
+    "dev": 351,
+    "test": 1392
+  }
+}

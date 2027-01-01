@@ -1,6 +1,7 @@
 //! Host CLI for compiling Nona IME v2 zero-copy binary assets (`.ndict`, `.nlm`, `.ntab`)
 //! and running the `zh_t9_bench_v1` T9 / QWERTY / Shuangpin accuracy, latency & RSS benchmark.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -63,6 +64,8 @@ fn main() {
         eprintln!("  nona-cli build-assets <raw_dir> <repo_data_dir> <out_dir> [options]");
         eprintln!("  nona-cli compile-dict <input.(yaml|scel|dict|txt)> <out.ndict>");
         eprintln!("  nona-cli bench <assets_dir> <zh_t9_bench_v1.tsv> [--mode t9|qwerty] [--extra <extra.ndict>]");
+        eprintln!("  nona-cli dump <assets_dir> <input> [--mode t9|qwerty] [--context text] [--max 15] [--neural]");
+        eprintln!("  nona-cli eval-v3 <assets_dir> <jsonl> [--mode t9|qwerty] [--split all|dev|test] [--neural] [--json-out path]");
         eprintln!("  nona-cli smoke <assets_dir>");
         std::process::exit(2);
     }
@@ -180,6 +183,7 @@ fn main() {
             }
             cmd_bench(&assets_dir, &tsv, &mode, extra.as_deref(), neural);
         }
+        "dump" | "eval-v3" => cmd_v3(&args),
         "smoke" => {
             if args.len() < 3 {
                 eprintln!("Usage: nona-cli smoke <assets_dir>");
@@ -1359,8 +1363,7 @@ fn query_top5(session: &mut NonaSession, input: &str) -> Vec<String> {
         session.push_char(ch);
     }
     let out = session
-        .candidates()
-        .iter()
+        .display_candidates()
         .take(5)
         .map(|c| c.display.clone())
         .collect();
@@ -1415,7 +1418,7 @@ fn cmd_smoke(assets_dir: &Path) {
     }
     println!(
         "T9 778 top6 (with mixed PPT): {:?}",
-        session.candidates().iter().take(6).map(|c| &c.display).collect::<Vec<_>>()
+        session.display_candidates().take(6).map(|c| &c.display).collect::<Vec<_>>()
     );
     session.reset();
 
@@ -1528,7 +1531,7 @@ fn cmd_smoke(assets_dir: &Path) {
     for ch in "yan".chars() {
         session.push_char(ch);
     }
-    let yan_pos = session.candidates().iter().position(|c| c.display == "彦");
+    let yan_pos = session.display_candidates().position(|c| c.display == "彦");
     println!(
         "QWERTY yan total_cands={} 彦_rank={:?}",
         session.candidates().len(),
@@ -1570,180 +1573,538 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn cmd_bench(assets_dir: &Path, tsv: &Path, mode: &str, extra_dict: Option<&Path>, neural: bool) {
-    let t_load = Instant::now();
-    let res = load_resources(assets_dir, extra_dict);
-    let has_nnlm = res.nnlm.is_some();
-    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+fn option<'a>(args: &'a [String], key: &str, default: &'a str) -> &'a str {
+    args.windows(2)
+        .find(|p| p[0] == key)
+        .map_or(default, |p| &p[1])
+}
 
-    let mut cfg = EngineConfig::default();
-    cfg.input_mode = if mode == "qwerty" {
-        InputMode::ChineseQwerty
-    } else {
-        InputMode::ChineseT9
-    };
-    cfg.enable_learning = false;
-    cfg.enable_t9_mixed_english = false;
-    cfg.enable_neural_rescore = neural;
-    let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg);
-
-    struct Row {
-        id: String,
-        domain: String,
-        input: String,
-        reference: String,
+fn config(mode: &str, neural: bool) -> EngineConfig {
+    EngineConfig {
+        input_mode: match mode {
+            "t9" => InputMode::ChineseT9,
+            "qwerty" => InputMode::ChineseQwerty,
+            _ => panic!("invalid mode {mode}"),
+        },
+        enable_learning: false,
+        enable_prediction: true,
+        enable_neural_rescore: neural,
+        enable_t9_mixed_english: false,
+        ..Default::default()
     }
-    let mut rows = Vec::new();
-    let f = File::open(tsv).expect("open tsv");
-    for (li, line) in BufReader::new(f).lines().enumerate() {
-        let line = line.expect("read line");
-        if li == 0 {
-            continue;
+}
+
+fn cmd_v3(args: &[String]) {
+    assert!(args.len() >= 4, "dump/eval-v3 requires assets and input");
+    let mode = option(args, "--mode", "t9");
+    let neural = args.iter().any(|s| s == "--neural");
+    let res = load_resources(Path::new(&args[2]), None);
+    assert!(!neural || res.nnlm.is_some(), "missing neural model");
+    let mut cfg = config(mode, neural);
+    cfg.enable_t9_mixed_english = args[1] == "dump";
+    let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg);
+    if args[1] == "dump" {
+        session.set_surrounding_context(option(args, "--context", ""));
+        session.reset();
+        for ch in args[3].chars() {
+            session.push_char(ch);
         }
-        let cols: Vec<&str> = line.split('\t').collect();
+        if neural {
+            session.rescore_sync();
+        }
+        for (i, c) in session
+            .display_candidates()
+            .take(option(args, "--max", "15").parse().unwrap())
+            .enumerate()
+        {
+            println!(
+                "[{i}] {} ({:?}, consume={})",
+                c.display, c.source, c.consume_end
+            );
+        }
+        println!(
+            "internal top-8: {}",
+            session
+                .internal_sentence_candidates()
+                .iter()
+                .take(8)
+                .map(|c| c.display.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+        return;
+    }
+    eval_v3(&mut session, args, mode, neural);
+}
+
+#[derive(Default)]
+struct Timing {
+    typing: Vec<f64>,
+    back: Vec<f64>,
+    nn: Vec<f64>,
+    reordered: usize,
+    checks: usize,
+    mismatches: usize,
+}
+
+fn top(s: &NonaSession) -> &str {
+    s.display_candidate(0).map_or("", |c| &c.display)
+}
+fn latency(v: &mut [f64]) -> String {
+    v.sort_by(f64::total_cmp);
+    format!(
+        r#"{{"n":{},"P50":{:.6},"P95":{:.6},"P99":{:.6},"Max":{:.6}}}"#,
+        v.len(),
+        percentile(v, 0.5),
+        percentile(v, 0.95),
+        percentile(v, 0.99),
+        percentile(v, 1.0)
+    )
+}
+impl Timing {
+    fn type_keys(&mut self, s: &mut NonaSession, input: &str) -> Vec<String> {
+        input
+            .chars()
+            .map(|ch| {
+                let start = Instant::now();
+                s.push_char(ch);
+                self.typing.push(start.elapsed().as_secs_f64() * 1000.);
+                top(s).to_owned()
+            })
+            .collect()
+    }
+    fn score(&mut self, s: &mut NonaSession) {
+        if let Some(job) = s.prepare_neural_rescore(0) {
+            let texts: Vec<_> = job.texts.iter().map(String::as_str).collect();
+            let start = Instant::now();
+            let scores = job.nnlm.score_candidates_for_ranking(&job.context, &texts);
+            self.reordered += s.apply_neural_rescore(job.revision, &job.indices, &scores) as usize;
+            self.nn.push(start.elapsed().as_secs_f64() * 1000.);
+        }
+    }
+    fn rewind(&mut self, s: &mut NonaSession, history: &[String]) {
+        for i in (0..history.len()).rev() {
+            let start = Instant::now();
+            s.backspace();
+            self.back.push(start.elapsed().as_secs_f64() * 1000.);
+            self.checks += 1;
+            self.mismatches += (top(s) != if i == 0 { "" } else { &history[i - 1] }) as usize;
+        }
+    }
+    fn json(&mut self) -> String {
+        format!(
+            r#"{{"type_ms":{},"back_ms":{},"neural_invoked":{},"neural_reordered":{},"neural_ms":{},"backspace_checks":{},"backspace_mismatches":{}}}"#,
+            latency(&mut self.typing),
+            latency(&mut self.back),
+            self.nn.len(),
+            self.reordered,
+            latency(&mut self.nn),
+            self.checks,
+            self.mismatches
+        )
+    }
+}
+
+#[derive(Default)]
+struct Metrics {
+    n: usize,
+    first: usize,
+    recall: [usize; 3],
+    display: usize,
+    long: usize,
+    prefix: usize,
+    ed: usize,
+    chars: usize,
+}
+fn pct(n: usize, total: usize) -> f64 {
+    100. * n as f64 / total.max(1) as f64
+}
+impl Metrics {
+    fn record(&mut self, s: &NonaSession, target: &str) {
+        self.n += 1;
+        self.first += (top(s) == target) as usize;
+        let rank = s
+            .internal_sentence_candidates()
+            .iter()
+            .position(|c| c.display == target)
+            .unwrap_or(usize::MAX);
+        for (count, k) in self.recall.iter_mut().zip([5, 8, 16]) {
+            *count += (rank < k) as usize;
+        }
+        self.display += s.display_candidates().take(5).any(|c| c.display == target) as usize;
+        let len = target.chars().count();
+        self.chars += len;
+        self.ed += edit_distance(top(s), target);
+        if len >= 5 {
+            self.long += 1;
+            self.prefix += s.display_candidates().skip(1).take(2).any(|c| {
+                (2..=4).contains(&c.display.chars().count()) && target.starts_with(&c.display)
+            }) as usize;
+        }
+    }
+    fn json(&self) -> String {
+        let [a, b, c] = self.recall.map(|x| pct(x, self.n));
+        format!(
+            r#"{{"n":{},"Sent@1":{:.2},"SentenceRecall@5":{a:.2},"SentenceRecall@8":{b:.2},"SentenceRecall@16":{c:.2},"DisplayExact@5":{:.2},"CharAcc@1":{:.2},"prefix_rows":{},"PrefixHit@3":{:.2}}}"#,
+            self.n,
+            pct(self.first, self.n),
+            pct(self.display, self.n),
+            100. - pct(self.ed, self.chars),
+            self.long,
+            pct(self.prefix, self.long)
+        )
+    }
+}
+fn cmd_bench(assets_dir: &Path, tsv: &Path, mode: &str, extra_dict: Option<&Path>, neural: bool) {
+    let start = Instant::now();
+    let res = load_resources(assets_dir, extra_dict);
+    println!(
+        "mode={mode} neural={neural} nnlm_loaded={} simd={} load_ms={:.3}",
+        res.nnlm.is_some(),
+        nona_nn::kernels::active_simd_backend(),
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    assert!(!neural || res.nnlm.is_some(), "missing neural model");
+    let mut session = NonaSession::new(res, UserStore::new_in_memory(), config(mode, neural));
+    let mut timing = Timing::default();
+    let mut metrics = Metrics::default();
+    for line in BufReader::new(File::open(tsv).unwrap()).lines().skip(1) {
+        let line = line.unwrap();
+        let cols: Vec<_> = line.split('\t').collect();
         if cols.len() < 6 {
             continue;
         }
-        let input = if mode == "qwerty" {
-            cols[4].to_string()
-        } else {
-            cols[5].to_string()
-        };
-        rows.push(Row {
-            id: cols[0].to_string(),
-            domain: cols[1].to_string(),
-            input,
-            reference: cols[2].to_string(),
-        });
-    }
-
-    let mut eval_count = 0usize;
-    let mut sent1_hits = 0usize;
-    let mut sent5_hits = 0usize;
-    let mut total_ed = 0usize;
-    let mut total_ref_chars = 0usize;
-    let mut type_ms: Vec<f64> = Vec::with_capacity(10_000);
-    let mut back_ms: Vec<f64> = Vec::with_capacity(10_000);
-    let mut nn_ms: Vec<f64> = Vec::with_capacity(512);
-    let mut bs_checks = 0usize;
-    let mut bs_mismatches = 0usize;
-
-    for row in &rows {
+        let input = cols[if mode == "t9" { 5 } else { 4 }].trim();
+        if input.is_empty() {
+            continue;
+        }
         session.reset();
-        let mut forward_top1: Vec<String> = Vec::with_capacity(row.input.len());
-        for ch in row.input.chars() {
-            let t0 = Instant::now();
-            session.push_char(ch);
-            type_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-            let top = session
-                .candidates()
-                .first()
-                .map(|c| c.display.clone())
-                .unwrap_or_default();
-            forward_top1.push(top);
+        let history = timing.type_keys(&mut session, input);
+        if !cols[2].is_empty() && cols[1] != "stress" {
+            timing.score(&mut session);
+            metrics.record(&session, cols[2]);
         }
-
-        if !row.reference.is_empty() && row.domain != "stress" {
-            if neural {
-                let tn = Instant::now();
-                if session.rescore_sync() {
-                    nn_ms.push(tn.elapsed().as_secs_f64() * 1000.0);
-                }
-            }
-            eval_count += 1;
-            let cands: Vec<&str> = session
-                .candidates()
-                .iter()
-                .take(5)
-                .map(|c| c.display.as_str())
-                .collect();
-            let top1 = cands.first().copied().unwrap_or("");
-            if top1 == row.reference {
-                sent1_hits += 1;
-            }
-            if cands.iter().any(|&c| c == row.reference) {
-                sent5_hits += 1;
-            }
-            total_ed += edit_distance(top1, &row.reference);
-            total_ref_chars += row.reference.chars().count();
-        }
-
-        // Backspace consistency check
-        for step in (0..row.input.len()).rev() {
-            let t0 = Instant::now();
-            session.backspace();
-            back_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-            if step > 0 {
-                bs_checks += 1;
-                let top = session
-                    .candidates()
-                    .first()
-                    .map(|c| c.display.as_str())
-                    .unwrap_or("");
-                if top != forward_top1[step - 1] {
-                    bs_mismatches += 1;
-                }
-            }
-        }
+        timing.rewind(&mut session, &history);
     }
-
-    type_ms.sort_by(|a, b| a.total_cmp(b));
-    back_ms.sort_by(|a, b| a.total_cmp(b));
-
-    let sent1_pct = sent1_hits as f64 * 100.0 / eval_count.max(1) as f64;
-    let sent5_pct = sent5_hits as f64 * 100.0 / eval_count.max(1) as f64;
-    let char_acc = (1.0 - total_ed as f64 / total_ref_chars.max(1) as f64) * 100.0;
-
-    let rss_info = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .map(|s| {
-            s.lines()
-                .filter(|l| {
-                    l.starts_with("VmRSS:")
-                        || l.starts_with("RssAnon:")
-                        || l.starts_with("RssFile:")
-                })
+    println!("accuracy (percent): {}\n{}", metrics.json(), timing.json());
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        println!(
+            "memory: {}",
+            status
+                .lines()
+                .filter(|l| l.starts_with("VmRSS:")
+                    || l.starts_with("RssAnon:")
+                    || l.starts_with("RssFile:"))
                 .collect::<Vec<_>>()
                 .join(" | ")
-        })
-        .unwrap_or_default();
-
-    println!(
-        "=== Nona v2 Rust Benchmark (mode={mode}, neural={neural}, nnlm_loaded={has_nnlm}, simd={}) ===",
-        nona_nn::kernels::active_simd_backend()
-    );
-    println!("load_ms:     {load_ms:.3} ms");
-    println!("accuracy:    eval={eval_count}  Sent@1={sent1_pct:.2}% ({sent1_hits}/{eval_count})  Sent@5={sent5_pct:.2}% ({sent5_hits}/{eval_count})  CharAcc@1={char_acc:.2}% (ed={total_ed}/{total_ref_chars})");
-    if !nn_ms.is_empty() {
-        nn_ms.sort_by(|a, b| a.total_cmp(b));
-        println!(
-            "neural_ms:   n={}  P50={:.2}  P95={:.2}  P99={:.2}  Max={:.2}",
-            nn_ms.len(),
-            percentile(&nn_ms, 0.50),
-            percentile(&nn_ms, 0.95),
-            percentile(&nn_ms, 0.99),
-            nn_ms.last().copied().unwrap_or(0.0)
         );
     }
-    println!(
-        "type_ms:     n={}  P50={:.4}  P95={:.4}  P99={:.4}  Max={:.4}",
-        type_ms.len(),
-        percentile(&type_ms, 0.50),
-        percentile(&type_ms, 0.95),
-        percentile(&type_ms, 0.99),
-        type_ms.last().copied().unwrap_or(0.0)
-    );
-    println!(
-        "back_ms:     n={}  P50={:.4}  P95={:.4}  P99={:.4}  Max={:.4}",
-        back_ms.len(),
-        percentile(&back_ms, 0.50),
-        percentile(&back_ms, 0.95),
-        percentile(&back_ms, 0.99),
-        back_ms.last().copied().unwrap_or(0.0)
-    );
-    println!("backspace:   checks={bs_checks}  mismatches={bs_mismatches}");
-    if !rss_info.is_empty() {
-        println!("memory:      {rss_info}");
+}
+
+// The v3 generator emits UTF-8 JSON with strings, arrays, objects, booleans and integers.
+#[derive(Debug)]
+enum Json {
+    Scalar(String),
+    Array(Vec<Json>),
+    Object(BTreeMap<String, Json>),
+}
+impl Json {
+    fn get(&self, k: &str) -> Option<&Self> {
+        match self {
+            Self::Object(m) => m.get(k),
+            _ => None,
+        }
     }
-    let _ = rows.first().map(|r| &r.id);
+    fn field(&self, k: &str) -> &str {
+        match self.get(k) {
+            Some(Self::Scalar(s)) => s,
+            _ => panic!("missing scalar {k}"),
+        }
+    }
+    fn array(&self, k: &str) -> &[Self] {
+        match self.get(k) {
+            Some(Self::Array(v)) => v,
+            _ => panic!("missing array {k}"),
+        }
+    }
+}
+struct Reader<'a>(&'a str);
+impl Reader<'_> {
+    fn eat(&mut self, ch: char) -> bool {
+        self.0 = self.0.trim_start();
+        if let Some(rest) = self.0.strip_prefix(ch) {
+            self.0 = rest;
+            true
+        } else {
+            false
+        }
+    }
+    fn string(&mut self) -> String {
+        assert!(self.eat('"'));
+        let mut out = String::new();
+        loop {
+            let n = self.0.find(['"', '\\']).expect("unterminated string");
+            out.push_str(&self.0[..n]);
+            self.0 = &self.0[n..];
+            if self.eat('"') {
+                return out;
+            }
+            let esc = self.0.as_bytes()[1];
+            self.0 = &self.0[2..];
+            out.push(match esc {
+                b'n' => '\n',
+                b't' => '\t',
+                b'r' => '\r',
+                b'b' => '\x08',
+                b'f' => '\x0c',
+                b'/' | b'"' | b'\\' => esc as char,
+                b'u' => {
+                    let code = u32::from_str_radix(&self.0[..4], 16).unwrap();
+                    self.0 = &self.0[4..];
+                    char::from_u32(code).unwrap()
+                }
+                _ => panic!("invalid JSON escape"),
+            });
+        }
+    }
+    fn value(&mut self) -> Json {
+        if self.eat('{') {
+            let mut m = BTreeMap::new();
+            if !self.eat('}') {
+                loop {
+                    let key = self.string();
+                    assert!(self.eat(':'));
+                    m.insert(key, self.value());
+                    if self.eat('}') {
+                        break;
+                    }
+                    assert!(self.eat(','));
+                }
+            }
+            Json::Object(m)
+        } else if self.eat('[') {
+            let mut a = vec![];
+            if !self.eat(']') {
+                loop {
+                    a.push(self.value());
+                    if self.eat(']') {
+                        break;
+                    }
+                    assert!(self.eat(','));
+                }
+            }
+            Json::Array(a)
+        } else if self.0.starts_with('"') {
+            Json::Scalar(self.string())
+        } else {
+            let n = self.0.find([',', ']', '}']).unwrap_or(self.0.len());
+            let v = self.0[..n].trim();
+            assert!(matches!(v, "true" | "false" | "null") || v.parse::<i64>().is_ok());
+            self.0 = &self.0[n..];
+            Json::Scalar(v.into())
+        }
+    }
+}
+
+#[derive(Default)]
+struct Interaction {
+    n: usize,
+    hit: usize,
+    selected: usize,
+    exact: usize,
+}
+impl Interaction {
+    fn run(&mut self, s: &mut NonaSession, t: &mut Timing, row: &Json, mode: &str, input: &str) {
+        self.n += 1;
+        let mut history = Vec::new();
+        let mut selected = None;
+        let prefixes = row.array("preferred_prefixes");
+        for event in row.array("events") {
+            match event.field("type") {
+                "type" => {
+                    history = t.type_keys(s, input);
+                    t.score(s);
+                }
+                "checkpoint" if event.field("stage") == "before" => {
+                    self.hit += s
+                        .display_candidates()
+                        .take(3)
+                        .any(|c| prefixes.iter().any(|p| p.field("text") == c.display))
+                        as usize;
+                }
+                action @ ("select_text" | "select_best_prefix") => {
+                    let choice = s.display_candidates().enumerate().find_map(|(i, c)| {
+                        prefixes
+                            .iter()
+                            .find(|p| {
+                                p.field("text") == c.display
+                                    && (action == "select_best_prefix"
+                                        || event.field("text") == c.display)
+                            })
+                            .map(|p| (i, p))
+                    });
+                    if let Some((i, p)) = choice {
+                        s.select_candidate(i, 0);
+                        self.selected += 1;
+                        selected = Some(p);
+                    }
+                }
+                "checkpoint" => {
+                    if let Some(p) = selected {
+                        let end: usize = p.field(&format!("consume_end_{mode}")).parse().unwrap();
+                        self.exact += (s.selected_prefix() == p.field("text")
+                            && s.remaining_keys() == &input[end..])
+                            as usize;
+                    }
+                }
+                other => panic!("unsupported event {other}"),
+            }
+        }
+        // Once the suffix is erased the engine restores the original, unselected input.
+        let prefix = s.selected_prefix();
+        let end = input.len() - s.remaining_keys().len();
+        for i in (0..history.len()).rev() {
+            let start = Instant::now();
+            s.backspace();
+            t.back.push(start.elapsed().as_secs_f64() * 1000.);
+            let ok = if i > end {
+                s.selected_prefix() == prefix && s.remaining_keys() == &input[end..i]
+            } else {
+                s.selected_prefix().is_empty()
+                    && s.remaining_keys() == &input[..i]
+                    && top(s) == if i == 0 { "" } else { &history[i - 1] }
+            };
+            t.checks += 1;
+            t.mismatches += (!ok) as usize;
+        }
+    }
+    fn json(&self) -> String {
+        format!(
+            r#"{{"n":{},"preferred_top3":{},"selected":{},"exact_checkpoint":{},"PrefixHit@3":{:.2}}}"#,
+            self.n,
+            self.hit,
+            self.selected,
+            self.exact,
+            pct(self.hit, self.n)
+        )
+    }
+}
+
+fn breakdown(map: &BTreeMap<String, Metrics>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k:?}:{}", v.json()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+fn eval_v3(s: &mut NonaSession, args: &[String], mode: &str, neural: bool) {
+    let split = option(args, "--split", "all");
+    assert!(matches!(split, "all" | "dev" | "test"));
+    let mut timing = Timing::default();
+    let mut noisy_time = Timing::default();
+    let mut interaction_time = Timing::default();
+    let mut overall = Metrics::default();
+    let mut noise = Metrics::default();
+    let mut interactive = Interaction::default();
+    let mut buckets = BTreeMap::<String, Metrics>::new();
+    let mut domains = BTreeMap::<String, Metrics>::new();
+    let mut pairs = BTreeMap::<String, (usize, bool)>::new();
+    for line in BufReader::new(File::open(&args[3]).unwrap()).lines() {
+        let line = line.unwrap();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut reader = Reader(&line);
+        let row = reader.value();
+        assert!(reader.0.trim().is_empty() && row.field("schema_version") == "3");
+        if split != "all" && row.field("split") != split {
+            continue;
+        }
+        let Some(keys) = row
+            .array("inputs")
+            .iter()
+            .find(|v| v.field("layout") == mode)
+        else {
+            continue;
+        };
+        let input = keys.field("keys");
+        if input.is_empty() {
+            continue;
+        }
+        let domain = row.field("domain");
+        let target = row.field("reference");
+        let mut cfg = config(mode, neural);
+        cfg.enable_t9_mixed_english = domain == "mixed_zh_en";
+        s.set_config(cfg);
+        s.set_surrounding_context(row.get("context").map_or("", |ctx| ctx.field("left")));
+        s.reset();
+        if row.get("events").is_some() {
+            interactive.run(s, &mut interaction_time, &row, mode, input);
+            continue;
+        }
+        let noisy = row.field("is_noise") == "true";
+        let t = if noisy { &mut noisy_time } else { &mut timing };
+        let history = t.type_keys(s, input);
+        t.score(s);
+        if noisy {
+            noise.record(s, target)
+        } else {
+            overall.record(s, target);
+            buckets
+                .entry(row.field("bucket").into())
+                .or_default()
+                .record(s, target);
+            domains.entry(domain.into()).or_default().record(s, target);
+            if domain == "contextual" {
+                let pair = pairs
+                    .entry(row.field("group_id").to_owned())
+                    .or_insert((0, true));
+                pair.0 += 1;
+                pair.1 &= top(s) == target;
+            }
+        }
+        t.rewind(s, &history);
+    }
+    let groups = pairs.values().filter(|v| v.0 >= 2).count();
+    let hits = pairs.values().filter(|v| v.0 >= 2 && v.1).count();
+    let mismatches = timing.mismatches + noisy_time.mismatches + interaction_time.mismatches;
+    let report = format!(
+        r#"{{
+"schema_version":3,"mode":"{mode}","neural":{neural},"split":"{split}","units":"percent",
+"overall":{},"buckets":{{{}}},"domains":{{{}}},
+"ContextPairAcc":{:.2},"context_hits":{hits},"context_groups":{groups},
+"interactive":{},"noise_track":{},
+"timing":{},"interaction_timing":{},"noise_timing":{},"backspace_mismatches":{mismatches}
+}}"#,
+        overall.json(),
+        breakdown(&buckets),
+        breakdown(&domains),
+        pct(hits, groups),
+        interactive.json(),
+        noise.json(),
+        timing.json(),
+        interaction_time.json(),
+        noisy_time.json()
+    );
+    println!("{report}");
+    let path = option(args, "--json-out", "");
+    if !path.is_empty() {
+        std::fs::write(path, report + "\n").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_nested_events_and_escaped_context() {
+        let mut reader = Reader(
+            r#"{"context":{"left":"他写了\"\\\u4f60"},"events":[{"type":"checkpoint"}],"is_noise":false}"#,
+        );
+        let row = reader.value();
+        assert_eq!(row.get("context").unwrap().field("left"), "他写了\"\\你");
+        assert_eq!(row.array("events")[0].field("type"), "checkpoint");
+        assert_eq!(row.field("is_noise"), "false");
+        assert!(reader.0.is_empty());
+    }
 }

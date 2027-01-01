@@ -247,6 +247,7 @@ pub struct NonaSession {
     pending_learning: Option<PendingLearning>,
     /// Cached candidates for the current state.
     candidates: Vec<CandidateItem>,
+    display_order: Vec<usize>,
     /// Per-column (`end_col = 1..=6`) cache of sorted single-syllable/short prefix candidates.
     /// Avoids recomputing `end_col < input.len()` during keystrokes 1..=6 and all backspaces.
     short_col_cache: [Option<(ShortColKey, Vec<CandidateItem>)>; 6],
@@ -285,6 +286,7 @@ impl NonaSession {
             surrounding_learnable: false,
             pending_learning: None,
             candidates: Vec::new(),
+            display_order: Vec::new(),
             short_col_cache: std::array::from_fn(|_| None),
             cached_tail_state: None,
             cached_tail_start: 0,
@@ -307,8 +309,152 @@ impl NonaSession {
         self.raw_buffer.starts_with('u') && self.config.input_mode == InputMode::ChineseQwerty
     }
 
+    /// Canonical storage. UI indices are slots in display_order().
     pub fn candidates(&self) -> &[CandidateItem] {
         &self.candidates
+    }
+
+    pub fn canonical_candidates(&self) -> &[CandidateItem] {
+        &self.candidates
+    }
+
+    pub fn display_order(&self) -> &[usize] {
+        &self.display_order
+    }
+
+    pub fn display_candidate(&self, slot: usize) -> Option<&CandidateItem> {
+        self.candidates.get(*self.display_order.get(slot)?)
+    }
+
+    pub fn display_candidates(&self) -> impl Iterator<Item = &CandidateItem> {
+        self.display_order.iter().map(|&i| &self.candidates[i])
+    }
+
+    pub fn internal_sentence_candidates(&self) -> Vec<&CandidateItem> {
+        self.candidates
+            .iter()
+            .filter(|c| c.source == CandidateSource::Sentence)
+            .collect()
+    }
+
+    pub fn remaining_keys(&self) -> &str {
+        self.decoder.input()
+    }
+
+    pub fn selected_prefix(&self) -> String {
+        self.committed_prefix
+            .iter()
+            .map(|(w, _, _)| self.apply_opencc(w))
+            .collect()
+    }
+
+    fn long_sentence(&self, top: &CandidateItem) -> bool {
+        self.raw_buffer.is_empty()
+            && self.stroke_filter.is_empty()
+            && self.config.input_mode != InputMode::EnglishQwerty
+            && top.display.chars().count() >= 4
+            && !is_whole_pure_abbrev(top)
+    }
+
+    // Each cut uses a decoder key offset, including abbreviated syllables and separators.
+    fn boundaries(&self, path: &CandidateItem, end: u16) -> Vec<(String, u16, usize)> {
+        let frontier = self.decoder.locks().last().map_or(0, |l| l.end);
+        let mut text = String::new();
+        let mut count = 0;
+        let mut cuts = Vec::new();
+        for seg in &path.segments {
+            text.push_str(&seg.word);
+            count += seg.syllables.len();
+            let len = text.chars().count();
+            if len > 4 || seg.end >= end {
+                break;
+            }
+            if len >= 2 && seg.end >= frontier {
+                cuts.push((text.clone(), seg.end, count));
+            }
+        }
+        cuts
+    }
+
+    fn rebuild_display_order(&mut self) {
+        self.display_order.clear();
+        self.display_order.extend(0..self.candidates.len());
+        let mut sentences = self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.source == CandidateSource::Sentence);
+        let Some((first, top)) = sentences.next() else {
+            return;
+        };
+        if !self.long_sentence(top) {
+            return;
+        }
+        let four = top.display.chars().count() == 4;
+        let next = sentences.next().map(|(i, _)| i);
+        let best = self
+            .candidates
+            .iter()
+            .filter(|c| c.source == CandidateSource::Sentence)
+            .map(|c| c.score_q1000)
+            .max()
+            .unwrap_or_default();
+        // Sum relative probabilities at matching segment ends in log10 score units.
+        let mut support = std::collections::BTreeMap::new();
+        for (i, path) in self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.source == CandidateSource::Sentence)
+        {
+            let weight = 10f64.powf((path.score_q1000 as f64 - best as f64) / 1000.0);
+            for (word, end, _) in self.boundaries(path, top.consume_end) {
+                let entry = support
+                    .entry(word)
+                    .or_insert_with(std::collections::BTreeMap::new)
+                    .entry(end)
+                    .or_insert((0.0, false));
+                entry.0 += weight;
+                entry.1 |= i == first;
+            }
+        }
+        let mut cuts = Vec::new();
+        for (i, c) in self.candidates.iter().enumerate() {
+            if c.source != CandidateSource::PrefixWord || c.syllables.len() < 2 {
+                continue;
+            }
+            if let Some(&(mass, primary)) = support
+                .get(&c.raw_simplified)
+                .and_then(|ends| ends.get(&c.consume_end))
+            {
+                let len = c.display.chars().count();
+                if (2..=4).contains(&len) && !(four && len == 4) {
+                    cuts.push((i, len, mass.ln() + if primary { 12.0 } else { 0.0 }));
+                }
+            }
+        }
+        cuts.sort_by(|a, b| b.2.total_cmp(&a.2));
+        if let Some(pos) = cuts.iter().position(|c| c.1 <= 3) {
+            cuts[..=pos].rotate_right(1);
+        }
+        let mut front = vec![first];
+        if four {
+            front.extend(next);
+        }
+        front.extend(cuts.iter().take(if four { 1 } else { 2 }).map(|c| c.0));
+        if !four {
+            front.extend(next);
+        }
+        let offset = self
+            .candidates
+            .iter()
+            .take_while(|c| c.source == CandidateSource::CustomPhrase)
+            .count();
+        for (slot, index) in front.into_iter().enumerate() {
+            let rest = &mut self.display_order[offset + slot..];
+            let pos = rest.iter().position(|&i| i == index).unwrap();
+            rest[..=pos].rotate_right(1);
+        }
     }
 
     pub fn preedit_spans(&self) -> &[PreeditSpan] {
@@ -373,11 +519,13 @@ impl NonaSession {
             if self.config.input_mode == InputMode::EnglishQwerty {
                 if !self.config.enable_prediction || !self.config.enable_english_completion {
                     self.candidates.clear();
+                    self.display_order.clear();
                 }
             } else if self.config.enable_prediction {
                 self.populate_predictions();
             } else {
                 self.candidates.clear();
+                self.display_order.clear();
             }
         }
     }
@@ -492,6 +640,7 @@ impl NonaSession {
         self.raw_buffer.clear();
         self.stroke_filter.clear();
         self.candidates.clear();
+        self.display_order.clear();
         self.short_col_cache = std::array::from_fn(|_| None);
         self.cached_tail_state = None;
         self.cached_tail_start = 0;
@@ -586,6 +735,7 @@ impl NonaSession {
                 self.surrounding_learnable = false;
                 self.pending_commit = Some(out);
                 self.candidates.clear();
+                self.display_order.clear();
                 self.preedit_spans.clear();
             }
             return;
@@ -665,6 +815,7 @@ impl NonaSession {
             self.revision = self.revision.wrapping_add(1);
             if self.raw_buffer.is_empty() {
                 self.candidates.clear();
+                self.display_order.clear();
                 self.preedit_spans.clear();
             } else if self.config.input_mode == InputMode::EnglishQwerty {
                 self.refresh_english_outputs();
@@ -790,7 +941,7 @@ impl NonaSession {
 
     /// Select candidate at index `idx`, committing if full input consumed or advancing partial prefix.
     pub fn select_candidate(&mut self, idx: usize, now_ms: i64) -> Option<String> {
-        let item = self.candidates.get(idx)?.clone();
+        let item = self.display_candidate(idx)?.clone();
 
         // Predictions, English, Chaizi, CustomPhrase, MixedEnglish commit immediately
         match item.source {
@@ -990,7 +1141,7 @@ impl NonaSession {
     /// Forget a candidate (by index) using its underlying Simplified segments,
     /// removing personal words if applicable and rebuilding the decoder Arena immediately.
     pub fn forget_candidate(&mut self, idx: usize) -> bool {
-        let Some(item) = self.candidates.get(idx).cloned() else {
+        let Some(item) = self.display_candidate(idx).cloned() else {
             return false;
         };
         let mut changed = false;
@@ -1112,6 +1263,7 @@ impl NonaSession {
 
     fn refresh_chaizi_outputs(&mut self) {
         self.candidates.clear();
+        self.display_order.clear();
         self.cached_tail_state = None;
         self.cached_tail_start = 0;
         self.t9_options.clear();
@@ -1150,10 +1302,12 @@ impl NonaSession {
                 });
             }
         }
+        self.rebuild_display_order();
     }
 
     fn refresh_english_outputs(&mut self) {
         self.candidates.clear();
+        self.display_order.clear();
         self.cached_tail_state = None;
         self.cached_tail_start = 0;
         self.t9_options.clear();
@@ -1220,10 +1374,12 @@ impl NonaSession {
                 });
             }
         }
+        self.rebuild_display_order();
     }
 
     fn populate_english_predictions(&mut self, prev_word: &str) {
         self.candidates.clear();
+        self.display_order.clear();
         self.cached_tail_state = None;
         self.cached_tail_start = 0;
         let preds = nona_text::english::predict_next_english_word(prev_word, 6);
@@ -1240,10 +1396,12 @@ impl NonaSession {
                 segments: Vec::new(),
             });
         }
+        self.rebuild_display_order();
     }
 
     fn populate_predictions(&mut self) {
         self.candidates.clear();
+        self.display_order.clear();
         self.cached_tail_state = None;
         self.cached_tail_start = 0;
         let Some(prev) = self.surrounding_word.clone() else {
@@ -1310,6 +1468,7 @@ impl NonaSession {
                 push_pred(w.to_string(), &mut self.candidates, &occ, occ_mode);
             }
         }
+        self.rebuild_display_order();
     }
 
     fn rebuild_preedit_from_segments(&mut self, segments: &[DecodedSegment]) {
@@ -1498,6 +1657,7 @@ impl NonaSession {
             let segs = self.candidates[0].segments.clone();
             self.rebuild_preedit_from_segments(&segs);
         }
+        self.rebuild_display_order();
         true
     }
 
@@ -1518,6 +1678,7 @@ impl NonaSession {
         let input = self.decoder.input().to_string();
         if input.is_empty() {
             self.candidates.clear();
+            self.display_order.clear();
             self.cached_tail_state = None;
             self.cached_tail_start = 0;
             return;
@@ -1638,7 +1799,31 @@ impl NonaSession {
             }
         }
         rewrite_sentence_candidates(&mut sentence_items, is_short_t9_unlocked);
+        let first = head.len();
         head.extend(sentence_items);
+        if let Some(top) = head.get(first).filter(|c| self.long_sentence(c)) {
+            let end = top.consume_end;
+            let mut prefixes = Vec::new();
+            for path in head[first..].iter().take(4) {
+                for (word, consume_end, count) in self.boundaries(path, end) {
+                    let display = self.apply_opencc(&word);
+                    if seen.insert(word.clone()) && (!use_opencc || seen_display.insert(display.clone())) {
+                        prefixes.push(CandidateItem {
+                            display,
+                            raw_simplified: word,
+                            comment: String::new(),
+                            source: CandidateSource::PrefixWord,
+                            consume_end,
+                            syllables: SmallVec::from_slice(&path.syllables[..count]),
+                            is_user_word: path.segments[0].is_user_word && path.segments[0].end == consume_end,
+                            score_q1000: path.score_q1000,
+                            segments: Vec::new(),
+                        });
+                    }
+                }
+            }
+            head.extend(prefixes);
+        }
 
         // 4. Prefix words & ALL single characters from decoder start (0) without frame_size truncation.
         //    Split into long prefixes (`end_col > 6`, only a few lattice words) and short prefixes (`1..=min(n, 6)`,
@@ -2111,7 +2296,13 @@ impl NonaSession {
                 });
             }
         }
+        self.rebuild_display_order();
     }
+}
+
+fn is_whole_pure_abbrev(c: &CandidateItem) -> bool {
+    matches!(c.segments.as_slice(), [seg] if seg.syl_lens.len() >= 2
+        && seg.syl_lens.iter().all(|&l| l == 1))
 }
 
 /// Multi-channel candidate rewriter applied to N-best full-span sentence hypotheses:
@@ -2126,12 +2317,6 @@ fn rewrite_sentence_candidates(items: &mut Vec<CandidateItem>, is_short_t9_unloc
     if !is_short_t9_unlocked || items.len() <= 2 {
         return;
     }
-    let is_whole_pure_abbrev = |c: &CandidateItem| -> bool {
-        c.segments.len() == 1
-            && c.segments[0].syl_lens.len() >= 2
-            && c.segments[0].syl_lens.iter().all(|&l| l == 1)
-    };
-
     // Pass 1: Leading-character diversity inside Top-5 on short T9 queries (never demote #1)
     let mut top: Vec<CandidateItem> = Vec::with_capacity(5);
     let mut deferred: Vec<CandidateItem> = Vec::with_capacity(items.len());
@@ -2331,6 +2516,77 @@ ngram 3=0
     }
 
     #[test]
+    fn four_chars_keep_custom_and_two_sentences_before_prefix() {
+        let cfg = EngineConfig {
+            input_mode: InputMode::ChineseQwerty,
+            ..Default::default()
+        };
+        let mut s = NonaSession::new(make_mini_resources(), UserStore::new_in_memory(), cfg);
+        for ch in "leselese".chars() {
+            s.push_char(ch);
+        }
+        let mut custom = s.candidates[0].clone();
+        custom.source = CandidateSource::CustomPhrase;
+        custom.display = "自定义".into();
+        s.candidates.insert(0, custom);
+        for text in ["其他选择", "其他候选"] {
+            let mut item = s.candidates[1].clone();
+            item.display = text.into();
+            item.raw_simplified = text.into();
+            item.segments.clear();
+            s.candidates.insert(2, item);
+        }
+        s.cached_tail_state = None;
+        s.rebuild_display_order();
+        let labels: Vec<_> = s.display_candidates().take(5).map(|c| c.display.as_str()).collect();
+        assert_eq!(labels, ["自定义", "乐色乐色", "其他候选", "乐色", "其他选择"]);
+        s.user.learn_bigram("测试", "乐色", 1000);
+        assert!(s.forget_candidate(3));
+        assert!(s.user.predict_next_words("测试", 4).is_empty());
+    }
+
+    #[test]
+    fn projection_survives_rescore_snapshot_selection_and_backspace() {
+        let cfg = EngineConfig {
+            input_mode: InputMode::ChineseQwerty,
+            ..Default::default()
+        };
+        let mut s = NonaSession::new(make_mini_resources(), UserStore::new_in_memory(), cfg);
+        for ch in "leseleselese".chars() {
+            s.push_char(ch);
+        }
+        let mut second = s.candidates[0].clone();
+        second.display = "乐色乐色其他".into();
+        second.raw_simplified = second.display.clone();
+        s.candidates.insert(1, second);
+        s.cached_tail_state = None;
+        s.rebuild_display_order();
+        let mut indices = s.display_order().to_vec();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..s.candidates.len()).collect::<Vec<_>>());
+        assert_eq!(s.display_candidate(1).unwrap().display, "乐色");
+        assert_eq!(s.display_candidate(2).unwrap().display, "乐色乐色");
+        assert_eq!(s.display_order()[3], 1);
+        assert!(s.apply_neural_rescore(s.revision, &[0, 1], &[-10.0, 0.0]));
+        assert_eq!(s.internal_sentence_candidates()[0].display, "乐色乐色其他");
+        assert_eq!(s.display_candidate(3).unwrap().display, "乐色乐色乐色");
+        let mut buf = [0; 1024];
+        let n = crate::encode_snapshot_to_buf(&mut s, 2, &mut buf);
+        assert!(buf[..n].ends_with("乐色".as_bytes()));
+        assert_eq!(s.select_candidate(1, 0), None);
+        assert_eq!(s.selected_prefix(), "乐色");
+        assert_eq!(s.remaining_keys(), "leselese");
+        for _ in 0..8 {
+            assert!(s.backspace());
+        }
+        assert_eq!(s.remaining_keys(), "lese");
+        assert_eq!(s.selected_prefix(), "");
+        assert!(!s.forget_candidate(usize::MAX));
+        s.reset();
+        assert!(s.display_order().is_empty());
+    }
+
+    #[test]
     fn test_regional_dict_auto_mount_isolation() {
         let res = make_mini_resources();
         let mut cfg = EngineConfig::default();
@@ -2515,8 +2771,7 @@ ngram 2=2
                 session.push_char(ch);
                 snaps.push(
                     session
-                        .candidates()
-                        .iter()
+                        .display_candidates()
                         .map(|c| (c.display.clone(), c.consume_end))
                         .collect(),
                 );
@@ -2524,8 +2779,7 @@ ngram 2=2
             for step in (0..seq.len() - 1).rev() {
                 assert!(session.backspace());
                 let cur: Vec<(String, u16)> = session
-                    .candidates()
-                    .iter()
+                    .display_candidates()
                     .map(|c| (c.display.clone(), c.consume_end))
                     .collect();
                 assert_eq!(
@@ -2603,6 +2857,7 @@ ngram 2=2
                 segments: Vec::new(),
             },
         );
+        session.rebuild_display_order();
         assert!(session.forget_candidate(0));
         session.confirm_pending_learning();
         let snap = session.user.snapshot(&session.resources.lm, 40_000);

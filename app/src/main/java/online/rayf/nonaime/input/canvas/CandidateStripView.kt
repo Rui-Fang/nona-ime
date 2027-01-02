@@ -40,7 +40,8 @@ class CandidateStripView(context: Context) : View(context) {
         val candidate: EngineCandidate,
         val displayLabel: String,
         var left: Float = 0f,
-        var right: Float = 0f
+        var right: Float = 0f,
+        var textRight: Float = 0f
     )
 
     companion object {
@@ -243,7 +244,7 @@ class CandidateStripView(context: Context) : View(context) {
         if (width <= 0 || items.isEmpty()) return 0
         var count = 0
         for (item in items) {
-            if (item.right <= width + 2f * density) {
+            if (candidateTextFits(item.textRight, width, density)) {
                 count++
             } else {
                 break
@@ -301,6 +302,7 @@ class CandidateStripView(context: Context) : View(context) {
             if (useBold) textPaint.isFakeBoldText = false
             item.left = x
             item.right = x + w
+            item.textRight = (x + padH + tw + cw).coerceAtMost(item.right)
             x += w
         }
         contentWidth = x + 4f * density
@@ -460,3 +462,6 @@ class CandidateStripView(context: Context) : View(context) {
         return super.onTouchEvent(event)
     }
 }
+
+internal fun candidateTextFits(textRight: Float, width: Int, density: Float): Boolean =
+    textRight <= width + density

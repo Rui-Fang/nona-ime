@@ -68,7 +68,7 @@ fn main() {
         eprintln!("  nona-cli compile-dict <input.(yaml|scel|dict|txt)> <out.ndict>");
         eprintln!("  nona-cli bench <assets_dir> <zh_t9_bench_v1.tsv> [--mode t9|qwerty] [--extra <extra.ndict>]");
         eprintln!("  nona-cli mine-nbest <assets_dir> --in queries.jsonl --out candidates.jsonl [--threads 16] [--nbest 16] [--beam 24] [--frame 36]");
-        eprintln!("  nona-cli dump <assets_dir> <input> [--mode t9|qwerty] [--context text] [--max 15] [--neural]");
+        eprintln!("  nona-cli dump <assets_dir> <input> [--mode t9|qwerty] [--context text] [--fuzzy bits] [--max 15] [--neural]");
         eprintln!("  nona-cli eval-v3 <assets_dir> <jsonl> [--mode t9|qwerty] [--split all|dev|test] [--neural] [--json-out path]");
         eprintln!("  nona-cli diagnose <assets_dir> <dataset.jsonl|tsv> [--mode t9|qwerty] [--neural] [--split all|dev|test] [--sweep] [--json-out path]");
         eprintln!("  bench, eval-v3, diagnose and dump support --neural or --nnlm <path> (implies --neural)");
@@ -1828,6 +1828,11 @@ fn cmd_v3(args: &[String]) {
     let (res, mut cfg) = evaluation_setup(Path::new(&args[2]), None, mode, args);
     let neural = cfg.enable_neural_rescore;
     cfg.enable_t9_mixed_english = args[1] == "dump";
+    if args[1] == "dump" {
+        cfg.fuzzy = nona_pinyin::FuzzyFlags::from_bits(
+            option(args, "--fuzzy", "0").parse().expect("expected fuzzy bits"),
+        ).expect("unknown fuzzy bits");
+    }
     let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg);
     if args[1] == "dump" {
         session.set_surrounding_context(option(args, "--context", ""));

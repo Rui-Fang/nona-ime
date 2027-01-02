@@ -400,6 +400,11 @@ pub fn build_t9_graph_with_alts(
         }
     }
 
+    // The next digit removes initial abbreviations from every earlier column.
+    if allow_abbrev && n == max_abbr_len {
+        g.future_unstable_from = 1;
+    }
+
     // Full-input abbrev rescue when `n > max_abbr_len` and exact full syllables failed to reach `n`
     // (matches v0.1 libime `canReachEnd` fallback).
     if allow_abbrev && n > max_abbr_len && !reachable[n] {

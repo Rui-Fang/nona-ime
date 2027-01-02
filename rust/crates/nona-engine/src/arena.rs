@@ -778,6 +778,19 @@ impl IncrementalDecoder {
         &self.locks
     }
 
+    pub fn full_reachable_to_end(&self) -> Vec<bool> {
+        let n = self.input.len();
+        let mut reachable = vec![false; n + 1];
+        reachable[n] = true;
+        for start in (0..n).rev() {
+            reachable[start] = self.graph.edges_starting_at[start].iter().any(|edge| {
+                let end = edge.end as usize;
+                reachable[end] && (edge.kind != SegEdgeKind::Abbrev || (edge.is_tail_only && end == n))
+            });
+        }
+        reachable
+    }
+
     pub fn graph(&self) -> &SegmentGraph {
         &self.graph
     }
@@ -913,7 +926,9 @@ impl IncrementalDecoder {
         self.tail_col = None;
         match self.mode {
             DecoderMode::T9 => {
-                if prev_use_full != self.uses_full_syl_trie(cfg) {
+                if prev_use_full != self.uses_full_syl_trie(cfg)
+                    || (cfg.t9_allow_abbrev && new_len - 1 == cfg.t9_max_abbr_len)
+                {
                     self.rebuild_from(1, dicts, lm, user, cfg);
                 } else {
                     let from = new_len

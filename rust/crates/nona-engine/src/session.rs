@@ -566,13 +566,37 @@ impl NonaSession {
 
         // Stable groups keep the decoder's order within each band. Only the
         // projection changes, so selection and forgetting use the same slots.
-        let max_short = if four { 3 } else { 4 };
+        if !four {
+            let is_t9 = self.config.input_mode == InputMode::ChineseT9;
+            let reachable = self.decoder.full_reachable_to_end();
+            let fallback = !reachable[..self.decoder.input().len()].contains(&true);
+            self.display_order[tail..].sort_by_cached_key(|&i| {
+                let c = &self.candidates[i];
+                let len = c.display.chars().count();
+                let has_t9_abbrev = is_t9
+                    && !c.syllables.is_empty()
+                    && c.syllables.iter().map(|&s| min_t9_full_digits(s)).sum::<usize>()
+                        > c.consume_end as usize;
+                if c.source != CandidateSource::PrefixWord || len > 4 {
+                    4
+                } else if has_t9_abbrev || (!fallback && !reachable[c.consume_end as usize]) {
+                    3
+                } else {
+                    match len {
+                        1 => 2,
+                        4 => 1,
+                        _ => 0,
+                    }
+                }
+            });
+            return;
+        }
         self.display_order[tail..].sort_by_key(|&i| {
             let c = &self.candidates[i];
             match (c.source, c.display.chars().count()) {
                 (CandidateSource::Sentence, _) => 2,
                 (CandidateSource::PrefixWord, 1) => 1,
-                (_, len) if len > max_short => 2,
+                (_, len) if len > 3 => 2,
                 _ => 0,
             }
         });
@@ -602,6 +626,8 @@ impl NonaSession {
         let mode_changed = cfg.input_mode != self.config.input_mode
             || cfg.shuangpin_scheme != self.config.shuangpin_scheme;
         let fuzzy_changed = cfg.fuzzy != self.config.fuzzy;
+        let abbrev_changed = cfg.decode.t9_allow_abbrev != self.config.decode.t9_allow_abbrev
+            || cfg.decode.t9_max_abbr_len != self.config.decode.t9_max_abbr_len;
         let opencc_changed = cfg.opencc_mode != self.config.opencc_mode;
         let was_learning = self.config.enable_learning;
         let had_predictions = !self.is_composing() && !self.candidates.is_empty();
@@ -621,7 +647,7 @@ impl NonaSession {
         if mode_changed {
             self.reset();
         } else if self.is_composing() {
-            if (fuzzy_changed || opencc_changed) && !self.decoder.input().is_empty() {
+            if (fuzzy_changed || abbrev_changed || opencc_changed) && !self.decoder.input().is_empty() {
                 let dicts = self.resources.active_dicts_for(self.config.opencc_mode);
                 let mut dcfg = self.config.decode;
                 dcfg.fuzzy = self.config.fuzzy;
@@ -2581,6 +2607,28 @@ fn rewrite_sentence_candidates(items: &mut Vec<CandidateItem>, is_short_t9_unloc
     *items = top;
 }
 
+// Lower bound allowing all fuzzy contractions, including zh/ch/sh and nasal finals.
+fn min_t9_full_digits(s: nona_pinyin::SyllableId) -> usize {
+    use nona_pinyin::{Final, Initial};
+    if s.is_abbrev() {
+        return usize::MAX / 8;
+    }
+    if s.initial() == Initial::Zero {
+        return s.pinyin_len().min(2);
+    }
+    let mut len = s.pinyin_len();
+    if matches!(s.initial(), Initial::ZH | Initial::CH | Initial::SH) {
+        len = len.saturating_sub(1);
+    }
+    if matches!(
+        s.fin(),
+        Final::ANG | Final::ENG | Final::ING | Final::IANG | Final::UANG | Final::OU
+    ) {
+        len = len.saturating_sub(1);
+    }
+    len.max(2)
+}
+
 fn decoder_mode_for(cfg: &EngineConfig) -> DecoderMode {
     match cfg.input_mode {
         InputMode::ChineseT9 => DecoderMode::T9,
@@ -2820,6 +2868,90 @@ ngram 3=0
             stroke: None,
             english: None,
         }
+    }
+
+    fn fuzzy_t9_session() -> NonaSession {
+        let mut resources = make_mini_resources();
+        let entries = [
+            ("饱读诗书", "bao'du'shi'shu"), ("饱读", "bao'du"),
+            ("测试", "ce'shi"), ("车市", "che'shi"), ("测", "ce"),
+            ("输入", "shu'ru"), ("延迟", "yan'chi"),
+            ("时", "shi"), ("输", "shu"), ("入", "ru"),
+            ("延", "yan"), ("迟", "chi"),
+        ].map(|(word, py)| DictEntryInput {
+            word: word.into(),
+            syllables: encode_pinyin_sequence(py).unwrap(),
+            log10_prob: 0.0,
+        });
+        resources.base_dict =
+            Arc::new(NdictView::from_bytes(compile_entries_to_bytes(&entries).unwrap()).unwrap());
+        NonaSession::new(resources, UserStore::new_in_memory(), EngineConfig {
+            fuzzy: FuzzyFlags::C_CH | FuzzyFlags::S_SH | FuzzyFlags::Z_ZH,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn fuzzy_t9_abbrev_boundary_matches_fresh_and_backspace() {
+        let mut s = fuzzy_t9_session();
+        let snapshot = |s: &NonaSession| {
+            let cols = (1..=s.decoder.input().len())
+                .map(|k| s.decoder.col_from0_sig(k)).collect::<Vec<_>>();
+            (cols, format!("{:?}", s.candidates), s.display_order.clone())
+        };
+        let mut forward = Vec::new();
+        for ch in "2374474878926244".chars() {
+            s.push_char(ch);
+            let mut fresh = NonaSession::new(s.resources.clone(), UserStore::new_in_memory(), s.config.clone());
+            fresh.full_input = s.full_input.clone();
+            fresh.rebuild_decoder_from_frontier(Vec::new());
+            fresh.refresh_outputs();
+            let state = snapshot(&s);
+            assert_eq!(state, snapshot(&fresh), "{}", s.full_input);
+            if s.full_input.len() >= 7 {
+                assert!(!s.candidates.iter().any(|c| c.display.starts_with("饱读")));
+            }
+            forward.push(state);
+        }
+        assert!(s.candidates.iter().any(|c| c.display == "测试输入延迟"));
+        for expected in forward.iter().rev().skip(1) {
+            assert!(s.backspace());
+            assert_eq!(&snapshot(&s), expected, "{}", s.full_input);
+        }
+    }
+
+    #[test]
+    fn incomplete_final_syllable_keeps_a_valid_cut() {
+        let mut s = fuzzy_t9_session();
+        s.push_query("237449466");
+        assert!(s.decoder.graph().edges_starting_at[5].iter()
+            .any(|edge| edge.is_tail_only && edge.end == 9));
+        assert!(s.decoder.full_reachable_to_end()[5]);
+    }
+
+    #[test]
+    fn long_t9_bands_prefer_parseable_suffixes() {
+        let mut s = fuzzy_t9_session();
+        s.push_query("2374474878926244");
+        let mut top = s.candidates[0].clone();
+        top.segments.clear();
+        top.source = CandidateSource::Sentence;
+        top.display = "测试输入延迟".into();
+        s.candidates = vec![top.clone(), top.clone()];
+        for (word, end) in [("测试器", 7), ("测", 2), ("测试输入", 10), ("测试期", 7),
+                            ("车市", 5), ("策骑", 4), ("测试输", 8), ("车屁股", 5)] {
+            let mut c = top.clone();
+            c.source = CandidateSource::PrefixWord;
+            c.display = word.into();
+            c.consume_end = end;
+            c.syllables.clear();
+            if word == "车屁股" {
+                c.syllables = encode_pinyin_sequence("che'pi'gu").unwrap().into();
+            }
+            s.candidates.push(c);
+        }
+        s.rebuild_display_order();
+        assert_eq!(s.display_order(), &[0, 6, 8, 4, 3, 2, 5, 7, 9, 1]);
     }
 
     #[test]

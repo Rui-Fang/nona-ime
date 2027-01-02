@@ -10,7 +10,9 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Handler
 import android.os.Looper
+import android.text.TextPaint
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -66,6 +68,7 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
     private var theme: Theme? = null
     private var customTypeface: Typeface? = null
     private var rawCandidates: List<EngineCandidate> = emptyList()
+    private var lastMeasuredGridWidth: Int = 0
     private var lastRawQuery: String = ""
     private var lastIsComposing: Boolean = false
     private var currentCandidates: List<DisplayCandidate> = emptyList()
@@ -290,6 +293,16 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
     }
 
     private val recyclerView = RecyclerView(context).apply {
+        addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
+            val w = r - l
+            if (w > 0 && w != lastMeasuredGridWidth && rawCandidates.isNotEmpty()) {
+                post {
+                    if (isAttachedToWindow && width != lastMeasuredGridWidth && rawCandidates.isNotEmpty()) {
+                        rebuildCandidateList(resetScroll = false)
+                    }
+                }
+            }
+        }
         layoutManager = gridLayoutManager
         adapter = gridAdapter
         itemAnimator = null
@@ -560,11 +573,23 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         }
     }
 
-    private fun rebuildCandidateList() {
+    private val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
+    private val commentPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
+
+    private fun rebuildCandidateList(resetScroll: Boolean = true) {
         val prefs = NonaPrefs.getInstance()
         val emojiMode = prefs.keyboard.candidateEmojiMode.getValue()
         val enableDateTime = prefs.engine.enableDynamicDateTime.getValue()
         val totalSpan = gridLayoutManager.spanCount
+        val metrics = resources.displayMetrics
+        lastMeasuredGridWidth = recyclerView.width
+        val gridWidth = lastMeasuredGridWidth.takeIf { it > 0 }
+            ?: (metrics.widthPixels * if (leftColumn.visibility == VISIBLE) 0.66f else 0.825f).toInt()
+        val fontSp = prefs.keyboard.candidateFontSize.getValue().toFloat()
+        labelPaint.typeface = customTypeface ?: Typeface.DEFAULT
+        labelPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSp, metrics)
+        commentPaint.typeface = labelPaint.typeface
+        commentPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSp * 0.62f, metrics)
         val resolved = DynamicCandidateProvider.augment(
             rawCandidates = rawCandidates,
             rawQuery = lastRawQuery,
@@ -578,7 +603,10 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         for (r in resolved) {
             val c = r.candidate
             if (singleCharOnly && !isSingleCjk(c.display)) continue
-            primary.add(DisplayCandidate(r.engineIndex, c, computeSpanUnits(c.display, totalSpan)))
+            val label = CandidateStripView.sanitizeDisplay(c.display, maxCodePoints = 48)
+            val commentWidth = if (c.comment.isEmpty()) 0f else dp(3) + commentPaint.measureText(c.comment)
+            val needed = labelPaint.measureText(label) + commentWidth + dp(12) + dp(4)
+            primary.add(DisplayCandidate(r.engineIndex, c, chooseGridSpan(needed, gridWidth, totalSpan)))
         }
         primaryEngineIndex = primary.firstOrNull { it.engineIndex >= 0 }?.engineIndex ?: 0
 
@@ -586,7 +614,7 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         val startIdx = if (!singleCharOnly && currentOffset in 1 until primary.size) currentOffset else 0
         currentCandidates = if (startIdx > 0) primary.subList(startIdx, primary.size) else primary
         gridAdapter.notifyDataSetChanged()
-        recyclerView.scrollToPosition(0)
+        if (resetScroll) recyclerView.scrollToPosition(0)
     }
 
     private fun isSingleCjk(text: String): Boolean {
@@ -596,22 +624,13 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         val cp = text.codePointAt(0)
         return cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF || cp in 0x20000..0x2A6DF
     }
+}
 
-    private fun computeSpanUnits(text: String, totalSpan: Int): Int {
-        var units = 0f
-        var i = 0
-        while (i < text.length) {
-            val cp = text.codePointAt(i)
-            units += if (cp < 0x80) 0.62f else 1.0f
-            i += Character.charCount(cp)
-        }
-        return when {
-            units <= 1.6f -> 2
-            units <= 2.6f -> 3
-            units <= 4.2f -> 4
-            units <= 6.5f -> 6
-            units <= 9.5f -> (totalSpan / 2).coerceAtLeast(6)
-            else -> totalSpan
-        }.coerceAtMost(totalSpan)
-    }
+private val portraitSpans = intArrayOf(2, 3, 4, 6, 12)
+private val landscapeSpans = intArrayOf(2, 4, 8, 16)
+
+internal fun chooseGridSpan(neededPx: Float, gridWidthPx: Int, totalSpan: Int): Int {
+    val spans = if (totalSpan == 12) portraitSpans else landscapeSpans
+    val unit = gridWidthPx / totalSpan.toFloat()
+    return spans.firstOrNull { it * unit >= neededPx } ?: totalSpan
 }

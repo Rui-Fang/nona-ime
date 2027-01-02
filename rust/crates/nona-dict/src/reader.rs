@@ -43,6 +43,34 @@ pub struct NdictView {
 }
 
 impl NdictView {
+    /// Request asynchronous readahead without changing the random-access policy.
+    pub fn warm_hot_pages(&self) -> usize {
+        #[cfg(unix)]
+        if let Backing::Mmap(mmap) = &self.backing {
+            const MIB: usize = 1024 * 1024;
+            let h = &self.header;
+            let advise = |off: u32, size: usize, cap: usize| {
+                let off = off as usize;
+                let len = size.min(cap * MIB).min(self.slice_len.saturating_sub(off));
+                if len > 0 && mmap.advise_range(memmap2::Advice::WillNeed, self.slice_start + off, len).is_ok() {
+                    len
+                } else {
+                    0
+                }
+            };
+            let mut bytes = advise(h.syl_nodes_off, h.syl_nodes_len as usize * SYL_NODE_SIZE, 4)
+                + advise(h.t9_nodes_off, h.t9_nodes_len as usize * T9_NODE_SIZE, 4)
+                + advise(h.t9_idx_off, h.t9_idx_len as usize * 4, 4)
+                + advise(h.postings_off, h.postings_len as usize * POSTING_SIZE, 4)
+                + advise(h.strings_off, h.strings_len as usize, 4);
+            if self.has_lm_ids() {
+                bytes += advise(h.lm_ids_off, h.postings_len as usize * 4, 2);
+            }
+            return bytes;
+        }
+        0
+    }
+
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, DictError> {
         let file = File::open(path)?;
         // SAFETY: `.ndict` files are immutable compiled artifacts opened read-only.
@@ -576,6 +604,21 @@ mod tests {
     use crate::compiler::{compile_entries_to_bytes, compile_entries_to_bytes_with_lm, DictEntryInput};
     use crate::format::FLAG_HAS_LM_IDS;
     use nona_pinyin::syllable::encode_pinyin_sequence;
+
+    #[test]
+    fn warm_hot_pages_only_advises_unix_mmaps() {
+        let data = compile_entries_to_bytes(&[DictEntryInput {
+            word: "你好".into(),
+            syllables: encode_pinyin_sequence("ni'hao").unwrap(),
+            log10_prob: -0.5,
+        }]).unwrap();
+        let file = std::env::temp_dir().join(format!("warm-{}.ndict", std::process::id()));
+        std::fs::write(&file, &data).unwrap();
+        let bytes = NdictView::from_file(&file).unwrap().warm_hot_pages();
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(bytes > 0, cfg!(unix));
+        assert_eq!(NdictView::from_bytes(data).unwrap().warm_hot_pages(), 0);
+    }
 
     #[test]
     fn test_ndict_header_and_integrity_rejects_malformed_inputs() {

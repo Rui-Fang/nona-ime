@@ -4,7 +4,12 @@
  */
 package online.rayf.nonaime.ui.main
 
+import android.os.Build
 import android.os.Bundle
+import android.text.format.Formatter
+import online.rayf.nonaime.BuildConfig
+import online.rayf.nonaime.data.LocalDiagLogger
+import org.json.JSONObject
 import android.os.Debug
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
@@ -28,6 +33,47 @@ import timber.log.Timber
 import java.io.File
 
 class DeveloperFragment : SettingsScreenFragment() {
+
+    private var logSize: String? = null
+    private val exportLogs = registerForActivityResult(CreateDocument("application/zip")) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val ctx = requireContext()
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val meta = JSONObject()
+                        .put("versionName", BuildConfig.VERSION_NAME)
+                        .put("versionCode", BuildConfig.VERSION_CODE)
+                        .put("sdkInt", Build.VERSION.SDK_INT)
+                        .put("abi", Build.SUPPORTED_ABIS.firstOrNull())
+                        .put("inputMode", NonaEngineManager.currentInputMode.name)
+                        .put("fuzzyBits", NonaEngineManager.currentFuzzyBits)
+                        .put("neuralEnabled", NonaPrefs.getInstance().engine.enableNeuralRescore.getValue())
+                    checkNotNull(ctx.contentResolver.openOutputStream(uri)).use {
+                        LocalDiagLogger.exportZip(it, meta.toString())
+                    }
+                }
+                ctx.toast(R.string.done)
+                refreshLogSize()
+            } catch (e: Exception) {
+                ctx.toast(e)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshLogSize()
+    }
+
+    private fun refreshLogSize() {
+        if (view == null) return
+        viewLifecycleOwner.lifecycleScope.launch {
+            val bytes = withContext(Dispatchers.IO) { LocalDiagLogger.stats().totalBytes }
+            logSize = Formatter.formatFileSize(requireContext(), bytes)
+            refreshScreen()
+        }
+    }
 
     private var hprofFilePath: String? = null
     private lateinit var launcher: ActivityResultLauncher<String>
@@ -121,6 +167,27 @@ class DeveloperFragment : SettingsScreenFragment() {
                     ctx.toast(e)
                 }
             }
+        }
+
+        section(R.string.diag_section)
+        val internal = NonaPrefs.getInstance().internal
+        switch(R.string.diag_perf, internal.diagPerfLog, R.string.diag_perf_summary)
+        switch(R.string.diag_replay, internal.diagInputReplay, R.string.diag_replay_summary)
+        action(R.string.diag_export, summaryText = logSize) {
+            exportLogs.launch("nona-diag-${System.currentTimeMillis()}.zip")
+        }
+        action(R.string.diag_clear) {
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle(R.string.diag_clear)
+                .setMessage(R.string.diag_clear_confirm)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    lifecycleScope.launch {
+                        val cleared = withContext(Dispatchers.IO) { LocalDiagLogger.clearAll() }
+                        ctx.toast(if (cleared) R.string.done else R.string.diag_clear_error)
+                        refreshLogSize()
+                    }
+                }.show()
         }
     }
 

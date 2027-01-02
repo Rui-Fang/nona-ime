@@ -448,4 +448,13 @@
     <string name="external_dict_import_failed">Failed to compile dictionary</string>
     <string name="external_dict_meta_fmt">%1$d entries · %2$s</string>
     <string name="external_dict_import_confirm_fmt">Import and compile external dictionary \"%1$s\"?</string>
+    <string name="diag_section">Diagnostic &amp; Performance</string>
+    <string name="diag_perf">Performance &amp; latency trace</string>
+    <string name="diag_perf_summary">Records local timings and counts without typed text.</string>
+    <string name="diag_replay">Local typing &amp; candidate replay log (debug)</string>
+    <string name="diag_replay_summary">Saves keys, candidates and committed text on this device. Excludes sensitive fields. Exported ZIPs include this text even after logging is switched off.</string>
+    <string name="diag_export">Export diagnostic logs (.zip)</string>
+    <string name="diag_clear">Clear diagnostic logs</string>
+    <string name="diag_clear_confirm">Delete all local performance and typing logs? Previously exported files will remain.</string>
+    <string name="diag_clear_error">Could not clear diagnostic logs.</string>
 </resources>

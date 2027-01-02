@@ -16,8 +16,8 @@ import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
 import androidx.core.view.ViewCompat
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import online.rayf.nonaime.data.LocalDiagLogger
+import online.rayf.nonaime.data.elapsedMs
 import online.rayf.nonaime.data.InputFeedbacks
 import online.rayf.nonaime.data.clipboard.ClipboardManager
 import online.rayf.nonaime.data.prefs.NonaPrefs
@@ -31,6 +31,7 @@ import online.rayf.nonaime.input.voice.LocalVoiceEngine
 
 class NonaInputMethodService : LifecycleInputMethodService() {
 
+    private var lastFinishMs = 0L
     private var inputView: InputView? = null
     private var navBarManager = NavigationBarManager()
     private val cursorTracker = CursorTracker()
@@ -135,8 +136,6 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     override fun onCreate() {
         super.onCreate()
         lastConfig = Configuration(resources.configuration)
-        InputFeedbacks.syncSystemPrefs()
-        NonaEngineManager.ensureInitialized(applicationContext)
         ThemeManager.addOnChangedListener(onThemeChangeListener)
         ClipboardManager.addOnUpdateListener(onClipboardChangeListener)
         val prefs = NonaPrefs.getInstance()
@@ -157,7 +156,7 @@ class NonaInputMethodService : LifecycleInputMethodService() {
         prefs.symbols.unregisterOnChangeListener(categoryPrefListener)
         prefs.advanced.unregisterOnChangeListener(categoryPrefListener)
         inputView?.onFinishInput()
-        NonaEngineManager.flushUserStore()
+        NonaEngineManager.flushUserStore("destroy")
         LocalVoiceEngine.unloadIfIdle("service_destroy")
         super.onDestroy()
     }
@@ -167,7 +166,6 @@ class NonaInputMethodService : LifecycleInputMethodService() {
 
     override fun onCreateInputView(): View {
         this.inputView?.onFinishInput()
-        NonaEngineManager.ensureInitialized(applicationContext)
         val view = InputView(this, this, lifecycleScope)
         inputView = view
         updateNavigationBar(ThemeManager.activeTheme)
@@ -188,9 +186,13 @@ class NonaInputMethodService : LifecycleInputMethodService() {
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        val start = System.nanoTime()
+        val now = SystemClock.elapsedRealtime()
+        val gap = if (lastFinishMs == 0L) 0.0 else (now - lastFinishMs) / 1000.0
+        lastFinishMs = 0L
         super.onStartInputView(info, restarting)
-        InputFeedbacks.syncSystemPrefs()
-        NonaEngineManager.ensureInitialized(applicationContext)
+        InputFeedbacks.syncSystemPrefsAsync()
+        NonaEngineManager.warmupAsync("start_input")
         manualSelecting = false
         setTextSelecting(false)
         val initStart = info?.initialSelStart?.coerceAtLeast(0) ?: 0
@@ -213,24 +215,29 @@ class NonaInputMethodService : LifecycleInputMethodService() {
 
         val isEmailOrUri = cls == InputType.TYPE_CLASS_TEXT && (
             variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+                variation == InputType.TYPE_TEXT_VARIATION_EMAIL_SUBJECT ||
                 variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
                 variation == InputType.TYPE_TEXT_VARIATION_URI
             )
 
         val noPersonalized = (imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
-        val isSensitive = isPassword || isEmailOrUri || noPersonalized
+        val isSensitive = info == null || isPassword || isEmailOrUri || noPersonalized
 
         val preferNumber = cls == InputType.TYPE_CLASS_NUMBER || cls == InputType.TYPE_CLASS_PHONE
         val preferEnglish = isPassword || isEmailOrUri
 
         val enterLabel = resolveEnterActionLabel(info)
+        val ipc = System.nanoTime()
         val surrounding = if (!isSensitive) {
             readSurroundingContextBeforeCursor()
         } else {
             ""
         }
 
+        val ipcMs = elapsedMs(ipc)
         view.onStartInput(
+            startMs = now,
+            idleGapSec = gap,
             isSensitive = isSensitive,
             isPassword = isPassword,
             preferEnglish = preferEnglish,
@@ -249,6 +256,9 @@ class NonaInputMethodService : LifecycleInputMethodService() {
             }
         }
         updateNavigationBar(ThemeManager.activeTheme)
+        LocalDiagLogger.logPerf("start_input", elapsedMs(start), "surrounding_ipc_ms" to ipcMs,
+            "idle_gap_sec" to gap, "restarting" to restarting, "mode" to NonaEngineManager.currentInputMode,
+            "fuzzy_bits" to NonaEngineManager.currentFuzzyBits)
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -346,9 +356,8 @@ class NonaInputMethodService : LifecycleInputMethodService() {
         manualSelecting = false
         setTextSelecting(false)
         inputView?.onFinishInput()
-        lifecycleScope.launch(Dispatchers.IO) {
-            NonaEngineManager.flushUserStore()
-        }
+        lastFinishMs = SystemClock.elapsedRealtime()
+        NonaEngineManager.flushUserStoreAsync("finish_input")
         super.onFinishInputView(finishingInput)
     }
 

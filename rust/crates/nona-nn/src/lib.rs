@@ -388,6 +388,17 @@ pub struct NnlmView {
 const MAX_ROPE_POS: usize = 256;
 
 impl NnlmView {
+    pub fn warm_hot_pages(&self) -> usize {
+        #[cfg(unix)]
+        if let Backing::Mmap(mmap) = &self.backing {
+            let len = mmap.len().min(16 * 1024 * 1024);
+            if mmap.advise_range(memmap2::Advice::WillNeed, 0, len).is_ok() {
+                return len;
+            }
+        }
+        0
+    }
+
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, NnError> {
         let file = File::open(path)?;
         // SAFETY: `.nnlm` files are immutable read-only compiled neural models.

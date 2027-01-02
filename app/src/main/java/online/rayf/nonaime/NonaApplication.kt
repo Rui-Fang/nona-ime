@@ -12,6 +12,13 @@ import androidx.core.content.edit
 import com.google.android.material.color.DynamicColors
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import online.rayf.nonaime.data.InputFeedbacks
+import online.rayf.nonaime.data.LocalDiagLogger
+import online.rayf.nonaime.data.elapsedMs
+import online.rayf.nonaime.input.candidates.OfflineEmojiCatalog
+import online.rayf.nonaime.input.keyboard.TouchDriftStore
 import kotlinx.coroutines.plus
 import online.rayf.nonaime.data.clipboard.ClipboardManager
 import online.rayf.nonaime.data.clipboard.CommonPhraseManager
@@ -36,7 +43,7 @@ class NonaApplication : Application() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != Intent.ACTION_SHUTDOWN) return
             Timber.d("Device shutting down, flushing Nona user store...")
-            NonaEngineManager.flushUserStore()
+            NonaEngineManager.flushUserStore("shutdown")
         }
     }
 
@@ -61,6 +68,7 @@ class NonaApplication : Application() {
         }
 
     override fun onCreate() {
+        val start = System.nanoTime()
         super.onCreate()
         DynamicColors.applyToActivitiesIfAvailable(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !userManager.isUserUnlocked) {
@@ -98,15 +106,27 @@ class NonaApplication : Application() {
         NonaPrefs.getInstance().internal.pid.apply {
             val currentPid = Process.myPid()
             lastPid = getValue()
-            sharedPrefs.edit(commit = true) { putInt(key, currentPid) }
+            sharedPrefs.edit { putInt(key, currentPid) }
+        }
+        LocalDiagLogger.init(applicationContext)
+        coroutineScope.launch(Dispatchers.IO) {
+            NonaEngineManager.ensureInitialized(applicationContext)
+        }
+        coroutineScope.launch(Dispatchers.IO) {
+            if (!isDirectBootMode) TouchDriftStore.ensureLoadedAsync(applicationContext)
+            InputFeedbacks.warmupAsync()
+            OfflineEmojiCatalog.warmup()
         }
         ClipboardManager.init(ctx)
         CommonPhraseManager.init(ctx)
         ThemeManager.init(resources.configuration)
         registerReceiver(shutdownReceiver, IntentFilter(Intent.ACTION_SHUTDOWN))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !isDirectBootMode) {
-            NonaPrefs.getInstance().syncToDeviceProtectedStorage(ctx)
+            coroutineScope.launch(Dispatchers.IO) {
+                NonaPrefs.getInstance().syncToDeviceProtectedStorage(ctx)
+            }
         }
+        LocalDiagLogger.logPerf("app_create", elapsedMs(start))
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -117,12 +137,14 @@ class NonaApplication : Application() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        LocalDiagLogger.logPerf("trim_memory", -1.0, "level" to level)
         if (level >= TRIM_MEMORY_UI_HIDDEN ||
             level == TRIM_MEMORY_RUNNING_LOW ||
             level == TRIM_MEMORY_RUNNING_CRITICAL
         ) {
             LocalVoiceEngine.unloadIfIdle("onTrimMemory($level)")
-            NonaEngineManager.flushUserStore()
+            NonaEngineManager.markWarmupNeeded()
+            NonaEngineManager.flushUserStoreAsync("trim_memory")
         } else if (level == TRIM_MEMORY_RUNNING_MODERATE) {
             LocalVoiceEngine.unloadOfflineIfIdle("onTrimMemory_moderate")
         }

@@ -32,6 +32,12 @@ object TouchDriftStore {
     private fun biasFile(context: Context): File =
         File(File(context.applicationContext.filesDir, "nona_user"), FILE_NAME)
 
+    fun ensureLoadedAsync(context: Context) {
+        if (loadedUnlocked) return
+        val app = context.applicationContext
+        ioExecutor.execute { ensureLoaded(app) }
+    }
+
     fun ensureLoaded(context: Context) {
         if (loadedUnlocked || !UserManagerCompat.isUserUnlocked(context)) return
         synchronized(ioLock) {

@@ -2,7 +2,12 @@ package online.rayf.nonaime.engine
 
 import android.content.Context
 import android.content.res.AssetFileDescriptor
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.os.SystemClock
+import online.rayf.nonaime.data.LocalDiagLogger
+import online.rayf.nonaime.data.elapsedMs
 import androidx.core.os.UserManagerCompat
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -29,9 +34,10 @@ object NonaEngineManager {
 
     private val handleRwLock = ReentrantReadWriteLock()
     private val lock = Any()
+    private var pendingContext = ""
     private var handle: Long = 0L
     private var initializedUnlocked: Boolean = false
-    private var appFilesDir: File? = null
+    @Volatile private var appFilesDir: File? = null
     private val snapshotBuf: ByteBuffer =
         ByteBuffer.allocateDirect(SNAPSHOT_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN)
     private val utf8Scratch = ByteArray(4096)
@@ -72,81 +78,122 @@ object NonaEngineManager {
         }
     }
 
+    private val ioExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            task.run()
+        }, "nona-engine-io").apply { isDaemon = true }
+    }
+    private val warmupGate = Any()
+    @Volatile private var lastWarmupUptimeMs = 0L
+    @Volatile private var warmupNeeded = true
+    @Volatile private var warmupInFlight = false
+
+    fun markWarmupNeeded() { warmupNeeded = true }
+
+    fun lastWarmupAgeMs(): Long {
+        val last = lastWarmupUptimeMs
+        return if (last == 0L) -1L else SystemClock.elapsedRealtime() - last
+    }
+
+    fun isWarmupInFlight() = warmupInFlight
+
+    fun warmupAsync(reason: String, force: Boolean = false) {
+        if (!isReady) return
+        synchronized(warmupGate) {
+            if (warmupInFlight || (!force && !warmupNeeded && lastWarmupAgeMs() < 45_000L)) return
+            warmupNeeded = false
+            warmupInFlight = true
+        }
+        ioExecutor.execute {
+            try {
+                val start = System.nanoTime()
+                val bytes = handleRwLock.read {
+                    if (handle == 0L) return@execute
+                    NonaEngineBridge.nativeWarmupPages(handle)
+                }
+                lastWarmupUptimeMs = SystemClock.elapsedRealtime()
+                LocalDiagLogger.logPerf("warmup_mmap", elapsedMs(start), "reason" to reason,
+                    "advised_mb" to bytes / 1048576.0)
+            } finally {
+                warmupInFlight = false
+            }
+        }
+    }
+
+    // Activity startup may race the application's background initialization.
+    // UI callers get current readiness without waiting for the lifecycle monitor.
     fun ensureInitialized(context: Context): Boolean {
+        if (Looper.myLooper() != Looper.getMainLooper()) return initialize(context)
+        if (isReady) return true
+        val app = context.applicationContext
+        ioExecutor.execute { initialize(app) }
+        return false
+    }
+
+    // Serialize lifecycle changes separately. Only publishing a fully constructed handle
+    // needs the write lock shared with the keyboard.
+    @Synchronized
+    private fun initialize(context: Context): Boolean {
+        val start = System.nanoTime()
         val unlocked = UserManagerCompat.isUserUnlocked(context)
-        val fastReady = handleRwLock.read {
-            handle != 0L && (initializedUnlocked || !unlocked)
+        if (isReady && (initializedUnlocked || !unlocked)) return true
+        if (isReady) shutdown(flush = false)
+        NonaEngineBridge.ensureLoaded()
+        val userDirPath = if (unlocked) {
+            val filesDir = context.filesDir
+            appFilesDir = filesDir
+            File(filesDir, "nona_user").apply { mkdirs() }.absolutePath
+        } else {
+            ""
         }
-        if (fastReady) return true
 
-        val mountInfo: Triple<Long, Array<String>, Array<String>>? = handleRwLock.write {
-            synchronized(lock) {
-                if (handle != 0L) {
-                    if (initializedUnlocked || !unlocked) {
-                        return true
-                    }
-                    // Transitioned from Direct Boot (in-memory) to unlocked credential-encrypted storage:
-                    // drop temporary in-memory handle without compacting and reinitialize with real disk store.
-                    NonaEngineBridge.nativeDestroy(handle, false)
-                    handle = 0L
-                    initializedUnlocked = false
-                }
-                NonaEngineBridge.ensureLoaded()
-                val t0 = System.nanoTime()
-                val userDirPath = if (unlocked) {
-                    val filesDir = context.filesDir
-                    appFilesDir = filesDir
-                    File(filesDir, "nona_user").apply { mkdirs() }.absolutePath
-                } else {
-                    ""
-                }
+        val bd = openDetachedAssetFd(context, "nona/base.ndict")
+        val lm = openDetachedAssetFd(context, "nona/base.nlm")
+        val occ = openDetachedAssetFd(context, "nona/opencc.ntab")
+        val cz = openDetachedAssetFd(context, "nona/chaizi.ntab")
+        val st = openDetachedAssetFd(context, "nona/stroke.ntab")
+        val en = openDetachedAssetFd(context, "nona/en_words.ntab")
+        val tw = openDetachedAssetFd(context, "nona/tw_extra.ndict")
+        val hk = openDetachedAssetFd(context, "nona/hk_extra.ndict")
+        val nn = openDetachedAssetFd(context, "nona/base.nnlm")
 
-                val bd = openDetachedAssetFd(context, "nona/base.ndict")
-                val lm = openDetachedAssetFd(context, "nona/base.nlm")
-                val occ = openDetachedAssetFd(context, "nona/opencc.ntab")
-                val cz = openDetachedAssetFd(context, "nona/chaizi.ntab")
-                val st = openDetachedAssetFd(context, "nona/stroke.ntab")
-                val en = openDetachedAssetFd(context, "nona/en_words.ntab")
-                val tw = openDetachedAssetFd(context, "nona/tw_extra.ndict")
-                val hk = openDetachedAssetFd(context, "nona/hk_extra.ndict")
-                val nn = openDetachedAssetFd(context, "nona/base.nnlm")
-
-                handle = NonaEngineBridge.nativeCreateFromAssetFds(
-                    bd.fd, bd.offset, bd.length,
-                    lm.fd, lm.offset, lm.length,
-                    occ.fd, occ.offset, occ.length,
-                    cz.fd, cz.offset, cz.length,
-                    st.fd, st.offset, st.length,
-                    en.fd, en.offset, en.length,
-                    tw.fd, tw.offset, tw.length,
-                    hk.fd, hk.offset, hk.length,
-                    nn.fd, nn.offset, nn.length,
-                    userDirPath
-                )
-                if (handle == 0L) {
-                    Timber.e("Failed to initialize Nona Rust engine from APK asset FDs")
-                    return false
-                }
-                initializedUnlocked = unlocked
-                applyCurrentConfigLocked()
-                val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
-                Timber.i(
-                    "Nona Rust engine initialized via zero-copy APK mmap in %.2f ms (unlocked=%s, nnlm asset=%s)",
-                    elapsedMs,
-                    unlocked,
-                    nn.fd >= 0
-                )
-                collectEnabledExternalDictsLocked(context)
+        val created = NonaEngineBridge.nativeCreateFromAssetFds(
+            bd.fd, bd.offset, bd.length,
+            lm.fd, lm.offset, lm.length,
+            occ.fd, occ.offset, occ.length,
+            cz.fd, cz.offset, cz.length,
+            st.fd, st.offset, st.length,
+            en.fd, en.offset, en.length,
+            tw.fd, tw.offset, tw.length,
+            hk.fd, hk.offset, hk.length,
+            nn.fd, nn.offset, nn.length,
+            userDirPath
+        )
+        if (created == 0L) {
+            Timber.e("Failed to initialize Nona Rust engine from APK asset FDs")
+            return false
+        }
+        val mounted = if (unlocked) {
+            val dir = dictsDir(context)
+            val enabled = listExternalDictsLocked(context).filter { it.enabled && File(dir, it.fileName).exists() }
+            if (enabled.isEmpty()) 0 else NonaEngineBridge.nativeMountExtraDicts(
+                created, enabled.map { it.id }.toTypedArray(),
+                enabled.map { File(dir, it.fileName).absolutePath }.toTypedArray()
+            )
+        } else 0
+        handleRwLock.write {
+            handle = created
+            initializedUnlocked = unlocked
+            applyCurrentConfigLocked()
+            if (pendingContext.isNotEmpty()) {
+                NonaEngineBridge.nativeSetSurroundingContext(handle, pendingContext)
+                pendingContext = ""
             }
         }
-        mountInfo?.let { (h, ids, paths) ->
-            handleRwLock.read {
-                if (handle == h && h != 0L) {
-                    val mounted = NonaEngineBridge.nativeMountExtraDicts(h, ids, paths)
-                    Timber.i("Mounted %d external .ndict slices", mounted)
-                }
-            }
-        }
+        warmupAsync("init", force = true)
+        LocalDiagLogger.logPerf("engine_init", elapsedMs(start), "unlocked" to unlocked,
+            "nnlm" to (nn.fd >= 0), "extra_dicts" to mounted)
         return true
     }
 
@@ -209,15 +256,20 @@ object NonaEngineManager {
     }
 
     // Inference stages scores only. The UI decides when it is safe to change slot indices.
-    fun submitNeuralRescore(expectedRevision: Long, onReady: () -> Unit) {
+    fun submitNeuralRescore(expectedRevision: Long, inputLen: Int, onReady: () -> Unit) {
         latestRescoreRev = expectedRevision
+        val mode = currentInputMode
         rescoreExecutor.execute {
-            if (expectedRevision != latestRescoreRev) return@execute
-            val ready = handleRwLock.read {
+            val start = System.nanoTime()
+            val ready = expectedRevision == latestRescoreRev && handleRwLock.read {
                 handle != 0L && currentEnableNeuralRescore &&
                     NonaEngineBridge.nativeRescoreAsync(handle, expectedRevision) != 0
             }
-            if (ready && expectedRevision == latestRescoreRev) onReady()
+            val ms = elapsedMs(start)
+            val stale = expectedRevision != latestRescoreRev
+            LocalDiagLogger.logPerf("neural_rescore", ms, "input_len" to inputLen, "mode" to mode,
+                "jni_ms" to ms, "ready" to ready, "stale" to stale)
+            if (ready && !stale) onReady()
         }
     }
 
@@ -271,8 +323,8 @@ object NonaEngineManager {
     fun setSurroundingContext(textBefore: String) {
         handleRwLock.read {
             synchronized(lock) {
-                if (handle == 0L) return
-                NonaEngineBridge.nativeSetSurroundingContext(handle, textBefore)
+                if (handle == 0L) pendingContext = textBefore
+                else NonaEngineBridge.nativeSetSurroundingContext(handle, textBefore)
             }
         }
     }
@@ -299,15 +351,26 @@ object NonaEngineManager {
         }
     }
 
-    fun flushUserStore() {
-        handleRwLock.read {
-            synchronized(lock) {
-                if (handle == 0L) return
-                NonaEngineBridge.nativeFlushUserStore(handle)
-            }
-        }
+    fun flushUserStoreAsync(reason: String) {
+        ioExecutor.execute { flushUserStore(reason, async = true) }
     }
 
+    // Existing backup UI asks for an early flush before opening the document picker.
+    fun flushUserStore() {
+        if (Looper.myLooper() == Looper.getMainLooper()) flushUserStoreAsync("backup")
+        else flushUserStore("backup")
+    }
+
+    fun flushUserStore(reason: String, async: Boolean = false) {
+        val start = System.nanoTime()
+        handleRwLock.read {
+            if (handle == 0L) return
+            NonaEngineBridge.nativeFlushUserStore(handle)
+        }
+        LocalDiagLogger.logPerf("flush_user_store", elapsedMs(start), "reason" to reason, "async" to async)
+    }
+
+    @Synchronized
     fun shutdown(flush: Boolean = true) {
         handleRwLock.write {
             synchronized(lock) {
@@ -329,9 +392,7 @@ object NonaEngineManager {
     /** Run an export block while holding engine lock after flushing WAL to snapshot. */
     fun <T> withFlushedUserStore(block: () -> T): T = handleRwLock.read {
         synchronized(lock) {
-            if (handle != 0L) {
-                NonaEngineBridge.nativeFlushUserStore(handle)
-            }
+            flushUserStore("backup")
             block()
         }
     }

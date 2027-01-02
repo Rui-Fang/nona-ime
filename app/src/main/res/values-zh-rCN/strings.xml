@@ -448,4 +448,13 @@
     <string name="external_dict_import_failed">词库编译失败，请检查文件格式</string>
     <string name="external_dict_meta_fmt">%1$d 词条 · %2$s</string>
     <string name="external_dict_import_confirm_fmt">确定导入并编译外挂词库「%1$s」吗？</string>
+    <string name="diag_section">性能与输入诊断</string>
+    <string name="diag_perf">性能与延迟记录</string>
+    <string name="diag_perf_summary">仅在本机记录耗时和计数，不含输入文字。</string>
+    <string name="diag_replay">本地输入与候选回放日志（调试）</string>
+    <string name="diag_replay_summary">在本机记录按键、候选和上屏文字，跳过敏感输入框。关闭后，导出的 ZIP 仍会包含已记录的文字。</string>
+    <string name="diag_export">导出诊断日志 (.zip)</string>
+    <string name="diag_clear">清除诊断日志</string>
+    <string name="diag_clear_confirm">确定删除本机全部性能与输入日志吗？已导出的文件将保留。</string>
+    <string name="diag_clear_error">无法清除诊断日志。</string>
 </resources>

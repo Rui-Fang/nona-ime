@@ -5,6 +5,7 @@
 package online.rayf.nonaime.data
 
 import android.media.AudioManager
+import java.util.concurrent.Executors
 import android.os.Build
 import android.os.VibrationEffect
 import android.provider.Settings
@@ -26,8 +27,23 @@ object InputFeedbacks {
         Disabled(R.string.disabled)
     }
 
-    private var systemSoundEffects = false
-    private var systemHapticFeedback = false
+    private val executor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "nona-feedback-io").apply { isDaemon = true }
+    }
+
+    fun syncSystemPrefsAsync() = executor.execute { syncSystemPrefs() }
+
+    fun warmupAsync() = executor.execute {
+        runCatching {
+            vibrator
+            hasAmplitudeControl
+            audioManager
+        }
+        syncSystemPrefs()
+    }
+
+    @Volatile private var systemSoundEffects = false
+    @Volatile private var systemHapticFeedback = false
 
     fun syncSystemPrefs() {
         systemSoundEffects = runCatching {

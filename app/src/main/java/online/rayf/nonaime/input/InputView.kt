@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
 import android.os.Build
+import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -25,6 +26,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import online.rayf.nonaime.R
+import online.rayf.nonaime.data.LocalDiagLogger
+import online.rayf.nonaime.data.elapsedMs
 import online.rayf.nonaime.data.InputFeedbacks
 import online.rayf.nonaime.data.RecentlyUsed
 import online.rayf.nonaime.data.clipboard.ClipboardManager
@@ -96,6 +99,19 @@ class InputView(
     private var lastSnapshot: EngineSnapshot = EngineSnapshot.EMPTY
     private var sensitiveField: Boolean = false
     private var passwordField: Boolean = false
+    private var inputStartMs = 0L
+    private var initialGapSec = 0.0
+    private var lastKeyMs = 0L
+    private var keyIndex = 0
+    private var inputLength = 0
+    private var replayRaw = ""
+    private var undoEligible = false
+    private var lastCommit: Pair<String, String>? = null
+    private var replayBlocked = true
+    private val sensitive get() = replayBlocked || sensitiveField || passwordField
+    private var panelWarmupScheduled = false
+    private var earlyKeys: MutableList<() -> Unit>? = null
+
     private var lastShiftTapTimeMs: Long = 0L
     private var lastQuickSettingsToggleMs: Long = 0L
     private var lastEditorPackage: String? = null
@@ -476,6 +492,8 @@ class InputView(
     }
 
     fun onStartInput(
+        startMs: Long,
+        idleGapSec: Double,
         isSensitive: Boolean,
         isPassword: Boolean,
         preferEnglish: Boolean,
@@ -494,6 +512,12 @@ class InputView(
         lastEditorPackage = editorPackage
         lastEditorFieldId = editorFieldId
 
+        inputStartMs = startMs
+        initialGapSec = idleGapSec
+        lastKeyMs = 0L
+        replayBlocked = false
+        replayRaw = ""
+        clearUndoTrace()
         sensitiveField = isSensitive
         passwordField = isPassword
         clearEnglishTransientStates()
@@ -505,7 +529,7 @@ class InputView(
         confirmPendingCommitLearning()
         surroundingContextDirty = true
         localTail = ""
-        TouchDriftStore.ensureLoaded(context)
+        TouchDriftStore.ensureLoadedAsync(context)
         keyboardView.touchLearningEnabled = !isSensitive && !isPassword
         keyboardView.suppressKeyPopupPreview = isPassword
         keyboardView.discardTouchSupervisionSession()
@@ -568,6 +592,30 @@ class InputView(
         if (!preserveQuickSettings) {
             ViewCompat.requestApplyInsets(this)
         }
+        // On a process cold start, preserve key order without waiting on native creation.
+        earlyKeys = null
+        if (!NonaEngineManager.isReady) {
+            val pending = mutableListOf<() -> Unit>()
+            earlyKeys = pending
+            scope.launch {
+                val ready = withContext(Dispatchers.IO) {
+                    NonaEngineManager.ensureInitialized(context.applicationContext)
+                }
+                if (earlyKeys !== pending) return@launch
+                earlyKeys = null
+                if (ready) pending.forEach { it() }
+            }
+        }
+        if (expandedPanel == null && !panelWarmupScheduled) {
+            panelWarmupScheduled = true
+            postOnAnimation {
+                Looper.myQueue().addIdleHandler {
+                    panelWarmupScheduled = false
+                    if (isAttachedToWindow && expandedPanel == null) ensureExpandedPanel()
+                    false
+                }
+            }
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -582,6 +630,10 @@ class InputView(
     }
 
     fun onFinishInput() {
+        earlyKeys = null
+        replayBlocked = true
+        replayRaw = ""
+        clearUndoTrace()
         clearEnglishTransientStates()
         exitEmojiSearchMode(resetEngine = false)
         topBar.clearGlideDeletePreview()
@@ -604,6 +656,7 @@ class InputView(
     }
 
     private fun confirmPendingCommitLearning() {
+        clearUndoTrace()
         if (hasPendingCommitLearning) {
             hasPendingCommitLearning = false
             NonaEngineManager.resolvePendingLearning(confirm = true)
@@ -612,6 +665,7 @@ class InputView(
     }
 
     private fun cancelPendingCommitLearning() {
+        clearUndoTrace()
         if (hasPendingCommitLearning) {
             hasPendingCommitLearning = false
             NonaEngineManager.resolvePendingLearning(confirm = false)
@@ -645,6 +699,7 @@ class InputView(
             return
         }
         if (fromOwnCommit) return
+        clearUndoTrace()
         clearEnglishTransientStates()
         surroundingContextDirty = true
         if (lastSnapshot.composing || lastSnapshot.candidates.isNotEmpty()) {
@@ -824,7 +879,55 @@ class InputView(
         textEditPanel?.setSelecting(selecting)
     }
 
+    private fun ensureExpandedPanel() = expandedPanel ?: ExpandedCandidatePanelView(context).also { ep ->
+        ep.applyTheme(theme, resolveTypeface())
+        ep.setEnterLabel(keyboardView.enterLabel)
+        ep.listener = object : ExpandedCandidatePanelView.Listener {
+            override fun onCandidateClick(engineIndex: Int, candidate: EngineCandidate) {
+                handleSelectCandidate(engineIndex, candidate = candidate)
+            }
+            override fun onCandidateLongPress(engineIndex: Int, candidate: EngineCandidate) {
+                handleForgetCandidate(engineIndex, candidate)
+            }
+            override fun onT9SyllableClick(option: T9SyllableOption) {
+                renderSnapshot(
+                    NonaEngineManager.lockT9Syllable(
+                        lastSnapshot.revision,
+                        option,
+                        maxCands = NonaEngineManager.UNLIMITED_CANDS
+                    ),
+                    fullLoaded = true
+                )
+            }
+            override fun onUnlockLastSyllable() {
+                renderSnapshot(
+                    NonaEngineManager.unlockLastT9Syllable(maxCands = NonaEngineManager.UNLIMITED_CANDS),
+                    fullLoaded = true
+                )
+            }
+            override fun onBackspace() {
+                keyboardView.listener?.onBackspace()
+            }
+            override fun onEnter() {
+                keyboardView.listener?.onEnter()
+            }
+            override fun onClose() {
+                showPanel(ActivePanel.KEYBOARD)
+            }
+        }
+        expandedPanel = ep
+    }
+
     private fun showPanel(panel: ActivePanel, title: String? = null) {
+        val start = System.nanoTime()
+        val cold = when (panel) {
+            ActivePanel.EXPANDED_CANDIDATES -> expandedPanel == null
+            ActivePanel.QUICK_SETTINGS -> quickSettingsPanel == null
+            ActivePanel.CLIPBOARD -> clipboardPanel == null
+            ActivePanel.SYMBOLS -> symbolPanel == null
+            ActivePanel.TEXT_EDIT -> textEditPanel == null
+            else -> false
+        }
         if (voiceActive && panel != ActivePanel.KEYBOARD) {
             cancelVoiceIfRunning()
         }
@@ -863,44 +966,7 @@ class InputView(
                 )
             }
             ActivePanel.EXPANDED_CANDIDATES -> {
-                val p = expandedPanel ?: ExpandedCandidatePanelView(context).also { ep ->
-                    ep.applyTheme(theme, resolveTypeface())
-                    ep.setEnterLabel(keyboardView.enterLabel)
-                    ep.listener = object : ExpandedCandidatePanelView.Listener {
-                        override fun onCandidateClick(engineIndex: Int, candidate: EngineCandidate) {
-                            handleSelectCandidate(engineIndex, candidate = candidate)
-                        }
-                        override fun onCandidateLongPress(engineIndex: Int, candidate: EngineCandidate) {
-                            handleForgetCandidate(engineIndex, candidate)
-                        }
-                        override fun onT9SyllableClick(option: T9SyllableOption) {
-                            renderSnapshot(
-                                NonaEngineManager.lockT9Syllable(
-                                    lastSnapshot.revision,
-                                    option,
-                                    maxCands = NonaEngineManager.UNLIMITED_CANDS
-                                ),
-                                fullLoaded = true
-                            )
-                        }
-                        override fun onUnlockLastSyllable() {
-                            renderSnapshot(
-                                NonaEngineManager.unlockLastT9Syllable(maxCands = NonaEngineManager.UNLIMITED_CANDS),
-                                fullLoaded = true
-                            )
-                        }
-                        override fun onBackspace() {
-                            keyboardView.listener?.onBackspace()
-                        }
-                        override fun onEnter() {
-                            keyboardView.listener?.onEnter()
-                        }
-                        override fun onClose() {
-                            showPanel(ActivePanel.KEYBOARD)
-                        }
-                    }
-                    expandedPanel = ep
-                }
+                val p = ensureExpandedPanel()
                 p.resetFilters()
                 val offset = topBar.candidateStrip.visibleFullyFitCount()
                 val snap = NonaEngineManager.refreshSnapshot(maxCands = NonaEngineManager.UNLIMITED_CANDS)
@@ -1035,6 +1101,7 @@ class InputView(
                 bodySlot.addView(keyboardView, lp)
             }
         }
+        LocalDiagLogger.logPerf("panel_open", elapsedMs(start), "panel" to panel, "cold_create" to cold)
     }
 
     private fun cancelPendingNeuralRescore() {
@@ -1051,17 +1118,26 @@ class InputView(
             pendingRescoreRunnable = null
             if (lastSnapshot.revision != targetRev || !lastSnapshot.composing || voiceActive) return@Runnable
             rescoreRequestedRevision = targetRev
-            NonaEngineManager.submitNeuralRescore(targetRev) {
+            NonaEngineManager.submitNeuralRescore(targetRev, inputLength) {
                 post {
                     if (lastSnapshot.revision != targetRev || !lastSnapshot.composing ||
-                        voiceActive || emojiSearchActive || candidateMenuOpen || topBar.candidateStrip.isInteracting()
+                        voiceActive || emojiSearchActive || candidateMenuOpen
                     ) return@post
                     val expanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
-                    if (expanded && expandedPanel?.isInteracting() == true) return@post
+                    if (topBar.candidateStrip.isInteracting() || (expanded && expandedPanel?.isInteracting() == true)) {
+                        LocalDiagLogger.logPerf("neural_apply", 0.0, "deferred_by_touch" to true,
+                            "jni_ms" to 0.0, "render_ms" to 0.0, "total_ms" to 0.0)
+                        return@post
+                    }
                     val full = expanded || fullCandidatesLoadedRevision == targetRev
                     val limit = if (full) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
+                    val start = System.nanoTime()
                     val updated = NonaEngineManager.applyNeuralRescore(targetRev, limit) ?: return@post
+                    val render = System.nanoTime()
                     renderSnapshot(updated, fullLoaded = full, fromNeuralRescore = true)
+                    val total = elapsedMs(start)
+                    LocalDiagLogger.logPerf("neural_apply", total, "deferred_by_touch" to false,
+                        "jni_ms" to (render - start) / 1e6, "render_ms" to elapsedMs(render), "total_ms" to total)
                 }
             }
         }
@@ -1075,6 +1151,12 @@ class InputView(
         fromNeuralRescore: Boolean = false
     ) {
         cancelPendingNeuralRescore()
+        if (snap.commitText.isNotEmpty() && !emojiSearchActive) recordCommit(snap.commitText)
+        if (!snap.composing) {
+            keyIndex = 0
+            inputLength = 0
+            replayRaw = ""
+        }
         lastSnapshot = snap
         fullCandidatesLoadedRevision = if (fullLoaded) snap.revision else -1L
         if (emojiSearchActive) {
@@ -1162,11 +1244,88 @@ class InputView(
         popup.show()
     }
 
+    private fun clearUndoTrace() {
+        undoEligible = false
+        lastCommit = null
+    }
+
+    private fun recordCommit(text: String) {
+        undoEligible = !sensitive
+        lastCommit = null
+        if (LocalDiagLogger.canReplay(sensitive)) {
+            lastCommit = text to replayRaw
+            LocalDiagLogger.logReplay(sensitive, "commit", "committed_text" to text, "raw_input" to replayRaw)
+        }
+    }
+
+    private fun recordUndo() {
+        if (sensitive || !undoEligible) return
+        LocalDiagLogger.logPerf("undo_commit")
+        lastCommit?.let { (text, raw) ->
+            LocalDiagLogger.logReplay(sensitive, "undo_commit", "committed_text" to text, "raw_input" to raw)
+        }
+        clearUndoTrace()
+    }
+
+    private fun pushKey(start: Long, ch: Char, alts: Long = 0L, direct: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        val gap = if (lastKeyMs == 0L) initialGapSec + (now - inputStartMs) / 1000.0
+            else (now - lastKeyMs) / 1000.0
+        lastKeyMs = now
+        val idx = if (lastSnapshot.composing) keyIndex + 1 else 1
+        keyIndex = idx
+        inputLength++
+        val age = NonaEngineManager.lastWarmupAgeMs()
+        val warming = NonaEngineManager.isWarmupInFlight()
+        if (LocalDiagLogger.canReplay(sensitive)) {
+            replayRaw += ch
+            LocalDiagLogger.logReplay(sensitive, "key_push", "key" to ch, "key_idx" to idx,
+                "mode" to NonaEngineManager.currentInputMode)
+        } else replayRaw = ""
+        val jni = System.nanoTime()
+        val snap = if (direct) null else NonaEngineManager.pushChar(ch, alts)
+        val render = System.nanoTime()
+        if (snap != null) {
+            renderSnapshot(snap)
+        } else {
+            val text = ch.toString()
+            service.commitText(text)
+            recordCommit(text)
+            surroundingContextDirty = true
+            inputLength = 0
+            replayRaw = ""
+        }
+        val total = elapsedMs(start)
+        LocalDiagLogger.logPerf("key_push", total, "key_idx" to idx, "mode" to NonaEngineManager.currentInputMode,
+            "fuzzy_bits" to NonaEngineManager.currentFuzzyBits, "idle_gap_sec" to gap,
+            "since_start_input_ms" to now - inputStartMs, "since_warmup_ms" to age,
+            "warmup_in_flight" to warming, "jni_ms" to (render - jni) / 1e6,
+            "render_ms" to elapsedMs(render), "total_ms" to total,
+            "cand_count" to (snap?.candidates?.size ?: 0), "neural_eligible" to (snap?.neuralEligible == true))
+    }
+
     private fun handleSelectCandidate(
         index: Int,
         candidate: EngineCandidate? = null,
         appendEnglishSpace: Boolean = true
     ) {
+        val start = System.nanoTime()
+        val prevSnapshot = lastSnapshot
+        val length = inputLength
+        val isExpanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
+        if (LocalDiagLogger.canReplay(sensitive)) {
+            LocalDiagLogger.logReplay(sensitive, "candidate_select", "mode" to NonaEngineManager.currentInputMode,
+                "fuzzy_bits" to NonaEngineManager.currentFuzzyBits, "raw_input" to replayRaw,
+                "preedit" to currentRawQuery(prevSnapshot), "top8" to prevSnapshot.candidates.take(8).map { it.display },
+                "selected_idx" to index, "selected_text" to (candidate ?: prevSnapshot.candidates.getOrNull(index))?.display,
+                "from_expanded" to isExpanded, "used_t9_lock" to prevSnapshot.hasLocks, "surrounding_len" to localTail.length)
+        }
+        fun logSelection(jni: Long, render: Long) {
+            val total = elapsedMs(start)
+            LocalDiagLogger.logPerf("candidate_select", total, "idx" to index, "from_expanded" to isExpanded,
+                "input_len" to length, "jni_ms" to (render - jni) / 1e6, "render_ms" to elapsedMs(render),
+                "total_ms" to total)
+        }
         if (index < 0 || candidate?.source == EngineCandidate.SOURCE_SYNTHETIC_DIRECT) {
             val text = candidate?.display?.takeIf { it.isNotEmpty() } ?: return
             // Preserve any partially-selected Chinese committed_prefix before resetting engine
@@ -1179,21 +1338,24 @@ class InputView(
             topBar.clearClipboardSuggestion()
             topBar.clearUndoDeleteChip()
             service.commitText(fullCommit)
+            recordCommit(fullCommit)
             if (CandidateStripView.isEmojiCandidate(text) && !sensitiveField) {
                 recentEmojiStore?.insert(text)
             }
             surroundingContextDirty = true
-            renderSnapshot(NonaEngineManager.reset())
-            if (activePanel == ActivePanel.EXPANDED_CANDIDATES) {
-                showPanel(ActivePanel.KEYBOARD)
-            }
+            val jni = System.nanoTime()
+            val reset = NonaEngineManager.reset()
+            val render = System.nanoTime()
+            renderSnapshot(reset)
+            if (isExpanded) showPanel(ActivePanel.KEYBOARD)
+            logSelection(jni, render)
             return
         }
-        val prevSnapshot = lastSnapshot
         val wasEnglish = keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH
-        val isExpanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
         val maxC = if (isExpanded) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
+        val jni = System.nanoTime()
         val snap = NonaEngineManager.selectCandidate(index, maxCands = maxC)
+        val render = System.nanoTime()
         if (index == 0 && prevSnapshot.composing && !snap.composing && snap.commitText.isNotEmpty() &&
             !sensitiveField && !passwordField && !wasEnglish
         ) {
@@ -1218,6 +1380,7 @@ class InputView(
         if (!snap.composing && activePanel == ActivePanel.EXPANDED_CANDIDATES) {
             showPanel(ActivePanel.KEYBOARD)
         }
+        logSelection(jni, render)
     }
 
     private fun flushComposingBeforeDirectCommit(clearOnly: Boolean) {
@@ -1399,6 +1562,11 @@ class InputView(
 
         keyboardView.listener = object : KeyboardCanvasView.Listener {
             override fun onT9Digit(digit: Char, altsPacked: Long) {
+                earlyKeys?.let { pending ->
+                    pending.add { onT9Digit(digit, altsPacked) }
+                    return
+                }
+                val start = System.nanoTime()
                 if (voiceActive) finalizeVoiceImmediatelyForTyping()
                 topBar.clearUndoDeleteChip()
                 clearEnglishTransientStates()
@@ -1412,10 +1580,15 @@ class InputView(
                     refreshSurroundingContextIfNeeded()
                 }
                 rescoreCadence.onKeystroke(SystemClock.uptimeMillis())
-                renderSnapshot(NonaEngineManager.pushChar(digit, altsPacked = altsPacked))
+                pushKey(start, digit, altsPacked)
             }
 
             override fun onAlphaChar(ch: Char, altsPacked: Long) {
+                earlyKeys?.let { pending ->
+                    pending.add { onAlphaChar(ch, altsPacked) }
+                    return
+                }
+                val start = System.nanoTime()
                 if (voiceActive) finalizeVoiceImmediatelyForTyping()
                 topBar.clearUndoDeleteChip()
                 clearEnglishTransientStates()
@@ -1424,7 +1597,7 @@ class InputView(
                         emojiSearchRawEnglish += ch.lowercaseChar()
                         updateEmojiSearchResults()
                     } else {
-                        renderSnapshot(NonaEngineManager.pushChar(ch))
+                        pushKey(start, ch)
                     }
                     if (keyboardView.shiftState == KeyboardCanvasView.ShiftState.UPPER) {
                         keyboardView.setLayout(KeyboardCanvasView.LayoutKind.ENGLISH, KeyboardCanvasView.ShiftState.LOWER)
@@ -1437,10 +1610,9 @@ class InputView(
                     if (!NonaPrefs.getInstance().engine.enableEnglishCompletion.getValue() || passwordField) {
                         topBar.clearClipboardSuggestion()
                         clearStalePredictions()
-                        service.commitText(ch.toString())
-                        surroundingContextDirty = true
+                        pushKey(start, ch, direct = true)
                     } else {
-                        renderSnapshot(NonaEngineManager.pushChar(ch))
+                        pushKey(start, ch)
                     }
                     if (keyboardView.shiftState == KeyboardCanvasView.ShiftState.UPPER) {
                         keyboardView.setLayout(KeyboardCanvasView.LayoutKind.ENGLISH, KeyboardCanvasView.ShiftState.LOWER)
@@ -1451,11 +1623,15 @@ class InputView(
                         refreshSurroundingContextIfNeeded()
                     }
                     rescoreCadence.onKeystroke(SystemClock.uptimeMillis())
-                    renderSnapshot(NonaEngineManager.pushChar(ch.lowercaseChar(), altsPacked = altsPacked))
+                    pushKey(start, ch.lowercaseChar(), altsPacked)
                 }
             }
 
             override fun onDirectCommit(text: String, fromLongPressPopup: Boolean) {
+                earlyKeys?.let { pending ->
+                    pending.add { onDirectCommit(text, fromLongPressPopup) }
+                    return
+                }
                 if (voiceActive) finalizeVoiceImmediatelyForTyping()
                 if (emojiSearchActive) {
                     exitEmojiSearchMode(resetEngine = true)
@@ -1471,6 +1647,7 @@ class InputView(
                 topBar.clearClipboardSuggestion()
                 val finalText = maybeSmartPunctuation(text)
                 service.commitText(finalText)
+                recordCommit(finalText)
                 if (PairedSymbols.isPaired(finalText)) {
                     surroundingContextDirty = true
                     service.moveCursorBy(-1)
@@ -1481,66 +1658,98 @@ class InputView(
             }
 
             override fun onBackspace() {
-                keyboardView.discardTouchSupervisionSession()
-                topBar.clearUndoDeleteChip()
-                if (voiceActive) {
-                    // Tapping Backspace during hands-free inline voice cancels the unconfirmed speech draft
-                    cancelVoiceIfRunning()
+                earlyKeys?.let { pending ->
+                    pending.add { onBackspace() }
                     return
                 }
-                if (emojiSearchActive) {
-                    if (emojiSearchRawEnglish.isNotEmpty()) {
-                        emojiSearchRawEnglish = emojiSearchRawEnglish.dropLast(1)
-                        updateEmojiSearchResults()
-                    } else if (lastSnapshot.composing) {
-                        renderSnapshot(NonaEngineManager.backspace())
+                val start = System.nanoTime()
+                val length = inputLength
+                var jniMs = 0.0
+                var renderMs = 0.0
+                fun backspaceEngine(expanded: Boolean = false) {
+                    val limit = if (expanded) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
+                    val jni = System.nanoTime()
+                    val snap = NonaEngineManager.backspace(limit)
+                    jniMs = elapsedMs(jni)
+                    val unlocked = lastSnapshot.hasLocks &&
+                        snap.preeditSpans.count { it.locked } < lastSnapshot.preeditSpans.count { it.locked }
+                    if (!unlocked && lastSnapshot.strokeFilter.isEmpty()) {
+                        inputLength = (inputLength - 1).coerceAtLeast(0)
+                        replayRaw = replayRaw.dropLast(1)
+                    }
+                    val render = System.nanoTime()
+                    renderSnapshot(snap, fullLoaded = expanded)
+                    renderMs = elapsedMs(render)
+                }
+                LocalDiagLogger.logReplay(sensitive, "key_backspace", "input_len" to length)
+                try {
+                    keyboardView.discardTouchSupervisionSession()
+                    topBar.clearUndoDeleteChip()
+                    if (voiceActive) {
+                        // Tapping Backspace during hands-free inline voice cancels the unconfirmed speech draft
+                        cancelVoiceIfRunning()
+                        return
+                    }
+                    if (emojiSearchActive) {
+                        if (emojiSearchRawEnglish.isNotEmpty()) {
+                            emojiSearchRawEnglish = emojiSearchRawEnglish.dropLast(1)
+                            updateEmojiSearchResults()
+                        } else if (lastSnapshot.composing) {
+                            backspaceEngine()
+                        } else {
+                            exitEmojiSearchMode(resetEngine = true)
+                        }
+                        return
+                    }
+                    if (lastSnapshot.composing) {
+                        val isExpanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
+                        backspaceEngine(isExpanded)
+                    } else if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
+                        // English mode: single Backspace reverts double-space `. ` or Space auto-correction
+                        if (lastDoubleSpaceRevertPending) {
+                            lastDoubleSpaceRevertPending = false
+                            if (service.peekTextBeforeCursor(2) == ". ") {
+                                service.replaceBeforeCursor(2, "  ")
+                                clearStalePredictions()
+                                surroundingContextDirty = true
+                                return
+                            }
+                        }
+                        val acRaw = lastAutoCorrectRaw
+                        val acCommitted = lastAutoCorrectCommitted
+                        if (acRaw != null && acCommitted != null) {
+                            lastAutoCorrectRaw = null
+                            lastAutoCorrectCommitted = null
+                            if (service.peekTextBeforeCursor(acCommitted.length) == acCommitted) {
+                                recordUndo()
+                                service.replaceBeforeCursor(acCommitted.length, acRaw)
+                                clearStalePredictions()
+                                surroundingContextDirty = true
+                                return
+                            }
+                        }
+                        clearEnglishTransientStates()
+                        clearStalePredictions()
+                        recordUndo()
+                        cancelPendingCommitLearning()
+                        surroundingContextDirty = true
+                        service.sendBackspaceKey()
+                        maybeApplyEnglishAutoCaps()
+                    } else if (lastSnapshot.candidates.isNotEmpty()) {
+                        // Match fcitx5 two-stage Backspace: 1st tap dismisses next-word predictions without deleting text;
+                        // preserve pending commit learning until a subsequent tap actually deletes the committed text.
+                        clearStalePredictions()
                     } else {
-                        exitEmojiSearchMode(resetEngine = true)
+                        // Deleting host text immediately after a commit cancels deferred learning so mistakes aren't learned
+                        recordUndo()
+                        cancelPendingCommitLearning()
+                        surroundingContextDirty = true
+                        service.sendBackspaceKey()
                     }
-                    return
-                }
-                if (lastSnapshot.composing) {
-                    val isExpanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
-                    val maxC = if (isExpanded) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
-                    renderSnapshot(NonaEngineManager.backspace(maxCands = maxC), fullLoaded = isExpanded)
-                } else if (keyboardView.layoutKind == KeyboardCanvasView.LayoutKind.ENGLISH) {
-                    // English mode: single Backspace reverts double-space `. ` or Space auto-correction
-                    if (lastDoubleSpaceRevertPending) {
-                        lastDoubleSpaceRevertPending = false
-                        if (service.peekTextBeforeCursor(2) == ". ") {
-                            service.replaceBeforeCursor(2, "  ")
-                            clearStalePredictions()
-                            surroundingContextDirty = true
-                            return
-                        }
-                    }
-                    val acRaw = lastAutoCorrectRaw
-                    val acCommitted = lastAutoCorrectCommitted
-                    if (acRaw != null && acCommitted != null) {
-                        lastAutoCorrectRaw = null
-                        lastAutoCorrectCommitted = null
-                        if (service.peekTextBeforeCursor(acCommitted.length) == acCommitted) {
-                            service.replaceBeforeCursor(acCommitted.length, acRaw)
-                            clearStalePredictions()
-                            surroundingContextDirty = true
-                            return
-                        }
-                    }
-                    clearEnglishTransientStates()
-                    clearStalePredictions()
-                    cancelPendingCommitLearning()
-                    surroundingContextDirty = true
-                    service.sendBackspaceKey()
-                    maybeApplyEnglishAutoCaps()
-                } else if (lastSnapshot.candidates.isNotEmpty()) {
-                    // Match fcitx5 two-stage Backspace: 1st tap dismisses next-word predictions without deleting text;
-                    // preserve pending commit learning until a subsequent tap actually deletes the committed text.
-                    clearStalePredictions()
-                } else {
-                    // Deleting host text immediately after a commit cancels deferred learning so mistakes aren't learned
-                    cancelPendingCommitLearning()
-                    surroundingContextDirty = true
-                    service.sendBackspaceKey()
+                } finally {
+                    val total = elapsedMs(start)
+                    LocalDiagLogger.logPerf("key_backspace", total, "input_len" to length, "jni_ms" to jniMs,
+                        "render_ms" to renderMs, "total_ms" to total)
                 }
             }
 
@@ -1622,6 +1831,10 @@ class InputView(
             }
 
             override fun onEnter() {
+                earlyKeys?.let { pending ->
+                    pending.add { onEnter() }
+                    return
+                }
                 if (voiceActive) {
                     finishVoiceAndCommit()
                     return
@@ -1669,6 +1882,10 @@ class InputView(
             }
 
             override fun onSpace() {
+                earlyKeys?.let { pending ->
+                    pending.add { onSpace() }
+                    return
+                }
                 if (voiceActive) {
                     finishVoiceAndCommit()
                     return

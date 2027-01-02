@@ -7,6 +7,13 @@ package online.rayf.nonaime.input.candidates
  */
 object OfflineEmojiCatalog {
 
+    fun warmup() {
+        entries
+        zhExactIndex
+        pyExactIndex
+        enExactIndex
+    }
+
     data class Entry(
         val emoji: String,
         val zhKeywords: Array<String>,

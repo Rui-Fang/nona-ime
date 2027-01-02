@@ -4,6 +4,8 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc;
+use std::thread;
 use std::path::{Path, PathBuf};
 use nona_lm::NlmView;
 use nona_pinyin::syllable::encode_pinyin_sequence;
@@ -123,6 +125,57 @@ struct LearningRecord {
     last_ms: i64,
 }
 
+enum WalCmd {
+    Append(String),
+    Flush(mpsc::SyncSender<()>),
+    Shutdown,
+}
+
+struct WalWriter {
+    tx: mpsc::Sender<WalCmd>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl WalWriter {
+    fn start(path: PathBuf) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<WalCmd>();
+        let thread = thread::Builder::new().name("nona-user-wal".into()).spawn(move || {
+            let mut file: Option<File> = None;
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    WalCmd::Append(line) => {
+                        if file.is_none() {
+                            file = opts.open(&path).ok();
+                        }
+                        if !file.as_mut().is_some_and(|f| f.write_all(line.as_bytes()).is_ok()) {
+                            // Retry opening on the next append. The snapshot still contains
+                            // all mutations, including any that could not reach the WAL.
+                            file = None;
+                        }
+                    }
+                    WalCmd::Flush(ack) => {
+                        drop(file.take());
+                        let _ = ack.send(());
+                    }
+                    WalCmd::Shutdown => break,
+                }
+            }
+        })?;
+        Ok(Self { tx, thread })
+    }
+
+    fn send(&self, cmd: WalCmd) -> std::io::Result<()> {
+        self.tx.send(cmd).map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
 /// Bounded user language model + personal dictionary + custom phrases + append-only WAL.
 pub struct UserStore {
     dir: Option<PathBuf>,
@@ -168,6 +221,7 @@ pub struct UserStore {
     needs_compact: bool,
     snap_gen: u64,
     wal_gen_written: bool,
+    writer: Option<WalWriter>,
 }
 
 impl Default for UserStore {
@@ -204,6 +258,7 @@ impl UserStore {
             needs_compact: false,
             snap_gen: 0,
             wal_gen_written: false,
+            writer: None,
         }
     }
 
@@ -214,6 +269,13 @@ impl UserStore {
         store.dir = Some(dir.clone());
         store.load_snapshot()?;
         store.replay_wal()?;
+        let wal = dir.join("user.wal");
+        store.wal_gen_written = wal.metadata().is_ok_and(|m| m.len() != 0);
+        // Never append new records behind a stale generation or a torn tail.
+        if store.needs_compact {
+            store.compact_snapshot()?;
+        }
+        store.writer = Some(WalWriter::start(wal)?);
         Ok(store)
     }
 
@@ -987,24 +1049,14 @@ impl UserStore {
     }
 
     fn append_wal_line(&mut self, line: &str) -> Result<(), UserError> {
-        let Some(ref dir) = self.dir else {
-            return Ok(());
+        let Some(writer) = &self.writer else { return Ok(()) };
+        let record = if self.wal_gen_written {
+            format!("{line}\n")
+        } else {
+            format!("G\t{}\n{line}\n", self.snap_gen)
         };
-        let wal_path = dir.join("user.wal");
-        let need_gen_header = !self.wal_gen_written && !wal_path.exists();
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&wal_path)?;
-        if need_gen_header {
-            writeln!(f, "G\t{}", self.snap_gen)?;
-            self.wal_gen_written = true;
-        }
-        writeln!(f, "{line}")?;
+        writer.send(WalCmd::Append(record))?;
+        self.wal_gen_written = true;
         self.wal_ops_since_compact += 1;
         // Defer compaction to off-UI-thread `flushUserStore` (`onFinishInputView`) instead of fsyncing on keystroke
         if self.wal_ops_since_compact >= WAL_COMPACT_THRESHOLD {
@@ -1021,6 +1073,12 @@ impl UserStore {
         };
         if self.wal_ops_since_compact == 0 && !self.needs_compact {
             return Ok(());
+        }
+        // Exclusive &mut self prevents any enqueue between the barrier and truncation.
+        if let Some(writer) = &self.writer {
+            let (ack, done) = mpsc::sync_channel(0);
+            writer.send(WalCmd::Flush(ack))?;
+            done.recv().map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
         }
         let next_gen = self.snap_gen.wrapping_add(1);
         let snap_tmp = dir.join("user.snap.tmp");
@@ -1057,7 +1115,7 @@ impl UserStore {
         self.snap_gen = next_gen;
         let wal_path = dir.join("user.wal");
         if wal_path.exists() {
-            let _ = std::fs::remove_file(&wal_path);
+            opts.open(&wal_path)?.sync_all()?;
         }
         self.wal_ops_since_compact = 0;
         self.needs_compact = false;
@@ -1237,6 +1295,7 @@ impl UserStore {
             if stale_wal {
                 return;
             }
+            self.wal_ops_since_compact += 1;
             match tag {
                 Some("U") => {
                     if let (Some(py), Some(w), Some(ts)) = (cols.next(), cols.next(), cols.next()) {
@@ -1296,6 +1355,15 @@ impl UserStore {
     }
 }
 
+impl Drop for UserStore {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.send(WalCmd::Shutdown);
+            let _ = writer.thread.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1315,6 +1383,41 @@ mod tests {
         assert_eq!(store.unigram_freq.get("<s>").copied(), None);
         assert_eq!(store.unigram_freq.get("</s>").copied(), None);
         assert_eq!(store.unigram_total, 0);
+    }
+
+    #[test]
+    fn async_wal_flush_reopen() {
+        let mut memory = UserStore::new_in_memory();
+        memory.learn_bigram("一", "二", 1);
+        assert!(memory.writer.is_none());
+        memory.compact_snapshot().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("nona_async_wal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut store = UserStore::open(&dir).unwrap();
+            store.add_user_word("ni'hao", "你好", 1).unwrap();
+            store.learn_bigram("忘", "记", 2);
+            for i in 0..600 {
+                store.learn_bigram("你好", "世界", i + 3);
+            }
+            assert!(store.forget_history_word("忘"));
+            store.compact_snapshot().unwrap();
+            assert_eq!(dir.join("user.wal").metadata().unwrap().len(), 0);
+            // Reopening the writer after compaction must use the new generation.
+            store.learn_bigram("你好", "世界", 700);
+            store.learn_bigram("删", "除", 701);
+            assert!(store.forget_history_word("删"));
+        }
+        {
+            let store = UserStore::open(&dir).unwrap();
+            assert_eq!(store.user_words.len(), 1);
+            assert_eq!(store.bigram_freq["你好"]["世界"], 601);
+            assert_eq!(store.direct_bigrams.len(), 601);
+            assert!(!store.bigram_freq.contains_key("忘"));
+            assert!(!store.bigram_freq.contains_key("删"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

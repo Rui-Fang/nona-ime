@@ -95,6 +95,30 @@ pub struct NlmView {
 }
 
 impl NlmView {
+    pub fn warm_hot_pages(&self) -> usize {
+        #[cfg(unix)]
+        if let Backing::Mmap(mmap) = &self.backing {
+            const MIB: usize = 1024 * 1024;
+            let h = &self.header;
+            let bigrams = h.bigram_count as usize;
+            let words = bigrams.div_ceil(64);
+            let bitmap = (words * 8).min(2 * MIB);
+            // Section bounds are checked by from_backing.
+            let advise = |off: u32, len: usize| {
+                if len > 0 && mmap.advise_range(memmap2::Advice::WillNeed, off as usize, len).is_ok() {
+                    len
+                } else {
+                    0
+                }
+            };
+            return advise(h.unigrams_off, (h.vocab_count as usize * 8 + 4).min(8 * MIB))
+                + advise(h.bigrams_off, (bigrams * 4).min(4 * MIB))
+                + advise(h.tri_bitmap_off, bitmap)
+                + advise(h.tri_rank_off, ((words + 1) * 4).min(2 * MIB - bitmap));
+        }
+        0
+    }
+
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, LmError> {
         let file = File::open(path)?;
         // SAFETY: `.nlm` files are immutable read-only compiled language models.

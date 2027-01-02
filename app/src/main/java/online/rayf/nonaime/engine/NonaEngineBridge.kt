@@ -112,6 +112,9 @@ object NonaEngineBridge {
     external fun nativeConvertOpenCc(handle: Long, text: String): String?
 
     @JvmStatic
+    external fun nativeWarmupPages(handle: Long): Long
+
+    @JvmStatic
     external fun nativeFlushUserStore(handle: Long)
 
     @JvmStatic

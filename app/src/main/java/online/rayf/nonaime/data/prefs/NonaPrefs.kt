@@ -45,6 +45,8 @@ enum class NavbarBackground(override val stringRes: Int) : LabeledEnum {
 class NonaPrefs(private val sp: SharedPreferences) {
 
     class Internal(sp: SharedPreferences) : PrefGroup(sp) {
+        val diagPerfLog = bool("diag_perf_log", true)
+        val diagInputReplay = bool("diag_input_replay", false)
         val verboseLog = bool("verbose_log", false)
         val pid = int("pid", 0)
         val needNotifications = bool("need_notifications", true)

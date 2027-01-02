@@ -40,6 +40,9 @@ enum PendingRescore {
 }
 
 pub struct EngineHandle {
+    warmup_base_dict: Arc<NdictView>,
+    warmup_lm: Arc<NlmView>,
+    warmup_nnlm: Option<Arc<NnlmView>>,
     pending_rescore: Mutex<Option<(u64, PendingRescore)>>,
     session: Mutex<NonaSession>,
     kv_tree: Mutex<Option<(Arc<NnlmView>, Box<KvTreeSession>)>>,
@@ -74,6 +77,9 @@ fn handle_registry() -> &'static Mutex<HashMap<jlong, Arc<EngineHandle>>> {
 fn register_handle(session: NonaSession) -> jlong {
     let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
     let arc = Arc::new(EngineHandle {
+        warmup_base_dict: session.resources.base_dict.clone(),
+        warmup_lm: session.resources.lm.clone(),
+        warmup_nnlm: session.resources.nnlm.clone(),
         session: Mutex::new(session),
         kv_tree: Mutex::new(None),
         pending_rescore: Mutex::new(None),
@@ -548,6 +554,32 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeRe
             s.cancel_pending_learning();
         }
     }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeWarmupPages(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jlong {
+    catch_unwind(|| {
+        let Some(h) = handle_arc(handle) else { return 0 };
+        (h.warmup_base_dict.warm_hot_pages()
+            + h.warmup_lm.warm_hot_pages()
+            + h.warmup_nnlm.as_ref().map_or(0, |nn| nn.warm_hot_pages())) as jlong
+    }).unwrap_or(0)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+#[ignore = "requires NONA_ASSETS pointing to release assets"]
+fn warm_hot_pages_release_assets() {
+    let dir = std::path::PathBuf::from(std::env::var_os("NONA_ASSETS").unwrap());
+    let dict = NdictView::from_file(dir.join("base.ndict")).unwrap().warm_hot_pages();
+    let lm = NlmView::from_file(dir.join("base.nlm")).unwrap().warm_hot_pages();
+    let nn = NnlmView::from_file(dir.join("base.nnlm")).unwrap().warm_hot_pages();
+    println!("advised bytes: ndict={dict} nlm={lm} nnlm={nn} total={}", dict + lm + nn);
+    assert!(dict > 0 && lm > 0 && nn > 0);
 }
 
 #[no_mangle]

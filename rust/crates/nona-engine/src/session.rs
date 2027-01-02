@@ -80,6 +80,15 @@ pub struct T9SideOption {
     pub label: String,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+#[repr(u8)]
+pub enum NeuralGateMode {
+    #[default]
+    Legacy = 0,
+    Contextual = 1,
+    All = 2,
+}
+
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub input_mode: InputMode,
@@ -91,6 +100,12 @@ pub struct EngineConfig {
     pub enable_english_completion: bool,
     pub enable_learning: bool,
     pub enable_neural_rescore: bool,
+    pub neural_gate_mode: NeuralGateMode,
+    pub neural_min_chars: usize,
+    pub neural_rescore_single_seg: bool,
+    pub neural_len_bonus_q1000: f64,
+    pub neural_beta_q1000: f64,
+    pub neural_topk: usize,
     pub decode: DecodeConfig,
 }
 
@@ -106,12 +121,19 @@ impl Default for EngineConfig {
             enable_english_completion: true,
             enable_learning: true,
             enable_neural_rescore: true,
+            neural_gate_mode: NeuralGateMode::Legacy,
+            neural_min_chars: 5,
+            neural_rescore_single_seg: false,
+            neural_len_bonus_q1000: 0.0,
+            neural_beta_q1000: 700.0,
+            neural_topk: 8,
             decode: DecodeConfig::default(),
         }
     }
 }
 
 /// Shared read-only mmap resources mounted into the engine.
+#[derive(Clone)]
 pub struct EngineResources {
     pub base_dict: Arc<NdictView>,
     /// Optional Taiwan regional overlay `.ndict` (auto-mounted in `OpenCcMode::S2TW` / `S2TWP`).
@@ -539,6 +561,12 @@ impl NonaSession {
             self.surrounding_learnable = false;
             return;
         }
+        self.set_surrounding_text(text_before_cursor);
+    }
+
+    /// Supply explicit offline query context before reset, independent of prediction.
+    /// Editor integrations should use set_surrounding_context for privacy filtering.
+    pub fn set_surrounding_text(&mut self, text_before_cursor: &str) {
         let cleaned = sanitize_surrounding_text(text_before_cursor);
         if cleaned.is_empty() {
             self.surrounding_word = None;
@@ -708,6 +736,20 @@ impl NonaSession {
 
     /// Handle a character input with optional spatial touch-drift alternatives from keyboard coordinates.
     pub fn push_char_with_alts(&mut self, ch: char, alts: KeyAlts) {
+        self.push_key(ch, alts, true);
+    }
+
+    /// Decode a complete offline query without building UI candidates for every prefix.
+    pub fn push_query(&mut self, input: &str) {
+        for ch in input.chars() {
+            self.push_key(ch, KeyAlts::NONE, false);
+        }
+        if !self.decoder.input().is_empty() && self.raw_buffer.is_empty() {
+            self.refresh_outputs();
+        }
+    }
+
+    fn push_key(&mut self, ch: char, alts: KeyAlts, refresh: bool) {
         if self.full_input.is_empty() && self.raw_buffer.is_empty() {
             // Starting a new composing utterance confirms the previous commit was kept (not deleted)
             self.confirm_pending_learning();
@@ -800,7 +842,9 @@ impl NonaSession {
         dcfg.fuzzy = self.config.fuzzy;
         self.decoder
             .push_char_with_alts(norm_ch, alts, &dicts, &self.resources.lm, &self.user, &dcfg);
-        self.refresh_outputs();
+        if refresh {
+            self.refresh_outputs();
+        }
     }
 
     /// Backspace one key (or stroke digit, or trailing T9 lock, matching v0.1 `t9Backspace`).
@@ -1561,45 +1605,26 @@ impl NonaSession {
     }
 
     /// Extract a lock-free neural rescoring job for the current composing state if eligible.
-    /// Gated strictly to multi-char sentences (`char_len >= 5`, >= 2 full-span sentence hypotheses)
-    /// so short 1-4 char words, standalone OOV terms, custom phrases, and short T9 abbreviations
-    /// keep instant zero-latency Phase 1 ranking untouched.
     pub fn prepare_neural_rescore(&self, expected_rev: u64) -> Option<RescoreJob> {
-        if !self.config.enable_neural_rescore {
-            return None;
-        }
-        let nnlm = self.resources.nnlm.as_ref()?.clone();
         if expected_rev != 0 && self.revision != expected_rev {
             return None;
         }
-        if !self.is_composing() || !self.raw_buffer.is_empty() || !self.stroke_filter.is_empty() {
+        if self.neural_gate_reason() != "none" {
             return None;
         }
-        let first = self.candidates.first()?;
-        if first.source != CandidateSource::Sentence || first.is_user_word {
-            return None;
-        }
-        // On exact-syllable QWERTY/Shuangpin, preserve single whole-phrase lexical entries (e.g. OOV entities/idioms)
-        if self.config.input_mode != InputMode::ChineseT9 && first.segments.len() <= 1 {
-            return None;
-        }
-        if first.raw_simplified.chars().count() < 5 {
-            return None;
-        }
-        let target_end = first.consume_end;
-        let mut indices = Vec::with_capacity(8);
-        let mut texts = Vec::with_capacity(8);
+        let nnlm = self.resources.nnlm.clone()?;
+        let target_end = self.candidates[0].consume_end;
+        let topk = self.config.neural_topk.max(2).min(self.candidates.len());
+        let mut indices = Vec::with_capacity(topk);
+        let mut texts = Vec::with_capacity(topk);
         for (i, c) in self.candidates.iter().enumerate() {
             if c.source == CandidateSource::Sentence && c.consume_end == target_end {
                 indices.push(i);
                 texts.push(c.raw_simplified.clone());
-                if indices.len() >= 8 {
+                if indices.len() >= topk {
                     break;
                 }
             }
-        }
-        if indices.len() < 2 {
-            return None;
         }
         let mut context = String::new();
         if !self.surrounding_text.is_empty() {
@@ -1628,7 +1653,6 @@ impl NonaSession {
         indices: &[usize],
         nn_scores: &[f32],
     ) -> bool {
-        const NEURAL_BETA_Q1000: f64 = 700.0; // 0.70 unified fusion weight on log10 scale
         if self.revision != revision || indices.len() < 2 || indices.len() != nn_scores.len() {
             return false;
         }
@@ -1639,7 +1663,10 @@ impl NonaSession {
         let mut scored: Vec<(f64, usize, CandidateItem)> = Vec::with_capacity(indices.len());
         for (&idx, &nn_lp) in indices.iter().zip(nn_scores.iter()) {
             let item = self.candidates[idx].clone();
-            let fused = (item.score_q1000 as f64) + NEURAL_BETA_Q1000 * (nn_lp as f64);
+            let char_count = item.raw_simplified.chars().count() as f64;
+            let fused = item.score_q1000 as f64
+                + self.config.neural_beta_q1000 * nn_lp as f64
+                + self.config.neural_len_bonus_q1000 * char_count;
             scored.push((fused, idx, item));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -2633,6 +2660,147 @@ ngram 3=0
     }
 
     #[test]
+    fn neural_modes_match_job_eligibility() {
+        // Minimal zero-weight NNLM with a byte table and one 32-wide layer.
+        let mut bytes = vec![0u8; 9216];
+        bytes[..4].copy_from_slice(b"NNLM");
+        for (slot, value) in bytes[4..52].chunks_exact_mut(4).zip([
+            1u32, 2, 32, 32, 1, 1, 1, 32, 0, 0, 1e-6f32.to_bits(), 10000f32.to_bits(),
+        ]) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        for (slot, value) in bytes[52..100].chunks_exact_mut(8).zip([
+            128u64, 516, 704, 832, 8192, 9024,
+        ]) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        let mut res = make_mini_resources();
+        res.nnlm = Some(Arc::new(NnlmView::from_bytes(bytes).unwrap()));
+        let mut s = NonaSession::new(res, UserStore::new_in_memory(), EngineConfig {
+            input_mode: InputMode::ChineseQwerty,
+            ..Default::default()
+        });
+        for ch in "lese".chars() {
+            s.push_char(ch);
+        }
+        let first = s.candidates[0].clone();
+        s.candidates = vec![first; 3];
+        let check = |s: &NonaSession, reason: &str| {
+            assert_eq!(s.neural_gate_reason(), reason);
+            assert_eq!(s.prepare_neural_rescore(0).is_some(), reason == "none");
+        };
+        for (mode, reason) in [
+            (InputMode::ChineseQwerty, "single_seg_qwerty"),
+            (InputMode::ChineseT9, "len_lt_5"),
+        ] {
+            s.config.input_mode = mode;
+            s.surrounding_text = "前文".into();
+            s.config.neural_gate_mode = NeuralGateMode::Legacy;
+            check(&s, reason);
+            s.config.neural_gate_mode = NeuralGateMode::Contextual;
+            check(&s, "none");
+            s.surrounding_text.clear();
+            check(&s, reason);
+            s.config.neural_gate_mode = NeuralGateMode::All;
+            check(&s, "none");
+        }
+        s.config.neural_gate_mode = NeuralGateMode::Contextual;
+        assert_eq!(s.config.neural_min_chars, 5);
+        assert!(!s.config.neural_rescore_single_seg);
+        check(&s, "len_lt_5");
+        for min in [3, 4] {
+            s.config.neural_min_chars = min;
+            for len in 1..=4 {
+                s.candidates[0].raw_simplified = "字".repeat(len);
+                let expected = if len < min { "len_lt_min" } else { "none" };
+                s.config.input_mode = InputMode::ChineseT9;
+                check(&s, expected);
+                s.config.input_mode = InputMode::ChineseQwerty;
+                check(&s, "single_seg_qwerty");
+                s.config.neural_rescore_single_seg = true;
+                check(&s, expected);
+                s.config.neural_rescore_single_seg = false;
+            }
+        }
+        s.config.neural_gate_mode = NeuralGateMode::All;
+        s.config.neural_topk = 1;
+        assert_eq!(s.prepare_neural_rescore(0).unwrap().indices, [0, 1]);
+        s.candidates[0].is_user_word = true;
+        check(&s, "disabled");
+        s.candidates[0].is_user_word = false;
+        s.candidates[0].consume_end += 1;
+        check(&s, "less_than_2_sents");
+    }
+
+    #[test]
+    fn offline_query_matches_incremental_sentence_scores() {
+        let resources = make_mini_resources();
+        for (input_mode, input) in [
+            (InputMode::ChineseT9, "5373"),
+            (InputMode::ChineseQwerty, "lese"),
+        ] {
+            let decode = |batch: bool| {
+                let cfg = EngineConfig {
+                    input_mode,
+                    enable_learning: false,
+                    enable_prediction: false,
+                    enable_neural_rescore: false,
+                    ..Default::default()
+                };
+                let mut s = NonaSession::new(resources.clone(), UserStore::new_in_memory(), cfg);
+                s.set_surrounding_context("乐色");
+                assert!(s.surrounding_text().is_empty());
+                s.set_surrounding_text("乐色");
+                s.reset();
+                assert_eq!(s.surrounding_word.as_deref(), Some("乐色"));
+                if batch {
+                    s.push_query(input);
+                } else {
+                    for ch in input.chars() {
+                        s.push_char(ch);
+                    }
+                }
+                s.internal_sentence_candidates()
+                    .into_iter()
+                    .map(|c| (c.raw_simplified.clone(), c.score_q1000, c.consume_end))
+                    .collect::<Vec<_>>()
+            };
+            let expected = decode(false);
+            assert!(!expected.is_empty());
+            assert_eq!(decode(true), expected);
+        }
+    }
+
+    #[test]
+    fn length_bonus_changes_cross_length_order_without_changing_decoder_scores() {
+        let mut s = NonaSession::new(make_mini_resources(), UserStore::new_in_memory(), EngineConfig {
+            input_mode: InputMode::ChineseQwerty,
+            ..Default::default()
+        });
+        for ch in "lese".chars() {
+            s.push_char(ch);
+        }
+        s.candidates = vec![s.candidates[0].clone(); 2];
+        s.candidates[0].raw_simplified = "小".into();
+        s.candidates[0].score_q1000 = -100;
+        s.candidates[1].raw_simplified = "西安".into();
+        s.candidates[1].score_q1000 = -200;
+        s.rebuild_display_order();
+        assert_eq!(s.config.neural_len_bonus_q1000, 0.0);
+        let score = |s: &mut NonaSession| s.apply_neural_rescore(s.revision, &[0, 1], &[-1., -1.]);
+        assert!(!score(&mut s));
+        s.config.neural_len_bonus_q1000 = 100.0;
+        assert!(!score(&mut s)); // Stable tie.
+        s.config.neural_len_bonus_q1000 = 150.0;
+        assert!(score(&mut s));
+        assert_eq!(s.candidates[0].raw_simplified, "西安");
+        assert_eq!(s.candidates[0].score_q1000, -200);
+        s.config.neural_len_bonus_q1000 = 0.0;
+        assert!(score(&mut s));
+        assert_eq!(s.candidates[0].raw_simplified, "小");
+    }
+
+    #[test]
     fn projection_survives_rescore_snapshot_selection_and_backspace() {
         let cfg = EngineConfig {
             input_mode: InputMode::ChineseQwerty,
@@ -3112,19 +3280,32 @@ impl NonaSession {
         if first.source != CandidateSource::Sentence || first.is_user_word {
             return "disabled";
         }
-        if self.config.input_mode != InputMode::ChineseT9 && first.segments.len() <= 1 {
-            return "single_seg_qwerty";
+        let has_context = !self.surrounding_text.is_empty()
+            || self.surrounding_word.is_some()
+            || !self.committed_prefix.is_empty();
+        let bypass_short_gates = match self.config.neural_gate_mode {
+            NeuralGateMode::Legacy => false,
+            NeuralGateMode::Contextual => has_context,
+            NeuralGateMode::All => true,
+        };
+        if !bypass_short_gates {
+            if !self.config.neural_rescore_single_seg
+                && self.config.input_mode != InputMode::ChineseT9
+                && first.segments.len() <= 1
+            {
+                return "single_seg_qwerty";
+            }
+            if first.raw_simplified.chars().count() < self.config.neural_min_chars {
+                return if self.config.neural_min_chars == 5 {
+                    "len_lt_5"
+                } else {
+                    "len_lt_min"
+                };
+            }
         }
-        if first.raw_simplified.chars().count() < 5 {
-            return "len_lt_5";
-        }
-        if self
-            .internal_sentence_candidates()
-            .iter()
-            .filter(|c| c.consume_end == first.consume_end)
-            .count()
-            < 2
-        {
+        if !self.candidates.iter().skip(1).any(|c| {
+            c.source == CandidateSource::Sentence && c.consume_end == first.consume_end
+        }) {
             return "less_than_2_sents";
         }
         "none"

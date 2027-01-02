@@ -13,6 +13,7 @@ use nona_dict::{
     load_libime_binary_dict, load_libime_text_dict, load_rime_yaml_dict, load_rime_yaml_single_raw,
     load_scel_dict, DictEntryInput, NdictView,
 };
+use nona_engine::session::NeuralGateMode;
 use nona_engine::{EngineConfig, EngineResources, InputMode, NonaSession};
 use nona_lm::{compile_arpa_to_file_calibrated, ArpaCompileOptions, NlmView};
 use nona_nn::NnlmView;
@@ -64,9 +65,13 @@ fn main() {
         eprintln!("  nona-cli build-assets <raw_dir> <repo_data_dir> <out_dir> [options]");
         eprintln!("  nona-cli compile-dict <input.(yaml|scel|dict|txt)> <out.ndict>");
         eprintln!("  nona-cli bench <assets_dir> <zh_t9_bench_v1.tsv> [--mode t9|qwerty] [--extra <extra.ndict>]");
+        eprintln!("  nona-cli mine-nbest <assets_dir> --in queries.jsonl --out candidates.jsonl [--threads 16] [--nbest 16] [--beam 24] [--frame 36]");
         eprintln!("  nona-cli dump <assets_dir> <input> [--mode t9|qwerty] [--context text] [--max 15] [--neural]");
         eprintln!("  nona-cli eval-v3 <assets_dir> <jsonl> [--mode t9|qwerty] [--split all|dev|test] [--neural] [--json-out path]");
         eprintln!("  nona-cli diagnose <assets_dir> <dataset.jsonl|tsv> [--mode t9|qwerty] [--neural] [--sweep] [--json-out path]");
+        eprintln!("  bench, eval-v3, diagnose and dump support --neural or --nnlm <path> (implies --neural)");
+        eprintln!("    [--neural-gate legacy|contextual|all] [--neural-beta 700] [--neural-topk 8]");
+        eprintln!("    [--neural-min-chars 5] [--neural-rescore-single-seg] [--neural-len-bonus 0]");
         eprintln!("  nona-cli smoke <assets_dir>");
         std::process::exit(2);
     }
@@ -167,7 +172,6 @@ fn main() {
             let tsv = PathBuf::from(&args[3]);
             let mut mode = "t9".to_string();
             let mut extra: Option<PathBuf> = None;
-            let mut neural = false;
             let mut i = 4;
             while i < args.len() {
                 if args[i] == "--mode" && i + 1 < args.len() {
@@ -176,15 +180,13 @@ fn main() {
                 } else if args[i] == "--extra" && i + 1 < args.len() {
                     extra = Some(PathBuf::from(&args[i + 1]));
                     i += 2;
-                } else if args[i] == "--neural" {
-                    neural = true;
-                    i += 1;
                 } else {
                     i += 1;
                 }
             }
-            cmd_bench(&assets_dir, &tsv, &mode, extra.as_deref(), neural);
+            cmd_bench(&assets_dir, &tsv, &mode, extra.as_deref(), &args);
         }
+        "mine-nbest" => cmd_mine_nbest(&args),
         "dump" | "eval-v3" => cmd_v3(&args),
         "smoke" => {
             if args.len() < 3 {
@@ -1330,7 +1332,17 @@ fn cmd_compile_dict(input: &Path, out: &Path) {
     );
 }
 
-fn load_resources(assets_dir: &Path, extra_dict: Option<&Path>) -> EngineResources {
+fn load_resources(assets_dir: &Path, extra_dict: Option<&Path>, model: Option<&str>) -> EngineResources {
+    let mut resources = load_first_pass(assets_dir, extra_dict);
+    resources.nnlm = match model {
+        Some(path) => Some(Arc::new(NnlmView::from_file(path)
+            .unwrap_or_else(|e| panic!("cannot load {path}: {e:?}")))),
+        None => NnlmView::from_file(assets_dir.join("base.nnlm")).ok().map(Arc::new),
+    };
+    resources
+}
+
+fn load_first_pass(assets_dir: &Path, extra_dict: Option<&Path>) -> EngineResources {
     let base_dict = Arc::new(NdictView::from_file(assets_dir.join("base.ndict")).expect("base.ndict"));
     let tw_dict = NdictView::from_file(assets_dir.join("tw_extra.ndict")).ok().map(Arc::new);
     let hk_dict = NdictView::from_file(assets_dir.join("hk_extra.ndict")).ok().map(Arc::new);
@@ -1340,7 +1352,6 @@ fn load_resources(assets_dir: &Path, extra_dict: Option<&Path>) -> EngineResourc
         extra_dicts.push(("extra".to_string(), ed, true));
     }
     let lm = Arc::new(NlmView::from_file(assets_dir.join("base.nlm")).expect("base.nlm"));
-    let nnlm = NnlmView::from_file(assets_dir.join("base.nnlm")).ok().map(Arc::new);
     let opencc = OpenCcTable::from_file(assets_dir.join("opencc.ntab")).ok().map(Arc::new);
     let chaizi = ChaiziTable::from_file(assets_dir.join("chaizi.ntab")).ok().map(Arc::new);
     let stroke = StrokeTable::from_file(assets_dir.join("stroke.ntab")).ok().map(Arc::new);
@@ -1351,7 +1362,7 @@ fn load_resources(assets_dir: &Path, extra_dict: Option<&Path>) -> EngineResourc
         hk_dict,
         extra_dicts,
         lm,
-        nnlm,
+        nnlm: None,
         opencc,
         chaizi,
         stroke,
@@ -1375,7 +1386,7 @@ fn query_top5(session: &mut NonaSession, input: &str) -> Vec<String> {
 
 fn cmd_smoke(assets_dir: &Path) {
     let t0 = Instant::now();
-    let res = load_resources(assets_dir, None);
+    let res = load_resources(assets_dir, None, None);
     println!(
         "mmap load time: {:.3} ms (tw_dict={}, hk_dict={})",
         t0.elapsed().as_secs_f64() * 1000.0,
@@ -1581,8 +1592,21 @@ fn option<'a>(args: &'a [String], key: &str, default: &'a str) -> &'a str {
         .map_or(default, |p| &p[1])
 }
 
-fn config(mode: &str, neural: bool) -> EngineConfig {
-    EngineConfig {
+fn evaluation_setup(
+    assets_dir: &Path,
+    extra_dict: Option<&Path>,
+    mode: &str,
+    args: &[String],
+) -> (EngineResources, EngineConfig) {
+    let options = &args[4..];
+    let value = |key: &str| {
+        options.iter().position(|a| a == key).map(|i| {
+            options.get(i + 1).expect("missing option value").as_str()
+        })
+    };
+    let model = value("--nnlm");
+    let neural = model.is_some() || options.iter().any(|a| a == "--neural");
+    let mut cfg = EngineConfig {
         input_mode: match mode {
             "t9" => InputMode::ChineseT9,
             "qwerty" => InputMode::ChineseQwerty,
@@ -1593,16 +1617,161 @@ fn config(mode: &str, neural: bool) -> EngineConfig {
         enable_neural_rescore: neural,
         enable_t9_mixed_english: false,
         ..Default::default()
+    };
+    if let Some(gate) = value("--neural-gate") {
+        cfg.neural_gate_mode = match gate {
+            "legacy" => NeuralGateMode::Legacy,
+            "contextual" => NeuralGateMode::Contextual,
+            "all" => NeuralGateMode::All,
+            _ => panic!("invalid --neural-gate {gate}"),
+        };
     }
+    if let Some(beta) = value("--neural-beta") {
+        cfg.neural_beta_q1000 = beta.parse().expect("invalid --neural-beta");
+        assert!(cfg.neural_beta_q1000.is_finite(), "non-finite --neural-beta");
+    }
+    if let Some(min) = value("--neural-min-chars") {
+        cfg.neural_min_chars = min.parse().expect("invalid --neural-min-chars");
+    }
+    cfg.neural_rescore_single_seg = options.iter().any(|a| a == "--neural-rescore-single-seg");
+    if let Some(bonus) = value("--neural-len-bonus") {
+        cfg.neural_len_bonus_q1000 = bonus.parse().expect("invalid --neural-len-bonus");
+        assert!(cfg.neural_len_bonus_q1000.is_finite(), "non-finite --neural-len-bonus");
+    }
+    if let Some(k) = value("--neural-topk") {
+        cfg.neural_topk = k.parse().expect("invalid --neural-topk");
+    }
+    let res = load_resources(assets_dir, extra_dict, model);
+    assert!(!neural || res.nnlm.is_some(), "missing neural model");
+    (res, cfg)
+}
+
+fn mine_row(session: &mut NonaSession, line: &str) -> String {
+    use std::fmt::Write;
+
+    let mut reader = Reader(line);
+    let row = reader.value();
+    assert!(reader.0.trim().is_empty(), "trailing JSON data");
+    let mode = row.field("mode");
+    let context = row.get("context").map_or("", |_| row.field("context"));
+    let input = row.field("input");
+    let reference = row.field("reference");
+    session.config.input_mode = match mode {
+        "t9" => InputMode::ChineseT9,
+        "qwerty" => InputMode::ChineseQwerty,
+        _ => panic!("invalid mode {mode}"),
+    };
+    session.set_surrounding_text(context);
+    session.reset(); // Seed the decoder with this row's mode and LM context.
+    session.push_query(input);
+
+    let mut candidates = String::new();
+    let mut rank = None;
+    for (i, item) in session
+        .internal_sentence_candidates()
+        .into_iter()
+        .filter(|item| usize::from(item.consume_end) == input.len())
+        .take(session.config.decode.nbest)
+        .enumerate()
+    {
+        if rank.is_none() && item.raw_simplified == reference {
+            rank = Some(i + 1);
+        }
+        if i > 0 {
+            candidates.push(',');
+        }
+        write!(
+            candidates,
+            r#"{{"text":{},"score_q1000":{}}}"#,
+            quoted(&item.raw_simplified),
+            item.score_q1000
+        ).unwrap();
+    }
+    format!(
+        r#"{{"id":{},"mode":"{mode}","context":{},"input":{},"reference":{},"ref_rank":{},"candidates":[{candidates}]}}"#,
+        quoted(row.field("id")),
+        quoted(context),
+        quoted(input),
+        quoted(reference),
+        rank.map_or_else(|| "null".into(), |r| r.to_string())
+    )
+}
+
+fn cmd_mine_nbest(args: &[String]) {
+    use std::io::{BufWriter, Write};
+
+    let start = Instant::now();
+    let size = |key, default| {
+        let n: usize = option(args, key, default).parse().expect("invalid size");
+        assert!(n > 0, "{key} must be positive");
+        n
+    };
+    let threads = size("--threads", "16");
+    let cfg = EngineConfig {
+        enable_learning: false,
+        enable_prediction: false,
+        enable_neural_rescore: false,
+        enable_t9_mixed_english: false,
+        decode: nona_engine::DecodeConfig {
+            beam_size: size("--beam", "24"),
+            frame_size: size("--frame", "36"),
+            nbest: size("--nbest", "16"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resources = Arc::new(load_first_pass(Path::new(&args[2]), None));
+    let input = File::open(option(args, "--in", "")).expect("open --in");
+    let mut out = BufWriter::new(File::create(option(args, "--out", "")).expect("create --out"));
+    let mut lines = BufReader::new(input)
+        .lines()
+        .map(|line| line.expect("read query"))
+        .filter(|line| !line.trim().is_empty());
+    let mut count = 0;
+    // Bound output memory and interleave rows to balance short and long queries.
+    loop {
+        let batch: Vec<_> = lines.by_ref().take(8192).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let workers = threads.min(batch.len());
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|offset| {
+                    let rows = batch.iter().skip(offset).step_by(workers);
+                    let resources = Arc::clone(&resources);
+                    let cfg = cfg.clone();
+                    scope.spawn(move || {
+                        rows.map(|line| {
+                            // Fresh decoder scratch space keeps tied scores independent of prior rows.
+                            let mut session = NonaSession::new(
+                                (*resources).clone(),
+                                UserStore::new_in_memory(),
+                                cfg.clone(),
+                            );
+                            mine_row(&mut session, line)
+                        })
+                        .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        for i in 0..batch.len() {
+            writeln!(out, "{}", results[i % workers][i / workers]).unwrap();
+        }
+        count += batch.len();
+    }
+    out.flush().unwrap();
+    let secs = start.elapsed().as_secs_f64();
+    eprintln!("mine-nbest: {count} rows in {secs:.3}s ({:.1} rows/s)", count as f64 / secs);
 }
 
 fn cmd_v3(args: &[String]) {
     assert!(args.len() >= 4, "dump/eval-v3 requires assets and input");
     let mode = option(args, "--mode", "t9");
-    let neural = args.iter().any(|s| s == "--neural");
-    let res = load_resources(Path::new(&args[2]), None);
-    assert!(!neural || res.nnlm.is_some(), "missing neural model");
-    let mut cfg = config(mode, neural);
+    let (res, mut cfg) = evaluation_setup(Path::new(&args[2]), None, mode, args);
+    let neural = cfg.enable_neural_rescore;
     cfg.enable_t9_mixed_english = args[1] == "dump";
     let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg);
     if args[1] == "dump" {
@@ -1757,17 +1926,17 @@ impl Metrics {
         )
     }
 }
-fn cmd_bench(assets_dir: &Path, tsv: &Path, mode: &str, extra_dict: Option<&Path>, neural: bool) {
+fn cmd_bench(assets_dir: &Path, tsv: &Path, mode: &str, extra_dict: Option<&Path>, args: &[String]) {
     let start = Instant::now();
-    let res = load_resources(assets_dir, extra_dict);
+    let (res, cfg) = evaluation_setup(assets_dir, extra_dict, mode, args);
+    let neural = cfg.enable_neural_rescore;
     println!(
         "mode={mode} neural={neural} nnlm_loaded={} simd={} load_ms={:.3}",
         res.nnlm.is_some(),
         nona_nn::kernels::active_simd_backend(),
         start.elapsed().as_secs_f64() * 1000.
     );
-    assert!(!neural || res.nnlm.is_some(), "missing neural model");
-    let mut session = NonaSession::new(res, UserStore::new_in_memory(), config(mode, neural));
+    let mut session = NonaSession::new(res, UserStore::new_in_memory(), cfg);
     let mut timing = Timing::default();
     let mut metrics = Metrics::default();
     for line in BufReader::new(File::open(tsv).unwrap()).lines().skip(1) {
@@ -2034,7 +2203,7 @@ fn eval_v3(s: &mut NonaSession, args: &[String], mode: &str, neural: bool) {
         }
         let domain = row.field("domain");
         let target = row.field("reference");
-        let mut cfg = config(mode, neural);
+        let mut cfg = s.config.clone();
         cfg.enable_t9_mixed_english = domain == "mixed_zh_en";
         s.set_config(cfg);
         s.set_surrounding_context(row.get("context").map_or("", |ctx| ctx.field("left")));
@@ -2258,11 +2427,10 @@ fn diagnostic_groups(groups: &BTreeMap<&str, DiagnosisCounts>) -> String {
 fn cmd_diagnose(args: &[String]) {
     assert!(args.len() >= 4, "diagnose requires assets and a JSONL or TSV dataset");
     let mode = option(args, "--mode", "t9");
-    let neural = args.iter().any(|a| a == "--neural");
     let rows = diagnostic_rows(&args[3], mode);
-    let res = load_resources(Path::new(&args[2]), None);
-    assert!(!neural || res.nnlm.is_some(), "missing neural model");
-    let mut s = NonaSession::new(res, UserStore::new_in_memory(), config(mode, neural));
+    let (res, cfg) = evaluation_setup(Path::new(&args[2]), None, mode, args);
+    let neural = cfg.enable_neural_rescore;
+    let mut s = NonaSession::new(res, UserStore::new_in_memory(), cfg);
     let lex = s.reference_lexicon(rows.iter().map(|r| r.target.as_str()));
     let mut runs = vec![];
     for (beam_size, frame_size, nbest) in [
@@ -2272,7 +2440,7 @@ fn cmd_diagnose(args: &[String]) {
         (192, 36, 32),
         (192, 128, 32),
     ] {
-        let mut cfg = config(mode, neural);
+        let mut cfg = s.config.clone();
         cfg.decode = nona_engine::DecodeConfig {
             beam_size,
             frame_size,

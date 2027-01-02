@@ -8,7 +8,8 @@ storage files) using only Python stdlib + NumPy so CI builds stay fast and light
 
 Binary format (`NNLM` v1, little-endian, 64-byte aligned sections):
   - Header (128 bytes): magic, version, arch dims, bos_id, flags, eps, rope_theta, section offsets
-  - Tokenizer section: byte_to_id[256] (u16), num_merges (u32), merges[(u16, u16, u16)]
+  - Character tokenizer (bit 2): CTOK, unk_id (u16), zero (u16), count (u32), (u32, u16) entries
+  - BPE tokenizer: byte_to_id[256] (u16), num_merges (u32), merges[(u16, u16, u16)]
   - Tied embed_tokens/lm_head: [vocab_size, hidden_size] in Q8_0 (32 weights = f16 scale + 32 i8 = 34 B)
   - Layers 0..num_layers:
       input_layernorm [H] f32
@@ -24,7 +25,7 @@ import json
 import os
 import pickle
 import struct
-import sys
+import argparse
 import time
 import zipfile
 from collections import OrderedDict
@@ -35,6 +36,7 @@ NNLM_MAGIC = b"NNLM"
 NNLM_VERSION = 1
 FLAG_HAS_QK_NORM = 1 << 0
 FLAG_TIED_EMBED = 1 << 1
+FLAG_CHAR_TOKENIZER = 1 << 2
 GROUP_SIZE = 32
 
 
@@ -146,9 +148,27 @@ def gpt2_bytes_to_unicode():
     return {b: chr(c) for b, c in zip(bs, cs)}
 
 
-def build_tokenizer_blob(tokenizer_json_path: str) -> bytes:
-    with open(tokenizer_json_path, "r", encoding="utf-8") as f:
-        tj = json.load(f)
+def build_char_tokenizer_blob(vocab: dict) -> bytes:
+    """Pack Unicode scalars and token IDs in the order supplied by the exporter.
+
+    >>> table = {"vocab_size": 6, "unk_id": 3, "char_to_id": {"的": 4, "A": 5}}
+    >>> build_char_tokenizer_blob(table).hex()
+    '43544f4b0300000002000000847600000400410000000500'
+    """
+    size = vocab["vocab_size"]
+    unk = vocab["unk_id"]
+    entries = vocab["char_to_id"]
+    if not 0 <= unk < size <= 65536:
+        raise ValueError("invalid unknown token or vocabulary size")
+    blob = bytearray(struct.pack("<4sHHI", b"CTOK", unk, 0, len(entries)))
+    for ch, token_id in entries.items():
+        if len(ch) != 1 or 0xD800 <= ord(ch) <= 0xDFFF or not 0 <= token_id < size:
+            raise ValueError(f"invalid character entry {ch!r}: {token_id}")
+        blob.extend(struct.pack("<IH", ord(ch), token_id))
+    return bytes(blob)
+
+
+def build_tokenizer_blob(tj: dict) -> bytes:
     vocab = tj["model"]["vocab"]
     merges_raw = tj["model"]["merges"]
     b2u = gpt2_bytes_to_unicode()
@@ -229,11 +249,19 @@ def pad64(buf: bytearray):
 
 
 def main():
-    if len(sys.argv) < 5:
-        print("Usage: build_nnlm.py <config.json> <tokenizer.json> <pretrain_768.pth> <out.nnlm>", file=sys.stderr)
-        sys.exit(2)
-
-    cfg_path, tok_path, pth_path, out_path = sys.argv[1:5]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("config")
+    parser.add_argument("tokenizer", help="BPE tokenizer.json or nona_char_v1 vocabulary")
+    parser.add_argument("pth")
+    parser.add_argument("out")
+    parser.add_argument("--char-vocab", help="override tokenizer with a nona_char_v1 vocabulary")
+    args = parser.parse_args()
+    cfg_path, pth_path, out_path = args.config, args.pth, args.out
+    with open(args.char_vocab or args.tokenizer, encoding="utf-8") as f:
+        vocab = json.load(f)
+    is_char = vocab.get("format") == "nona_char_v1"
+    if args.char_vocab and not is_char:
+        parser.error("--char-vocab requires format nona_char_v1")
     t0 = time.time()
 
     with open(cfg_path, "r", encoding="utf-8") as f:
@@ -248,7 +276,16 @@ def main():
     head_dim = int(cfg.get("head_dim", hidden_size // num_heads))
     rms_norm_eps = float(cfg.get("rms_norm_eps", 1e-6))
     rope_theta = float(cfg.get("rope_theta", 1_000_000.0))
-    bos_token_id = 1  # MiniMind3 <|im_start|>
+    bos_token_id = 1
+    if is_char:
+        if vocab["vocab_size"] != vocab_size:
+            parser.error("character vocabulary size differs from model config")
+        bos_token_id = int(cfg.get("bos_token_id", vocab.get("bos_id", 1)))
+        if not 0 <= bos_token_id < vocab_size:
+            parser.error("invalid BOS token")
+        tok_blob = build_char_tokenizer_blob(vocab)
+    else:
+        tok_blob = build_tokenizer_blob(vocab)
 
     print(f"Loading PyTorch ZIP checkpoint (pure numpy): {pth_path}")
     sd = load_pth_zip_numpy(pth_path)
@@ -257,7 +294,8 @@ def main():
     has_qk_norm = "model.layers.0.self_attn.q_norm.weight" in sd
     flags = (FLAG_HAS_QK_NORM if has_qk_norm else 0) | FLAG_TIED_EMBED
 
-    tok_blob = build_tokenizer_blob(tok_path)
+    if is_char:
+        flags |= FLAG_CHAR_TOKENIZER
 
     buf = bytearray(128)  # reserve 128-byte header
 

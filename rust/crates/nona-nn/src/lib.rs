@@ -21,12 +21,14 @@ use crate::kernels::{
     Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES,
 };
 use crate::pool::global_pool;
-use crate::tokenizer::BpeTokenizer;
+use crate::tokenizer::{BpeTokenizer, CharTokenizer, Tokenizer};
 
 pub const NNLM_MAGIC: &[u8; 4] = b"NNLM";
 pub const NNLM_VERSION: u32 = 1;
 const HEADER_SIZE: usize = 128;
 const FLAG_HAS_QK_NORM: u32 = 1 << 0;
+pub const FLAG_TIED_EMBED: u32 = 1 << 1;
+pub const FLAG_CHAR_TOKENIZER: u32 = 1 << 2;
 
 #[derive(Debug, Error)]
 pub enum NnError {
@@ -64,6 +66,10 @@ impl NnlmHeader {
     #[inline]
     pub fn has_qk_norm(&self) -> bool {
         (self.flags & FLAG_HAS_QK_NORM) != 0
+    }
+
+    pub fn is_char_tokenizer(&self) -> bool {
+        (self.flags & FLAG_CHAR_TOKENIZER) != 0
     }
 
     fn parse(bytes: &[u8]) -> Result<Self, NnError> {
@@ -267,7 +273,7 @@ impl Backing {
     }
 }
 
-const MAX_KV_CACHE: usize = 64;
+const MAX_KV_CACHE: usize = 96;
 
 #[derive(Clone, Copy)]
 struct TreeNode {
@@ -276,7 +282,7 @@ struct TreeNode {
     pos: u16,
 }
 
-/// Exact causal linear-prefix KV-cache (`BOS + context + shared candidate prefix`, up to 64 tokens).
+/// Exact causal linear-prefix KV-cache (`BOS + context + shared candidate prefix`, up to 96 tokens).
 struct PrefixKvCache {
     tokens: Vec<u16>,
     k_layers: Vec<Vec<f32>>,
@@ -365,7 +371,7 @@ pub struct NnlmView {
     backing: Backing,
     header: NnlmHeader,
     layer_layout: LayerLayout,
-    tokenizer: BpeTokenizer,
+    tokenizer: Tokenizer,
     /// Precomputed RoPE `cos` / `sin` tables for positions `0..MAX_ROPE_POS`.
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
@@ -416,8 +422,13 @@ impl NnlmView {
         if tok_end > b.len() {
             return Err(NnError::Corrupted("tok bounds"));
         }
-        let tokenizer = BpeTokenizer::from_bytes(&b[header.tok_off..tok_end])
-            .ok_or(NnError::Corrupted("tokenizer table"))?;
+        let blob = &b[header.tok_off..tok_end];
+        let tokenizer = if header.is_char_tokenizer() {
+            CharTokenizer::from_bytes(blob, header.vocab_size).map(Tokenizer::Char)
+        } else {
+            BpeTokenizer::from_bytes(blob).map(Box::new).map(Tokenizer::Bpe)
+        }
+        .ok_or(NnError::Corrupted("tokenizer table"))?;
 
         let emb_bytes = header
             .vocab_size
@@ -598,7 +609,8 @@ impl NnlmView {
         if !context_prefix.is_empty() {
             sc.tok_buf.clear();
             self.tokenizer.encode(context_prefix, &mut sc.tok_buf);
-            let start = sc.tok_buf.len().saturating_sub(12);
+            let window = if self.header.is_char_tokenizer() { 32 } else { 12 };
+            let start = sc.tok_buf.len().saturating_sub(window);
             for i in start..sc.tok_buf.len() {
                 let tid = sc.tok_buf[i];
                 let next_pos = (sc.nodes[ctx_root].pos as usize + 1).min(MAX_ROPE_POS - 1) as u16;
@@ -1194,7 +1206,7 @@ mod tests {
         assert!(NnlmView::from_bytes(b"NOPE".to_vec()).is_err());
     }
 
-    fn build_synthetic_nnlm() -> NnlmView {
+    fn build_synthetic_nnlm(chars: bool) -> NnlmView {
         let vocab_size = 64usize;
         let hidden_size = 64usize;
         let intermediate_size = 128usize;
@@ -1203,7 +1215,7 @@ mod tests {
         let num_kv_heads = 1usize;
         let head_dim = 32usize;
         let bos_token_id = 0u32;
-        let flags = FLAG_HAS_QK_NORM;
+        let mut flags = FLAG_HAS_QK_NORM;
         let q_dim = num_heads * head_dim;
         let kv_dim = num_kv_heads * head_dim;
 
@@ -1212,6 +1224,11 @@ mod tests {
         for b in 0..256usize {
             let tid = (1 + (b % 62)) as u16;
             tok_blob[b * 2..b * 2 + 2].copy_from_slice(&tid.to_le_bytes());
+        }
+
+        if chars {
+            flags |= FLAG_CHAR_TOKENIZER | FLAG_TIED_EMBED;
+            tok_blob = tokenizer::CTOK.to_vec();
         }
 
         let push_align64 = |v: &mut Vec<u8>| {
@@ -1314,8 +1331,26 @@ mod tests {
     }
 
     #[test]
+    fn char_context_and_ranking() {
+        let model = build_synthetic_nnlm(true);
+        assert!(model.header.is_char_tokenizer());
+        let ctx = "的".repeat(24);
+        let candidates = ["的的", "的A", "的?"];
+        let cold = model.score_candidates(&ctx, &candidates);
+        assert_eq!(cold, model.score_candidates(&ctx, &candidates));
+        let ranked = model.score_candidates_for_ranking(&ctx, &candidates);
+        for i in 0..3 {
+            for j in 0..i {
+                assert_eq!(cold[i].total_cmp(&cold[j]), ranked[i].total_cmp(&ranked[j]));
+            }
+        }
+        let changed = format!("{}{}", "A".repeat(12), "的".repeat(12));
+        assert_ne!(cold, model.score_candidates(&changed, &candidates));
+    }
+
+    #[test]
     fn test_prefix_kv_cache_and_ranking_skip_exact_parity() {
-        let model = build_synthetic_nnlm();
+        let model = build_synthetic_nnlm(false);
 
         // 1. Warm cache with context + prefix, then extend candidates sharing the prefix
         let cands_a = ["abcdef", "abcxyz", "abcmno"];
@@ -1356,7 +1391,7 @@ mod tests {
 
     #[test]
     fn test_nnlm_header_rejects_invalid_hyperparameters() {
-        let model = build_synthetic_nnlm();
+        let model = build_synthetic_nnlm(false);
         let good = model.backing.as_bytes().to_vec();
 
         // rms_norm_eps <= 0

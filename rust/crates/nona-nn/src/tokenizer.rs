@@ -1,6 +1,74 @@
-//! Zero-dependency GPT-2 ByteLevel BPE tokenizer loaded directly from `.nnlm` binary table.
+//! Character and GPT-2 ByteLevel BPE tokenizers loaded directly from `.nnlm` binary table.
 
 use rustc_hash::FxHashMap;
+
+pub(crate) enum Tokenizer {
+    Bpe(Box<BpeTokenizer>),
+    Char(CharTokenizer),
+}
+
+impl Tokenizer {
+    pub fn encode(&self, text: &str, out: &mut Vec<u16>) {
+        match self {
+            Self::Bpe(tok) => tok.encode(text, out),
+            Self::Char(tok) => tok.encode(text, out),
+        }
+    }
+}
+
+pub struct CharTokenizer {
+    unk_id: u16,
+    char_to_id: FxHashMap<char, u16>,
+}
+
+impl CharTokenizer {
+    pub fn from_bytes(blob: &[u8], vocab_size: usize) -> Option<Self> {
+        if blob.len() < 12 || &blob[..4] != b"CTOK" || blob[6..8] != [0, 0] {
+            return None;
+        }
+        let unk_id = u16::from_le_bytes(blob[4..6].try_into().ok()?);
+        let count = u32::from_le_bytes(blob[8..12].try_into().ok()?) as usize;
+        if unk_id as usize >= vocab_size || blob.len() - 12 != count.checked_mul(6)? {
+            return None;
+        }
+        let mut char_to_id = FxHashMap::default();
+        for entry in blob[12..].chunks_exact(6) {
+            let ch = char::from_u32(u32::from_le_bytes(entry[..4].try_into().ok()?))?;
+            let id = u16::from_le_bytes([entry[4], entry[5]]);
+            if id as usize >= vocab_size {
+                return None;
+            }
+            char_to_id.insert(ch, id);
+        }
+        Some(Self { unk_id, char_to_id })
+    }
+
+    pub fn encode(&self, text: &str, out: &mut Vec<u16>) {
+        for ch in text.chars() {
+            out.push(*self.char_to_id.get(&ch).unwrap_or(&self.unk_id));
+        }
+    }
+}
+
+// build_nnlm.py: <4sHHI followed by <IH for each of 的 and A.
+#[cfg(test)]
+pub(crate) const CTOK: &[u8] = b"CTOK\x03\0\0\0\x02\0\0\0\x84\x76\0\0\x04\0A\0\0\0\x05\0";
+
+#[test]
+fn character_table_and_invalid_entries() {
+    let tok = CharTokenizer::from_bytes(CTOK, 6).unwrap();
+    let mut out = vec![];
+    tok.encode("", &mut out);
+    assert!(out.is_empty());
+    tok.encode("的A🦀", &mut out);
+    assert_eq!(out, [4, 5, 3]);
+    assert!(CharTokenizer::from_bytes(&CTOK[..23], 6).is_none());
+    for (offset, byte) in [(0, 0), (4, 6), (6, 1), (8, 0), (13, 0xd8), (16, 6)] {
+        let mut bad = CTOK.to_vec();
+        bad[offset] = byte;
+        assert!(CharTokenizer::from_bytes(&bad, 6).is_none());
+    }
+}
 
 pub struct BpeTokenizer {
     byte_to_id: [u16; 256],

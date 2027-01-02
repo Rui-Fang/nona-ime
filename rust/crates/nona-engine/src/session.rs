@@ -551,20 +551,31 @@ impl NonaSession {
         if four {
             front.extend(next);
         }
-        front.extend(cuts.iter().take(if four { 1 } else { 2 }).map(|c| c.0));
-        if !four {
-            front.extend(next);
-        }
+        front.extend(cuts.iter().map(|c| c.0));
         let offset = self
             .candidates
             .iter()
             .take_while(|c| c.source == CandidateSource::CustomPhrase)
             .count();
+        let tail = offset + front.len();
         for (slot, index) in front.into_iter().enumerate() {
             let rest = &mut self.display_order[offset + slot..];
             let pos = rest.iter().position(|&i| i == index).unwrap();
             rest[..=pos].rotate_right(1);
         }
+
+        // Stable groups keep the decoder's order within each band. Only the
+        // projection changes, so selection and forgetting use the same slots.
+        let max_short = if four { 3 } else { 4 };
+        self.display_order[tail..].sort_by_key(|&i| {
+            let c = &self.candidates[i];
+            match (c.source, c.display.chars().count()) {
+                (CandidateSource::Sentence, _) => 2,
+                (CandidateSource::PrefixWord, 1) => 1,
+                (_, len) if len > max_short => 2,
+                _ => 0,
+            }
+        });
     }
 
     pub fn preedit_spans(&self) -> &[PreeditSpan] {
@@ -2812,6 +2823,62 @@ ngram 3=0
     }
 
     #[test]
+    fn eight_chars_show_short_choices_before_secondary_sentences() {
+        let mut s = beam_session(true);
+        let display = |s: &NonaSession| {
+            s.display_candidates().map(|c| c.display.clone()).collect::<Vec<_>>()
+        };
+        for ch in "leseleseleseles".chars() {
+            s.push_char(ch);
+        }
+        let before = display(&s);
+        s.push_char('e');
+        let top = s.candidates[0].clone();
+        assert_eq!(top.display.chars().count(), 8);
+        s.candidates.retain(|c| c.source == CandidateSource::PrefixWord);
+        for i in 0..16 {
+            let mut c = top.clone();
+            c.display = format!("问题还是没有解{i}");
+            s.candidates.insert(i, c);
+        }
+        for word in ["长词放在后", "文体", "真题", "问替", "问", "文", "稳", "温", "纹", "闻", "吻", "蚊", "雯", "韦", "我", "无"] {
+            let mut c = top.clone();
+            c.source = CandidateSource::PrefixWord;
+            c.display = word.into();
+            c.raw_simplified = word.into();
+            s.candidates.push(c);
+        }
+        let sentences = |s: &NonaSession| {
+            s.internal_sentence_candidates().iter().map(|c| c.display.clone()).collect::<Vec<_>>()
+        };
+        let expected = sentences(&s);
+        s.cached_tail_state = None;
+        s.rebuild_display_order();
+        assert_eq!(sentences(&s), expected);
+        assert_eq!(expected.len(), 16);
+        let mut indices = s.display_order().to_vec();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..s.candidates.len()).collect::<Vec<_>>());
+        let visible: Vec<_> = s.display_candidates().take(16).collect();
+        assert_eq!(visible[0].display, expected[0]);
+        assert_eq!(visible.len(), 16);
+        let mut singles = false;
+        for c in &visible[1..] {
+            assert_eq!(c.source, CandidateSource::PrefixWord);
+            let len = c.display.chars().count();
+            assert!((1..=4).contains(&len));
+            if singles {
+                assert_eq!(len, 1);
+            }
+            singles |= len == 1;
+        }
+        assert!(singles);
+        assert!((2..=3).contains(&visible[1].display.chars().count()));
+        assert!(s.backspace());
+        assert_eq!(display(&s), before);
+    }
+
+    #[test]
     fn four_chars_keep_custom_and_two_sentences_before_prefix() {
         let cfg = EngineConfig {
             input_mode: InputMode::ChineseQwerty,
@@ -2835,7 +2902,7 @@ ngram 3=0
         s.cached_tail_state = None;
         s.rebuild_display_order();
         let labels: Vec<_> = s.display_candidates().take(5).map(|c| c.display.as_str()).collect();
-        assert_eq!(labels, ["自定义", "乐色乐色", "其他候选", "乐色", "其他选择"]);
+        assert_eq!(labels, ["自定义", "乐色乐色", "其他候选", "乐色", "乐"]);
         s.user.learn_bigram("测试", "乐色", 1000);
         assert!(s.forget_candidate(3));
         assert!(s.user.predict_next_words("测试", 4).is_empty());
@@ -3014,6 +3081,30 @@ ngram 3=0
     }
 
     #[test]
+    fn snapshot_neural_eligibility_rejects_one_key_even_with_context() {
+        let mut s = beam_session(true);
+        s.config.neural_gate_mode = NeuralGateMode::Contextual;
+        s.set_surrounding_text("前文");
+        let eligible = |s: &mut NonaSession| {
+            let mut buf = [0u8; 4096];
+            assert!(crate::encode_snapshot_to_buf(s, 8, &mut buf) >= 32);
+            let flags = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            flags & crate::snapshot::FLAG_NEURAL_ELIGIBLE != 0
+        };
+        s.push_char('l');
+        assert_eq!(s.neural_gate_reason(), "input_lt_2");
+        assert!(!eligible(&mut s));
+        assert!(s.prepare_neural_rescore(s.revision).is_none());
+        for ch in "ese".chars() {
+            s.push_char(ch);
+        }
+        assert_eq!(s.neural_gate_reason(), "none");
+        assert!(eligible(&mut s));
+        s.config.enable_neural_rescore = false;
+        assert!(!eligible(&mut s));
+    }
+
+    #[test]
     fn neural_modes_match_job_eligibility() {
         // Minimal zero-weight NNLM with a byte table and one 32-wide layer.
         let mut bytes = vec![0u8; 9216];
@@ -3175,10 +3266,12 @@ ngram 3=0
         assert_eq!(indices, (0..s.candidates.len()).collect::<Vec<_>>());
         assert_eq!(s.display_candidate(1).unwrap().display, "乐色");
         assert_eq!(s.display_candidate(2).unwrap().display, "乐色乐色");
-        assert_eq!(s.display_order()[3], 1);
+        assert_eq!(s.display_candidate(3).unwrap().display, "乐");
+        let second_slot = s.display_order().iter().position(|&i| i == 1).unwrap();
+        assert!(second_slot > 3);
         assert!(s.apply_neural_rescore(s.revision, &[0, 1], &[-10.0, 0.0]));
         assert_eq!(s.internal_sentence_candidates()[0].display, "乐色乐色其他");
-        assert_eq!(s.display_candidate(3).unwrap().display, "乐色乐色乐色");
+        assert_eq!(s.display_candidate(second_slot).unwrap().display, "乐色乐色乐色");
         let mut buf = [0; 1024];
         let n = crate::encode_snapshot_to_buf(&mut s, 2, &mut buf);
         assert!(buf[..n].ends_with("乐色".as_bytes()));
@@ -3627,6 +3720,9 @@ impl NonaSession {
             || !self.stroke_filter.is_empty()
         {
             return "disabled";
+        }
+        if self.decoder.input().len() < 2 {
+            return "input_lt_2";
         }
         let Some(first) = self.candidates.first() else {
             return "less_than_2_sents";

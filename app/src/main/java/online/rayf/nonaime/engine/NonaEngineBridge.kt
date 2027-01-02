@@ -25,6 +25,7 @@ object NonaEngineBridge {
     const val FLAG_HAS_LOCKS = 1 shl 1
     const val FLAG_IS_CHAIZI = 1 shl 2
     const val FLAG_HAS_COMMIT = 1 shl 3
+    const val FLAG_NEURAL_ELIGIBLE = 1 shl 4
 
     const val EVENT_PUSH_CHAR = 1
     const val EVENT_BACKSPACE = 2
@@ -37,6 +38,7 @@ object NonaEngineBridge {
     const val EVENT_CLEAR_STROKE = 9
     const val EVENT_REFRESH = 10
     const val EVENT_FORGET_CANDIDATE = 11
+    const val EVENT_APPLY_RESCORE = 12
 
     const val USER_OP_ADD_WORD = 1
     const val USER_OP_REMOVE_WORD = 2
@@ -84,12 +86,7 @@ object NonaEngineBridge {
     ): Int
 
     @JvmStatic
-    external fun nativeRescoreAsync(
-        handle: Long,
-        expectedRev: Long,
-        maxCands: Int,
-        outBuf: ByteBuffer
-    ): Int
+    external fun nativeRescoreAsync(handle: Long, expectedRev: Long): Int
 
     @JvmStatic
     external fun nativeUpdateConfig(
@@ -216,6 +213,7 @@ object NonaEngineBridge {
             }
 
             EngineSnapshot(
+                neuralEligible = (flags and FLAG_NEURAL_ELIGIBLE) != 0,
                 composing = (flags and FLAG_COMPOSING) != 0,
                 hasLocks = (flags and FLAG_HAS_LOCKS) != 0,
                 isChaizi = (flags and FLAG_IS_CHAIZI) != 0,

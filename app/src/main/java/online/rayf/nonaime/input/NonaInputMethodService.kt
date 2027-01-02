@@ -410,9 +410,9 @@ class NonaInputMethodService : LifecycleInputMethodService() {
 
     fun isTextSelecting(): Boolean = isSelecting
 
-    fun readSurroundingContextBeforeCursor(): String = runCatching {
-        SurroundingContextExtractor.extractContextBeforeCursor(currentInputConnection)
-    }.getOrDefault("")
+    // InputView normalizes the host window and local commits with the same limit.
+    fun readSurroundingContextBeforeCursor(): String =
+        peekTextBeforeCursor(SurroundingContextExtractor.COMMITTED_TAIL_CHARS)
 
     fun peekCharBeforeCursor(): Char? = runCatching {
         currentInputConnection?.getTextBeforeCursor(1, 0)?.firstOrNull()

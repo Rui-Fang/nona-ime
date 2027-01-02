@@ -54,6 +54,15 @@ class SurroundingContextExtractorTest {
     }
 
     @Test
+    fun committedTailTracksLocalPunctuationAndParagraphChanges() {
+        val before = "文".repeat(40)
+        val tail = SurroundingContextExtractor.committedTail(before, "3。")
+        assertEquals("文".repeat(38) + "3。", tail)
+        assertEquals(SurroundingContextExtractor.committedTail(before + "3。"), tail)
+        assertEquals("下一行", SurroundingContextExtractor.committedTail(tail, "\n下一行"))
+    }
+
+    @Test
     fun extractContextBoundsToMaxChars() {
         val longLine = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十甲乙丙丁"
         val res = SurroundingContextExtractor.extractContext(longLine, maxChars = 10)

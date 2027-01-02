@@ -6,23 +6,20 @@ package online.rayf.nonaime.engine
 
 import kotlin.math.roundToLong
 
-/**
- * Cadence-adaptive debounce timer centered around ~80 ms for background neural sentence rescoring.
- *
- * - Normal typing cadence (130–180 ms/key): 80 ms debounce.
- * - Rapid typing burst (<130 ms/key): smoothly extends up to 115 ms so consecutive keystrokes
- *   supersede intermediate timers and run the neural model once at the end of a burst.
- * - Slower deliberate typing (>180 ms/key): trims down toward 70 ms for prompt candidate updates.
- */
+/** Wait past the next expected key during a burst, then rescore once at the pause. */
 class AdaptiveRescoreCadence {
 
     var emaInterKeyMs: Float = DEFAULT_EMA_MS
         private set
     private var lastKeyUptimeMs: Long = 0L
+    private var burstDelayMs = 0L
 
     fun onKeystroke(uptimeMs: Long) {
+        burstDelayMs = 0L
         if (lastKeyUptimeMs > 0L) {
             val dt = uptimeMs - lastKeyUptimeMs
+            // A 115 ms timer alone would fire between normal 130–180 ms keystrokes.
+            if (dt in 1L..180L) burstDelayMs = if (dt < 130L) 155L else 195L
             if (dt in MIN_INTERVAL_MS..MAX_INTERVAL_MS) {
                 emaInterKeyMs = emaInterKeyMs * (1f - EMA_ALPHA) + dt * EMA_ALPHA
             }
@@ -32,9 +29,10 @@ class AdaptiveRescoreCadence {
 
     fun resetBurst() {
         lastKeyUptimeMs = 0L
+        burstDelayMs = 0L
     }
 
-    fun computeDelayMs(): Long = computeDelayMs(emaInterKeyMs)
+    fun computeDelayMs(): Long = maxOf(burstDelayMs, computeDelayMs(emaInterKeyMs))
 
     companion object {
         const val DEFAULT_EMA_MS = 140f
@@ -46,9 +44,9 @@ class AdaptiveRescoreCadence {
         fun computeDelayMs(emaMs: Float): Long {
             val clamped = emaMs.coerceIn(60f, 300f)
             return when {
-                clamped < 130f -> (80f + (130f - clamped) * 0.50f).roundToLong().coerceIn(80L, 115L)
-                clamped > 180f -> (80f - (clamped - 180f) * 0.10f).roundToLong().coerceIn(70L, 80L)
-                else -> 80L
+                clamped < 130f -> (115f + (130f - clamped) * 4f / 7f).roundToLong()
+                clamped > 180f -> (115f - (clamped - 180f) * 0.25f).roundToLong().coerceAtLeast(95L)
+                else -> 115L
             }
         }
     }

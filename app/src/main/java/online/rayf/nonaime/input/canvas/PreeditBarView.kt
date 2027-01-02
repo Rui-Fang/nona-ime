@@ -57,10 +57,11 @@ class PreeditBarView(context: Context) : View(context) {
     }
 
     fun updateSpans(newSpans: List<PreeditSpan>) {
+        val targetVis = if (newSpans.isEmpty()) INVISIBLE else VISIBLE
+        if (spans == newSpans && visibility == targetVis) return
         spans = newSpans
-        val shouldShow = spans.isNotEmpty()
-        visibility = if (shouldShow) VISIBLE else INVISIBLE
-        if (shouldShow) {
+        visibility = targetVis
+        if (targetVis == VISIBLE) {
             invalidate()
         }
     }

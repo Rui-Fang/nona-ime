@@ -25,6 +25,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Clone, Debug)]
 struct BuildAssetsConfig {
+    prebuilt_lm: Option<PathBuf>,
     alpha_up: f32,
     alpha_down: f32,
     oov_lm_cap: usize,
@@ -42,6 +43,7 @@ struct BuildAssetsConfig {
 impl Default for BuildAssetsConfig {
     fn default() -> Self {
         Self {
+            prebuilt_lm: None,
             alpha_up: 0.25,
             alpha_down: 0.55,
             oov_lm_cap: 200_000,
@@ -62,7 +64,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("Usage:");
-        eprintln!("  nona-cli build-assets <raw_dir> <repo_data_dir> <out_dir> [options]");
+        eprintln!("  nona-cli build-assets <raw_dir> <repo_data_dir> <out_dir> [--prebuilt-lm <path>] [options]");
         eprintln!("  nona-cli compile-dict <input.(yaml|scel|dict|txt)> <out.ndict>");
         eprintln!("  nona-cli bench <assets_dir> <zh_t9_bench_v1.tsv> [--mode t9|qwerty] [--extra <extra.ndict>]");
         eprintln!("  nona-cli mine-nbest <assets_dir> --in queries.jsonl --out candidates.jsonl [--threads 16] [--nbest 16] [--beam 24] [--frame 36]");
@@ -81,7 +83,7 @@ fn main() {
         "diagnose" | "diagnose-v3" => cmd_diagnose(&args),
         "build-assets" => {
             if args.len() < 5 {
-                eprintln!("Usage: nona-cli build-assets <raw_dir> <repo_data_dir> <out_dir> [options]");
+                eprintln!("Usage: nona-cli build-assets <raw_dir> <repo_data_dir> <out_dir> [--prebuilt-lm <path>] [options]");
                 std::process::exit(2);
             }
             let raw_dir = PathBuf::from(&args[2]);
@@ -91,6 +93,10 @@ fn main() {
             let mut i = 5;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--prebuilt-lm" if i + 1 < args.len() => {
+                        cfg.prebuilt_lm = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
                     "--alpha" if i + 1 < args.len() => {
                         cfg.alpha_up = args[i + 1].parse().expect("parse --alpha");
                         i += 2;
@@ -418,6 +424,256 @@ fn auto_phoneticize(word: &str, char_syl: &FxHashMap<char, SyllableId>) -> Optio
     }
 }
 
+fn build_arpa_lm(
+    cfg: &BuildAssetsConfig,
+    arpa_path: &Path,
+    nlm_path: &Path,
+    rime_word_max_wt: &FxHashMap<String, f64>,
+    modern_word_max_wt: &FxHashMap<String, f64>,
+) -> (NlmView, FxHashMap<String, f32>, f32) {
+    let (lm_unis, unk_prob) = scan_arpa_unigrams(arpa_path);
+    let use_wanxiang_oracle = !modern_word_max_wt.is_empty();
+    // Use Simplified-curated rime-ice as primary calibration oracle for existing ARPA words
+    // (preserving 76.5% QWERTY / 58.8% T9 accuracy on zh_t9_bench_v1 without literary/variant leaks),
+    // and use 2026 wanxiang (zi+jichu) for modern OOV word injection, high-frequency spoken 3-4 char
+    // lifts (where rime-ice under-weights them), and modern compound bigram mining.
+    let wx_qmap = if use_wanxiang_oracle {
+        Some(QuantileMapper::build(modern_word_max_wt, &lm_unis))
+    } else {
+        None
+    };
+    let rime_qmap = QuantileMapper::build(rime_word_max_wt, &lm_unis);
+    let mut unigram_blend: FxHashMap<String, f32> = FxHashMap::default();
+    let mut oov_best_q: FxHashMap<String, (f32, usize)> = FxHashMap::default();
+
+    // 2a. Blend existing ARPA unigrams via Simplified-curated rime-ice (plus wanxiang lift on
+    //     3-4 char high-frequency spoken words like `哈哈哈`, `为什么`, `是什么`, `怎么样`, `不好意思`).
+    if cfg.with_rime_ice {
+        for (w, &wt) in rime_word_max_wt {
+            let clen = w.chars().count();
+            if clen == 0 || clen > 8 || !is_pure_cjk(w) {
+                continue;
+            }
+            if let Some(&lm_p) = lm_unis.get(w) {
+                if clen == 1 && lm_p >= -5.2 {
+                    continue;
+                }
+                let cap = if clen == 1 { 980 } else { 995 };
+                let mut target = rime_qmap.map(clen, wt, cap);
+                // For 3-4 char words, use 2026 wanxiang to:
+                // (1) lift top spoken 3-4 char phrases (`wwt >= 15k`, e.g. `哈哈哈`, `不好意思`, `没关系`)
+                //     with ~0.70 probability-space weight;
+                // (2) gently damp extreme 2015 news-inflated outliers (`lm_p > -4.8 && wx_t < lm_p - 0.6`,
+                //     e.g. `共和国` at -4.257 vs 2026 quantile -5.379) without touching any 1-2 char words;
+                // (3) prevent rime-ice from lifting other 3-4 char words above their 2026 wanxiang rank.
+                let mut allow_down = false;
+                if (3..=4).contains(&clen) {
+                    if let (Some(wq), Some(&wwt)) = (&wx_qmap, modern_word_max_wt.get(w)) {
+                        let wx_t = wq.map(clen, wwt, 999);
+                        if wwt >= 15_000.0 {
+                            let boost_for_alpha = (0.70f32 / cfg.alpha_up.max(0.05)).log10().max(0.0);
+                            target = target.max(wx_t + boost_for_alpha);
+                        } else if lm_p > -4.8 && wx_t < lm_p - 0.6 {
+                            target = wx_t;
+                            allow_down = true;
+                        } else {
+                            target = target.min(wx_t);
+                        }
+                    }
+                }
+                if target > lm_p || allow_down {
+                    unigram_blend.insert(w.clone(), target);
+                }
+            } else if wt >= 5.0 {
+                let q = rime_qmap.map(clen, wt, 990);
+                oov_best_q
+                    .entry(w.clone())
+                    .and_modify(|e| {
+                        if q > e.0 {
+                            e.0 = q;
+                        }
+                    })
+                    .or_insert((q, clen));
+            }
+        }
+    }
+
+    // 2b. Add 2026 modern OOV words from wanxiang jichu (e.g. `大模型`, `预制菜`, `具身智能`, `深度求索`,
+    //     `智驾`, `社牛`, `折叠屏`, `霸王茶姬`, `蜜雪冰城`, `情绪价值`, `笑死我了`, `永远的神`).
+    //     Filter out redundant compositional corpus chunks (`自己的`, `如果你`, `我觉得`, etc.) whose
+    //     existing LM composition score is already high (`q - comp < 1.5`), so they neither crowd out
+    //     genuine modern entities nor fragment 3-gram context on normal sentences.
+    if let Some(ref wq) = wx_qmap {
+        for (w, &wt) in modern_word_max_wt {
+            let clen = w.chars().count();
+            if clen < 2 || clen > 8 || !is_pure_cjk(w) {
+                continue;
+            }
+            if lm_unis.contains_key(w) {
+                continue;
+            }
+            let min_wt = if clen == 2 { 25.0 } else { 40.0 };
+            if wt < min_wt {
+                continue;
+            }
+            let q = wq.map(clen, wt, 990);
+            if clen >= 3 && !rime_word_max_wt.contains_key(w) {
+                let comp = best_lm_composition(w, &lm_unis, unk_prob);
+                let gain = q - comp;
+                let starts_or_ends_func = w.starts_with(['的', '了', '吗', '呢', '吧'])
+                    || w.ends_with(['的', '吗', '呢', '吧']);
+                let min_gain = if starts_or_ends_func { 2.6 } else { 1.5 };
+                if gain < min_gain {
+                    continue;
+                }
+            }
+            oov_best_q
+                .entry(w.clone())
+                .and_modify(|e| {
+                    if q > e.0 {
+                        e.0 = q;
+                    }
+                })
+                .or_insert((q, clen));
+        }
+    }
+
+    // Per-length OOV quota sorted purely by calibrated quantile `q` (after filtering out redundant
+    // compositional chunks above), so high-frequency modern entities cleanly outrank rare noise.
+    let mut oov_by_bucket: [Vec<(f32, String, usize)>; 4] = Default::default();
+    for (w, (q, clen)) in oov_best_q {
+        oov_by_bucket[len_bucket(clen)].push((q, w, clen));
+    }
+    let max_free_slots = (524_287usize.saturating_sub(lm_unis.len() + 64)).min(cfg.oov_lm_cap);
+    let bucket_caps = [
+        5_000usize.min(max_free_slots),
+        55_000usize.min(max_free_slots),
+        70_000usize.min(max_free_slots),
+        70_000usize.min(max_free_slots),
+    ];
+    let mut extra_oov_unigrams: Vec<(String, f32)> = Vec::with_capacity(max_free_slots);
+    let mut lm_vocab_preview: FxHashSet<String> = lm_unis.keys().cloned().collect();
+    for (b, list) in oov_by_bucket.iter_mut().enumerate() {
+        list.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let cap = bucket_caps[b].min(max_free_slots.saturating_sub(extra_oov_unigrams.len()));
+        for &(q, ref w, clen) in list.iter().take(cap) {
+            let calibrated = match clen {
+                1 => q.clamp(-7.5, -4.8),
+                2 => q.clamp(-7.5, -5.0),
+                3 => (q - 0.35).clamp(-8.0, -5.3),
+                _ => {
+                    let extra_len = (clen - 3) as f32;
+                    let ceil = -5.8 + cfg.oov_len_slope * extra_len;
+                    (q - 0.65 + cfg.oov_len_slope * extra_len).clamp(-12.5, ceil)
+                }
+            };
+            lm_vocab_preview.insert(w.clone());
+            extra_oov_unigrams.push((w.clone(), calibrated));
+        }
+    }
+
+    // 2b. Mine high-confidence modern compound bigrams `(w1, w2)` from wanxiang jichu 3-6 char phrases
+    // using maximum-product split dominance (rejects false splits like `你好+看` from `你+好看`).
+    let mut extra_bigrams: Vec<(String, String, f32)> = Vec::new();
+    if use_wanxiang_oracle {
+        let mut bi_counts: FxHashMap<String, FxHashMap<String, f64>> = FxHashMap::default();
+        let mut out_totals: FxHashMap<String, f64> = FxHashMap::default();
+        for (phrase, &wt) in modern_word_max_wt {
+            if wt < 20.0 || !is_pure_cjk(phrase) {
+                continue;
+            }
+            let chars: Vec<char> = phrase.chars().collect();
+            let n = chars.len();
+            if !(3..=6).contains(&n) {
+                continue;
+            }
+            // Find top-2 binary splits `phrase = w1 + w2` by `count(w1) * count(w2)`
+            let mut best_prod = 0.0f64;
+            let mut second_prod = 0.0f64;
+            let mut best_split: Option<(String, String)> = None;
+            for k in 1..n {
+                let w1: String = chars[..k].iter().collect();
+                let w2: String = chars[k..].iter().collect();
+                let Some(&c1) = modern_word_max_wt.get(&w1) else { continue };
+                let Some(&c2) = modern_word_max_wt.get(&w2) else { continue };
+                let prod = c1 * c2;
+                if prod > best_prod {
+                    second_prod = best_prod;
+                    best_prod = prod;
+                    best_split = Some((w1, w2));
+                } else if prod > second_prod {
+                    second_prod = prod;
+                }
+            }
+            // Require clear split dominance (>= 1.5x over runner-up) and both pieces in final LM vocab
+            if let Some((w1, w2)) = best_split {
+                if best_prod > 0.0
+                    && (second_prod == 0.0 || best_prod >= 1.5 * second_prod)
+                    && lm_vocab_preview.contains(&w1)
+                    && lm_vocab_preview.contains(&w2)
+                {
+                    *bi_counts.entry(w1.clone()).or_default().entry(w2).or_insert(0.0) += wt;
+                    *out_totals.entry(w1).or_insert(0.0) += wt;
+                }
+            }
+        }
+        for (w1, inner) in bi_counts {
+            let total = out_totals.get(&w1).copied().unwrap_or(1.0);
+            let mut ranked: Vec<(String, f64)> = inner
+                .into_iter()
+                .filter(|(_, c)| *c >= 30.0)
+                .collect();
+            ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (w2, c) in ranked.into_iter().take(24) {
+                // Conservative damped conditional log10 prob (inserted ONLY where absent from ARPA)
+                let p = ((c / (total + 200.0)).log10() as f32 - 0.35).clamp(-4.4, -0.8);
+                extra_bigrams.push((w1.clone(), w2, p));
+            }
+        }
+        println!(
+            "Mined {} modern compound bigrams from wanxiang jichu (dominance>=1.5x)",
+            extra_bigrams.len()
+        );
+    }
+    drop(lm_vocab_preview);
+
+    // 3. Compile base.nlm (unpruned ARPA + two-way modern unigram calibration + OOV + modern bigrams)
+    let t_lm = Instant::now();
+    let lm_opts = ArpaCompileOptions {
+        min_bigram_prob: cfg.prune_bi,
+        min_trigram_prob: cfg.prune_tri,
+        predict_top_k: 12,
+    };
+    let nlm_sz = compile_arpa_to_file_calibrated(
+        arpa_path,
+        nlm_path,
+        &lm_opts,
+        if !unigram_blend.is_empty() && (cfg.alpha_up > 0.0 || cfg.alpha_down > 0.0) {
+            Some(&unigram_blend)
+        } else {
+            None
+        },
+        cfg.alpha_up,
+        cfg.alpha_down,
+        &extra_oov_unigrams,
+        &extra_bigrams,
+    )
+    .expect("compile base.nlm");
+    let lm_view = NlmView::from_file(nlm_path).expect("verify base.nlm");
+    println!(
+        "Built base.nlm: vocab={} (blended={}, oov_injected={}) bos={} eos={} unk={} -> {:.2} MB in {:.2}s",
+        lm_view.vocab_count(),
+        unigram_blend.len(),
+        extra_oov_unigrams.len(),
+        lm_view.bos_id(),
+        lm_view.eos_id(),
+        lm_view.unk_id(),
+        nlm_sz as f64 / 1_048_576.0,
+        t_lm.elapsed().as_secs_f64()
+    );
+    (lm_view, lm_unis, unk_prob)
+}
+
 fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path, cfg: &BuildAssetsConfig) {
     std::fs::create_dir_all(out_dir).expect("create out_dir");
     println!("BuildAssetsConfig: {:?}", cfg);
@@ -435,7 +691,6 @@ fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path, cfg: &Build
     );
 
     // 2. Load modern 2026 wanxiang (zi + jichu, CC-BY-4.0) & rime-ice (8105 + base) frequency tables
-    let arpa_path = raw_dir.join("extracted/lm_sc.arpa");
     let rime_cn = raw_dir.join("rime-ice/cn_dicts");
     let wx_dicts_a = raw_dir.join("wanxiang/dicts_unzipped/dicts");
     let wx_dicts_b = raw_dir.join("wanxiang/dicts");
@@ -446,7 +701,6 @@ fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path, cfg: &Build
     } else {
         None
     };
-    let (lm_unis, unk_prob) = scan_arpa_unigrams(&arpa_path);
 
     let rime_8105 = if cfg.with_rime_ice && rime_cn.join("8105.dict.yaml").is_file() {
         load_rime_yaml_single_raw(rime_cn.join("8105.dict.yaml")).expect("load 8105.dict.yaml")
@@ -521,245 +775,25 @@ fn cmd_build_assets(raw_dir: &Path, data_dir: &Path, out_dir: &Path, cfg: &Build
         }
     }
 
-    // Use Simplified-curated rime-ice as primary calibration oracle for existing ARPA words
-    // (preserving 76.5% QWERTY / 58.8% T9 accuracy on zh_t9_bench_v1 without literary/variant leaks),
-    // and use 2026 wanxiang (zi+jichu) for modern OOV word injection, high-frequency spoken 3-4 char
-    // lifts (where rime-ice under-weights them), and modern compound bigram mining.
-    let wx_qmap = if use_wanxiang_oracle {
-        Some(QuantileMapper::build(&modern_word_max_wt, &lm_unis))
-    } else {
-        None
-    };
-    let rime_qmap = QuantileMapper::build(&rime_word_max_wt, &lm_unis);
-    let mut unigram_blend: FxHashMap<String, f32> = FxHashMap::default();
-    let mut oov_best_q: FxHashMap<String, (f32, usize)> = FxHashMap::default();
-
-    // 2a. Blend existing ARPA unigrams via Simplified-curated rime-ice (plus wanxiang lift on
-    //     3-4 char high-frequency spoken words like `哈哈哈`, `为什么`, `是什么`, `怎么样`, `不好意思`).
-    if cfg.with_rime_ice {
-        for (w, &wt) in &rime_word_max_wt {
-            let clen = w.chars().count();
-            if clen == 0 || clen > 8 || !is_pure_cjk(w) {
-                continue;
-            }
-            if let Some(&lm_p) = lm_unis.get(w) {
-                if clen == 1 && lm_p >= -5.2 {
-                    continue;
-                }
-                let cap = if clen == 1 { 980 } else { 995 };
-                let mut target = rime_qmap.map(clen, wt, cap);
-                // For 3-4 char words, use 2026 wanxiang to:
-                // (1) lift top spoken 3-4 char phrases (`wwt >= 15k`, e.g. `哈哈哈`, `不好意思`, `没关系`)
-                //     with ~0.70 probability-space weight;
-                // (2) gently damp extreme 2015 news-inflated outliers (`lm_p > -4.8 && wx_t < lm_p - 0.6`,
-                //     e.g. `共和国` at -4.257 vs 2026 quantile -5.379) without touching any 1-2 char words;
-                // (3) prevent rime-ice from lifting other 3-4 char words above their 2026 wanxiang rank.
-                let mut allow_down = false;
-                if (3..=4).contains(&clen) {
-                    if let (Some(wq), Some(&wwt)) = (&wx_qmap, modern_word_max_wt.get(w)) {
-                        let wx_t = wq.map(clen, wwt, 999);
-                        if wwt >= 15_000.0 {
-                            let boost_for_alpha = (0.70f32 / cfg.alpha_up.max(0.05)).log10().max(0.0);
-                            target = target.max(wx_t + boost_for_alpha);
-                        } else if lm_p > -4.8 && wx_t < lm_p - 0.6 {
-                            target = wx_t;
-                            allow_down = true;
-                        } else {
-                            target = target.min(wx_t);
-                        }
-                    }
-                }
-                if target > lm_p || allow_down {
-                    unigram_blend.insert(w.clone(), target);
-                }
-            } else if wt >= 5.0 {
-                let q = rime_qmap.map(clen, wt, 990);
-                oov_best_q
-                    .entry(w.clone())
-                    .and_modify(|e| {
-                        if q > e.0 {
-                            e.0 = q;
-                        }
-                    })
-                    .or_insert((q, clen));
-            }
-        }
-    }
-
-    // 2b. Add 2026 modern OOV words from wanxiang jichu (e.g. `大模型`, `预制菜`, `具身智能`, `深度求索`,
-    //     `智驾`, `社牛`, `折叠屏`, `霸王茶姬`, `蜜雪冰城`, `情绪价值`, `笑死我了`, `永远的神`).
-    //     Filter out redundant compositional corpus chunks (`自己的`, `如果你`, `我觉得`, etc.) whose
-    //     existing LM composition score is already high (`q - comp < 1.5`), so they neither crowd out
-    //     genuine modern entities nor fragment 3-gram context on normal sentences.
-    if let Some(ref wq) = wx_qmap {
-        for (w, &wt) in &modern_word_max_wt {
-            let clen = w.chars().count();
-            if clen < 2 || clen > 8 || !is_pure_cjk(w) {
-                continue;
-            }
-            if lm_unis.contains_key(w) {
-                continue;
-            }
-            let min_wt = if clen == 2 { 25.0 } else { 40.0 };
-            if wt < min_wt {
-                continue;
-            }
-            let q = wq.map(clen, wt, 990);
-            if clen >= 3 && !rime_word_max_wt.contains_key(w) {
-                let comp = best_lm_composition(w, &lm_unis, unk_prob);
-                let gain = q - comp;
-                let starts_or_ends_func = w.starts_with(['的', '了', '吗', '呢', '吧'])
-                    || w.ends_with(['的', '吗', '呢', '吧']);
-                let min_gain = if starts_or_ends_func { 2.6 } else { 1.5 };
-                if gain < min_gain {
-                    continue;
-                }
-            }
-            oov_best_q
-                .entry(w.clone())
-                .and_modify(|e| {
-                    if q > e.0 {
-                        e.0 = q;
-                    }
-                })
-                .or_insert((q, clen));
-        }
-    }
-
-    // Per-length OOV quota sorted purely by calibrated quantile `q` (after filtering out redundant
-    // compositional chunks above), so high-frequency modern entities cleanly outrank rare noise.
-    let mut oov_by_bucket: [Vec<(f32, String, usize)>; 4] = Default::default();
-    for (w, (q, clen)) in oov_best_q {
-        oov_by_bucket[len_bucket(clen)].push((q, w, clen));
-    }
-    let max_free_slots = (524_287usize.saturating_sub(lm_unis.len() + 64)).min(cfg.oov_lm_cap);
-    let bucket_caps = [
-        5_000usize.min(max_free_slots),
-        55_000usize.min(max_free_slots),
-        70_000usize.min(max_free_slots),
-        70_000usize.min(max_free_slots),
-    ];
-    let mut extra_oov_unigrams: Vec<(String, f32)> = Vec::with_capacity(max_free_slots);
-    let mut lm_vocab_preview: FxHashSet<String> = lm_unis.keys().cloned().collect();
-    for (b, list) in oov_by_bucket.iter_mut().enumerate() {
-        list.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let cap = bucket_caps[b].min(max_free_slots.saturating_sub(extra_oov_unigrams.len()));
-        for &(q, ref w, clen) in list.iter().take(cap) {
-            let calibrated = match clen {
-                1 => q.clamp(-7.5, -4.8),
-                2 => q.clamp(-7.5, -5.0),
-                3 => (q - 0.35).clamp(-8.0, -5.3),
-                _ => {
-                    let extra_len = (clen - 3) as f32;
-                    let ceil = -5.8 + cfg.oov_len_slope * extra_len;
-                    (q - 0.65 + cfg.oov_len_slope * extra_len).clamp(-12.5, ceil)
-                }
-            };
-            lm_vocab_preview.insert(w.clone());
-            extra_oov_unigrams.push((w.clone(), calibrated));
-        }
-    }
-
-    // 2b. Mine high-confidence modern compound bigrams `(w1, w2)` from wanxiang jichu 3-6 char phrases
-    // using maximum-product split dominance (rejects false splits like `你好+看` from `你+好看`).
-    let mut extra_bigrams: Vec<(String, String, f32)> = Vec::new();
-    if use_wanxiang_oracle {
-        let mut bi_counts: FxHashMap<String, FxHashMap<String, f64>> = FxHashMap::default();
-        let mut out_totals: FxHashMap<String, f64> = FxHashMap::default();
-        for (phrase, &wt) in &modern_word_max_wt {
-            if wt < 20.0 || !is_pure_cjk(phrase) {
-                continue;
-            }
-            let chars: Vec<char> = phrase.chars().collect();
-            let n = chars.len();
-            if !(3..=6).contains(&n) {
-                continue;
-            }
-            // Find top-2 binary splits `phrase = w1 + w2` by `count(w1) * count(w2)`
-            let mut best_prod = 0.0f64;
-            let mut second_prod = 0.0f64;
-            let mut best_split: Option<(String, String)> = None;
-            for k in 1..n {
-                let w1: String = chars[..k].iter().collect();
-                let w2: String = chars[k..].iter().collect();
-                let Some(&c1) = modern_word_max_wt.get(&w1) else { continue };
-                let Some(&c2) = modern_word_max_wt.get(&w2) else { continue };
-                let prod = c1 * c2;
-                if prod > best_prod {
-                    second_prod = best_prod;
-                    best_prod = prod;
-                    best_split = Some((w1, w2));
-                } else if prod > second_prod {
-                    second_prod = prod;
-                }
-            }
-            // Require clear split dominance (>= 1.5x over runner-up) and both pieces in final LM vocab
-            if let Some((w1, w2)) = best_split {
-                if best_prod > 0.0
-                    && (second_prod == 0.0 || best_prod >= 1.5 * second_prod)
-                    && lm_vocab_preview.contains(&w1)
-                    && lm_vocab_preview.contains(&w2)
-                {
-                    *bi_counts.entry(w1.clone()).or_default().entry(w2).or_insert(0.0) += wt;
-                    *out_totals.entry(w1).or_insert(0.0) += wt;
-                }
-            }
-        }
-        for (w1, inner) in bi_counts {
-            let total = out_totals.get(&w1).copied().unwrap_or(1.0);
-            let mut ranked: Vec<(String, f64)> = inner
-                .into_iter()
-                .filter(|(_, c)| *c >= 30.0)
-                .collect();
-            ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            for (w2, c) in ranked.into_iter().take(24) {
-                // Conservative damped conditional log10 prob (inserted ONLY where absent from ARPA)
-                let p = ((c / (total + 200.0)).log10() as f32 - 0.35).clamp(-4.4, -0.8);
-                extra_bigrams.push((w1.clone(), w2, p));
-            }
-        }
-        println!(
-            "Mined {} modern compound bigrams from wanxiang jichu (dominance>=1.5x)",
-            extra_bigrams.len()
-        );
-    }
-    drop(lm_vocab_preview);
-
-    // 3. Compile base.nlm (unpruned ARPA + two-way modern unigram calibration + OOV + modern bigrams)
-    let t_lm = Instant::now();
-    let lm_opts = ArpaCompileOptions {
-        min_bigram_prob: cfg.prune_bi,
-        min_trigram_prob: cfg.prune_tri,
-        predict_top_k: 12,
-    };
+    // Resolve the final model before computing dictionary costs, ranks and word IDs.
     let nlm_path = out_dir.join("base.nlm");
-    let nlm_sz = compile_arpa_to_file_calibrated(
-        &arpa_path,
-        &nlm_path,
-        &lm_opts,
-        if !unigram_blend.is_empty() && (cfg.alpha_up > 0.0 || cfg.alpha_down > 0.0) {
-            Some(&unigram_blend)
-        } else {
-            None
-        },
-        cfg.alpha_up,
-        cfg.alpha_down,
-        &extra_oov_unigrams,
-        &extra_bigrams,
-    )
-    .expect("compile base.nlm");
-    let lm_view = NlmView::from_file(&nlm_path).expect("verify base.nlm");
-    println!(
-        "Built base.nlm: vocab={} (blended={}, oov_injected={}) bos={} eos={} unk={} -> {:.2} MB in {:.2}s",
-        lm_view.vocab_count(),
-        unigram_blend.len(),
-        extra_oov_unigrams.len(),
-        lm_view.bos_id(),
-        lm_view.eos_id(),
-        lm_view.unk_id(),
-        nlm_sz as f64 / 1_048_576.0,
-        t_lm.elapsed().as_secs_f64()
-    );
+    let (lm_view, lm_unis, unk_prob) = if let Some(path) = &cfg.prebuilt_lm {
+        std::fs::copy(path, &nlm_path).expect("copy prebuilt LM");
+        let lm = NlmView::from_file(&nlm_path).expect("verify prebuilt base.nlm");
+        let unis = (0..lm.vocab_count())
+            .map(|id| (lm.word_str(id).to_owned(), lm.unigram_score(id) as f32 / 1000.0))
+            .collect();
+        let unk = lm.unk_prob_q1000() as f32 / 1000.0;
+        (lm, unis, unk)
+    } else {
+        build_arpa_lm(
+            cfg,
+            &raw_dir.join("extracted/lm_sc.arpa"),
+            &nlm_path,
+            &rime_word_max_wt,
+            &modern_word_max_wt,
+        )
+    };
 
     // 4. Build base.ndict (libime dict_sc + dict_extb + rime-ice 8105/base/ext/others/41448[/tencent])
     let t_dict = Instant::now();
@@ -1167,7 +1201,7 @@ fn build_tw_overlay(
     if chewing_csv.is_file() {
         let raw_rows = load_chewing_csv_raw(&chewing_csv).expect("load chewing tsi.csv");
 
-        // Build Taiwan empirical quantile mapper from chewing phrases overlapping lm_sc.arpa
+        // Build Taiwan empirical quantile mapper from chewing phrases overlapping the selected LM
         let mut tw_max_freq: FxHashMap<String, f64> = FxHashMap::default();
         let mut resolved_rows: Vec<(String, Vec<SyllableId>, u64, usize)> =
             Vec::with_capacity(raw_rows.len());
@@ -1394,6 +1428,19 @@ fn cmd_smoke(assets_dir: &Path) {
         res.tw_dict.is_some(),
         res.hk_dict.is_some()
     );
+    for (name, dict) in [
+        ("base_dict", Some(res.base_dict.as_ref())),
+        ("tw_dict", res.tw_dict.as_deref()),
+        ("hk_dict", res.hk_dict.as_deref()),
+    ] {
+        if let Some(dict) = dict {
+            let matched = dict.matches_lm(res.lm.header_crc32(), res.lm.vocab_count());
+            println!("{name}.matches_lm() == {matched}");
+            if res.base_dict.has_lm_ids() {
+                assert!(dict.is_lm_presorted() && dict.has_lm_ids() && matched, "{name} LM mismatch");
+            }
+        }
+    }
     let mut session = NonaSession::new(res, UserStore::new_in_memory(), EngineConfig::default());
 
     // 1. T9 Chinese + modern rime-ice phrases + mixed English

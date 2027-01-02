@@ -133,10 +133,12 @@ class InputView(
     private var voiceUiGeneration: Long = 0L
     private var fullCandidatesLoadedRevision: Long = -1L
     private var rescoreRequestedRevision: Long = -1L
+    private var candidateMenuOpen = false
     private var pendingRescoreRunnable: Runnable? = null
     private val rescoreCadence = AdaptiveRescoreCadence()
     private var hasPendingCommitLearning: Boolean = false
-    private var surroundingContextDirty: Boolean = false
+    private var localTail = ""
+    private var surroundingContextDirty = true
     private var voiceLoadJob: Job? = null
     private var voiceTimerJob: Job? = null
     private var voiceFinishJob: Job? = null
@@ -501,7 +503,8 @@ class InputView(
             exitEmojiSearchMode(resetEngine = false)
         }
         confirmPendingCommitLearning()
-        surroundingContextDirty = false
+        surroundingContextDirty = true
+        localTail = ""
         TouchDriftStore.ensureLoaded(context)
         keyboardView.touchLearningEnabled = !isSensitive && !isPassword
         keyboardView.suppressKeyPopupPreview = isPassword
@@ -558,11 +561,8 @@ class InputView(
             }
         }
         val snap = NonaEngineManager.reset()
-        if (!isSensitive && surroundingBefore.isNotEmpty()) {
-            NonaEngineManager.setSurroundingContext(surroundingBefore)
-        } else {
-            NonaEngineManager.setSurroundingContext("")
-        }
+        // The service has just read the new editor's context for onStartInputView.
+        setLocalTail(surroundingBefore)
         renderSnapshot(snap)
         maybeApplyEnglishAutoCaps()
         if (!preserveQuickSettings) {
@@ -588,7 +588,8 @@ class InputView(
         topBar.clearUndoDeleteChip()
         topBar.clearInlineSuggestions()
         confirmPendingCommitLearning()
-        surroundingContextDirty = false
+        localTail = ""
+        surroundingContextDirty = true
         cancelPendingNeuralRescore()
         rescoreCadence.resetBurst()
         keyboardView.discardTouchSupervisionSession()
@@ -618,14 +619,22 @@ class InputView(
         }
     }
 
+    private fun setLocalTail(text: String) {
+        localTail = if (sensitiveField || passwordField) "" else SurroundingContextExtractor.committedTail(text)
+        surroundingContextDirty = false
+        NonaEngineManager.setSurroundingContext(localTail)
+    }
+
     private fun refreshSurroundingContextIfNeeded() {
         if (!surroundingContextDirty) return
-        surroundingContextDirty = false
-        if (sensitiveField || passwordField) {
-            NonaEngineManager.setSurroundingContext("")
-        } else {
-            NonaEngineManager.setSurroundingContext(service.readSurroundingContextBeforeCursor())
-        }
+        setLocalTail(if (sensitiveField || passwordField) "" else service.readSurroundingContextBeforeCursor())
+    }
+
+    private fun appendToLocalTail(text: String, updateEngine: Boolean = false) {
+        if (surroundingContextDirty || sensitiveField || passwordField) return
+        localTail = SurroundingContextExtractor.committedTail(localTail, text)
+        // Candidate commits have already updated the engine's context.
+        if (updateEngine) NonaEngineManager.setSurroundingContext(localTail)
     }
 
     fun onExternalCursorJump(fromOwnCommit: Boolean = false) {
@@ -719,7 +728,8 @@ class InputView(
         if (!isChinese) return text
         val enabled = NonaPrefs.getInstance().engine.enableSmartPunctuation.getValue()
         if (!enabled) return text
-        return SmartPunctuation.transform(text, service.peekCharBeforeCursor(), true)
+        val previous = if (surroundingContextDirty) service.peekCharBeforeCursor() else localTail.lastOrNull()
+        return SmartPunctuation.transform(text, previous, true)
     }
 
     private fun enterEmojiSearchMode() {
@@ -1033,40 +1043,25 @@ class InputView(
     }
 
     private fun maybeScheduleNeuralRescore(snap: EngineSnapshot) {
-        if (!snap.composing || voiceActive || emojiSearchActive) return
+        if (!snap.neuralEligible || voiceActive || emojiSearchActive) return
         if (activePanel != ActivePanel.KEYBOARD && activePanel != ActivePanel.EXPANDED_CANDIDATES) return
-        if (!NonaEngineManager.currentEnableNeuralRescore || !NonaEngineManager.hasNeuralModel) return
-        if (snap.revision == rescoreRequestedRevision) return
-        if (snap.candidates.size < 2) return
-        if (snap.candidates[0].display.isEmpty()) return
         val targetRev = snap.revision
-        val maxC = if (activePanel == ActivePanel.EXPANDED_CANDIDATES || fullCandidatesLoadedRevision == targetRev) {
-            NonaEngineManager.UNLIMITED_CANDS
-        } else {
-            NonaEngineManager.DEFAULT_STRIP_CANDS
-        }
-        val requestedFull = maxC == NonaEngineManager.UNLIMITED_CANDS
+        if (targetRev == rescoreRequestedRevision) return
         val runnable = Runnable {
             pendingRescoreRunnable = null
             if (lastSnapshot.revision != targetRev || !lastSnapshot.composing || voiceActive) return@Runnable
             rescoreRequestedRevision = targetRev
-            NonaEngineManager.submitNeuralRescore(targetRev, maxCands = maxC) { updated ->
-                if (updated == null) return@submitNeuralRescore
+            NonaEngineManager.submitNeuralRescore(targetRev) {
                 post {
-                    if (updated.revision == lastSnapshot.revision && lastSnapshot.composing && !voiceActive) {
-                        val needsFull = fullCandidatesLoadedRevision == updated.revision ||
-                            activePanel == ActivePanel.EXPANDED_CANDIDATES
-                        val toRender = if (needsFull && !requestedFull) {
-                            NonaEngineManager.refreshSnapshot(maxCands = NonaEngineManager.UNLIMITED_CANDS)
-                        } else {
-                            updated
-                        }
-                        renderSnapshot(
-                            toRender,
-                            fullLoaded = needsFull || requestedFull,
-                            fromNeuralRescore = true
-                        )
-                    }
+                    if (lastSnapshot.revision != targetRev || !lastSnapshot.composing ||
+                        voiceActive || emojiSearchActive || candidateMenuOpen || topBar.candidateStrip.isInteracting()
+                    ) return@post
+                    val expanded = activePanel == ActivePanel.EXPANDED_CANDIDATES
+                    if (expanded && expandedPanel?.isInteracting() == true) return@post
+                    val full = expanded || fullCandidatesLoadedRevision == targetRev
+                    val limit = if (full) NonaEngineManager.UNLIMITED_CANDS else NonaEngineManager.DEFAULT_STRIP_CANDS
+                    val updated = NonaEngineManager.applyNeuralRescore(targetRev, limit) ?: return@post
+                    renderSnapshot(updated, fullLoaded = full, fromNeuralRescore = true)
                 }
             }
         }
@@ -1096,6 +1091,7 @@ class InputView(
             topBar.clearClipboardSuggestion()
             topBar.clearUndoDeleteChip()
             service.commitText(snap.commitText)
+            appendToLocalTail(snap.commitText)
         } else if (snap.composing) {
             topBar.clearClipboardSuggestion()
             topBar.clearUndoDeleteChip()
@@ -1151,6 +1147,8 @@ class InputView(
             topBar.candidateStrip
         }
         val popup = PopupMenu(context, anchor)
+        candidateMenuOpen = true
+        popup.setOnDismissListener { candidateMenuOpen = false }
         popup.menu.add(0, 1, 0, "遗忘「${candidate.display}」")
         popup.setOnMenuItemClickListener {
             confirmPendingCommitLearning()
@@ -1212,6 +1210,7 @@ class InputView(
         renderSnapshot(snap, fullLoaded = isExpanded)
         if (wasEnglish && appendEnglishSpace && snap.commitText.isNotEmpty()) {
             service.commitText(" ")
+            appendToLocalTail(" ", updateEngine = true)
             lastEnglishSpaceTimeMs = SystemClock.uptimeMillis()
             lastEnglishSpaceEligible = snap.commitText.lastOrNull()?.isLetterOrDigit() == true
             lastDoubleSpaceRevertPending = false
@@ -1472,11 +1471,13 @@ class InputView(
                 topBar.clearClipboardSuggestion()
                 val finalText = maybeSmartPunctuation(text)
                 service.commitText(finalText)
-                surroundingContextDirty = true
-                clearStalePredictions()
                 if (PairedSymbols.isPaired(finalText)) {
+                    surroundingContextDirty = true
                     service.moveCursorBy(-1)
+                } else {
+                    appendToLocalTail(finalText, updateEngine = true)
                 }
+                clearStalePredictions()
             }
 
             override fun onBackspace() {
@@ -1695,6 +1696,7 @@ class InputView(
                             lastAutoCorrectCommitted = null
                             renderSnapshot(NonaEngineManager.commitRawInput())
                             service.commitText(" ")
+                            appendToLocalTail(" ", updateEngine = true)
                             lastEnglishSpaceTimeMs = SystemClock.uptimeMillis()
                             lastEnglishSpaceEligible = rawWord.lastOrNull()?.isLetterOrDigit() == true
                         } else if (topCand != null) {
@@ -1712,6 +1714,7 @@ class InputView(
                             lastAutoCorrectCommitted = null
                             renderSnapshot(NonaEngineManager.commitRawInput())
                             service.commitText(" ")
+                            appendToLocalTail(" ", updateEngine = true)
                             lastEnglishSpaceTimeMs = SystemClock.uptimeMillis()
                             lastEnglishSpaceEligible = rawWord.lastOrNull()?.isLetterOrDigit() == true
                         }

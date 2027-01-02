@@ -29,21 +29,21 @@ object NonaEngineManager {
 
     private val handleRwLock = ReentrantReadWriteLock()
     private val lock = Any()
-    private val rescoreLock = Any()
     private var handle: Long = 0L
     private var initializedUnlocked: Boolean = false
     private var appFilesDir: File? = null
     private val snapshotBuf: ByteBuffer =
         ByteBuffer.allocateDirect(SNAPSHOT_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN)
     private val utf8Scratch = ByteArray(4096)
-    private val rescoreBuf: ByteBuffer =
-        ByteBuffer.allocateDirect(SNAPSHOT_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN)
-    private val rescoreScratch = ByteArray(4096)
     private val rescoreExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "nona-nn-rescore").apply { isDaemon = true }
+        Thread({
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            }
+            r.run()
+        }, "nona-nn-rescore").apply { isDaemon = true }
     }
 
-    @Volatile var hasNeuralModel: Boolean = false; private set
     @Volatile private var latestRescoreRev: Long = -1L
 
     @Volatile var currentInputMode: NonaInputMode = NonaInputMode.T9; private set
@@ -89,7 +89,6 @@ object NonaEngineManager {
                     // drop temporary in-memory handle without compacting and reinitialize with real disk store.
                     NonaEngineBridge.nativeDestroy(handle, false)
                     handle = 0L
-                    hasNeuralModel = false
                     initializedUnlocked = false
                 }
                 NonaEngineBridge.ensureLoaded()
@@ -128,15 +127,14 @@ object NonaEngineManager {
                     Timber.e("Failed to initialize Nona Rust engine from APK asset FDs")
                     return false
                 }
-                hasNeuralModel = nn.fd >= 0
                 initializedUnlocked = unlocked
                 applyCurrentConfigLocked()
                 val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
                 Timber.i(
-                    "Nona Rust engine initialized via zero-copy APK mmap in %.2f ms (unlocked=%s, nnlm=%s)",
+                    "Nona Rust engine initialized via zero-copy APK mmap in %.2f ms (unlocked=%s, nnlm asset=%s)",
                     elapsedMs,
                     unlocked,
-                    hasNeuralModel
+                    nn.fd >= 0
                 )
                 collectEnabledExternalDictsLocked(context)
             }
@@ -210,38 +208,23 @@ object NonaEngineManager {
         }
     }
 
-    /**
-     * Lock-free asynchronous neural rescoring for long sentences.
-     * Runs on a dedicated single-thread worker holding only the read-lock on handle lifecycle
-     * (never blocking foreground keystroke `lock`) and discards stale revisions atomically.
-     */
-    fun submitNeuralRescore(
-        expectedRevision: Long,
-        maxCands: Int = DEFAULT_STRIP_CANDS,
-        onResult: (EngineSnapshot?) -> Unit
-    ) {
-        if (!currentEnableNeuralRescore || !hasNeuralModel) return
+    // Inference stages scores only. The UI decides when it is safe to change slot indices.
+    fun submitNeuralRescore(expectedRevision: Long, onReady: () -> Unit) {
         latestRescoreRev = expectedRevision
         rescoreExecutor.execute {
             if (expectedRevision != latestRescoreRev) return@execute
-            val updated = runCatching {
-                synchronized(rescoreLock) {
-                    if (expectedRevision != latestRescoreRev) return@synchronized null
-                    handleRwLock.read {
-                        val h = handle
-                        if (h == 0L || !currentEnableNeuralRescore || !hasNeuralModel) return@read null
-                        val written = NonaEngineBridge.nativeRescoreAsync(
-                            h, expectedRevision, maxCands, rescoreBuf
-                        )
-                        if (written <= 0) null
-                        else NonaEngineBridge.decodeSnapshot(rescoreBuf, written, rescoreScratch)
-                    }
-                }
-            }.getOrNull()
-            if (updated != null && expectedRevision == latestRescoreRev) {
-                onResult(updated)
+            val ready = handleRwLock.read {
+                handle != 0L && currentEnableNeuralRescore &&
+                    NonaEngineBridge.nativeRescoreAsync(handle, expectedRevision) != 0
             }
+            if (ready && expectedRevision == latestRescoreRev) onReady()
         }
+    }
+
+    fun applyNeuralRescore(expectedRevision: Long, maxCands: Int): EngineSnapshot? {
+        if (!currentEnableNeuralRescore || expectedRevision != latestRescoreRev) return null
+        return dispatchEvent(NonaEngineBridge.EVENT_APPLY_RESCORE, expectedRevision, maxCands = maxCands)
+            .takeIf { it.composing && it.revision == expectedRevision }
     }
 
     fun pushChar(ch: Char, altsPacked: Long = 0L, maxCands: Int = DEFAULT_STRIP_CANDS): EngineSnapshot =
@@ -331,7 +314,6 @@ object NonaEngineManager {
                 if (handle != 0L) {
                     NonaEngineBridge.nativeDestroy(handle, flush)
                     handle = 0L
-                    hasNeuralModel = false
                     initializedUnlocked = false
                 }
             }

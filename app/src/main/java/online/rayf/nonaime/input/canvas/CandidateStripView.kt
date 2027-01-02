@@ -102,6 +102,9 @@ class CandidateStripView(context: Context) : View(context) {
     private var downX = 0f
     private var lastX = 0f
     private var dragging = false
+
+    fun isInteracting(): Boolean = pressedIdx >= 0 || dragging || !scroller.isFinished
+
     private var longPressFired = false
 
     var onOverflowChanged: ((hasOverflow: Boolean, displayedCount: Int) -> Unit)? = null

@@ -650,7 +650,7 @@ impl NnlmView {
             let num_kv_heads = h.num_kv_heads;
             let eps = h.rms_norm_eps;
 
-            global_pool().parallel_range(m_new, |i_start, i_end| {
+            for_token_rows(m_new, |i_start, i_end| {
                 let qp = q_addr as *mut f32;
                 let kp = k_addr as *mut f32;
                 for i in i_start..i_end {
@@ -686,7 +686,7 @@ impl NnlmView {
             let k_cache_l = &sc.kv.k_layers[l];
             let v_cache_l = &sc.kv.v_layers[l];
 
-            global_pool().parallel_range(m_new, |i_start, i_end| {
+            for_token_rows(m_new, |i_start, i_end| {
                 let op = attn_addr as *mut f32;
                 let mut anc_stack = [0usize; 64];
                 let mut scores_stack = [0.0f32; 64];
@@ -1013,7 +1013,7 @@ impl NnlmView {
         let x_ro = &sc.x;
         let final_norm_ro = &self.final_norm;
         let eps = h.rms_norm_eps;
-        global_pool().parallel_range(mp, |p_start, p_end| {
+        for_token_rows(mp, |p_start, p_end| {
             let dst_ptr = act_addr as *mut ActQ8Block;
             let mut stack_buf = [0.0f32; 1024];
             let mut heap_buf: Vec<f32> = Vec::new();
@@ -1356,6 +1356,17 @@ impl KvTreeSession {
     }
 }
 
+// For short batches the pool barriers cost more than these per-token ops.
+// GEMMs use their own parallel dispatch regardless of the token count.
+#[inline]
+fn for_token_rows(rows: usize, f: impl Fn(usize, usize) + Sync) {
+    if rows < 16 {
+        f(0, rows);
+    } else {
+        global_pool().parallel_range(rows, f);
+    }
+}
+
 /// Fused parallel RMSNorm + Q8_0 quantization per row (keeps normed vector on stack/L1).
 fn rms_norm_and_quantize_parallel(
     src: &[f32],
@@ -1368,7 +1379,7 @@ fn rms_norm_and_quantize_parallel(
     let nb = hidden / GROUP_SIZE;
     dst.resize(m * nb, ActQ8Block::default());
     let dst_addr = dst.as_mut_ptr() as usize;
-    global_pool().parallel_range(m, |r_start, r_end| {
+    for_token_rows(m, |r_start, r_end| {
         let dst_ptr = dst_addr as *mut ActQ8Block;
         let mut stack_buf = [0.0f32; 1024];
         let mut heap_buf: Vec<f32> = Vec::new();
@@ -1390,7 +1401,7 @@ fn quantize_activations_parallel(src: &[f32], m: usize, k: usize, dst: &mut Vec<
     let nb = k / GROUP_SIZE;
     dst.resize(m * nb, ActQ8Block::default());
     let dst_addr = dst.as_mut_ptr() as usize;
-    global_pool().parallel_range(m, |r_start, r_end| {
+    for_token_rows(m, |r_start, r_end| {
         let dst_ptr = dst_addr as *mut ActQ8Block;
         for r in r_start..r_end {
             let out_row = unsafe { std::slice::from_raw_parts_mut(dst_ptr.add(r * nb), nb) };

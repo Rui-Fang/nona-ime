@@ -707,13 +707,19 @@ impl UserStore {
         word: &str,
         base_score_q1000: i32,
     ) -> i32 {
+        self.effective_user_prob(prev_word, word)
+            .map_or(0, |p| Self::score_boost_from_user_prob(p, base_score_q1000))
+    }
+
+    pub fn bigram_targets(&self, prev: &str) -> impl Iterator<Item = &str> {
+        self.bigram_freq.get(prev).into_iter().flat_map(|row| row.keys().map(String::as_str))
+    }
+
+    pub fn effective_user_prob(&self, prev_word: Option<&str>, word: &str) -> Option<f64> {
         let uni_c = self.unigram_freq.get(word).copied().unwrap_or(0);
         if uni_c == 0 || self.unigram_total == 0 {
-            return 0;
+            return None;
         }
-        let base_p = (base_score_q1000 as f64 / 1000.0).clamp(-6.5, -0.01);
-        let base_prob = 10f64.powf(base_p);
-
         // Exponential recency decay (7-day half-life with 0.35 long-term floor) relative to `latest_ms`
         let recency = if self.latest_ms > 0 {
             match self.word_last_ms.get(word).copied() {
@@ -748,6 +754,13 @@ impl UserStore {
                 }
             }
         }
+        Some(user_prob)
+    }
+
+    pub fn score_boost_from_user_prob(user_prob: f64, base_score_q1000: i32) -> i32 {
+        let base_p = (base_score_q1000 as f64 / 1000.0).clamp(-6.5, -0.01);
+        let base_prob = 10f64.powf(base_p);
+
         let interp = 0.85 * base_prob + 0.15 * user_prob;
         let delta = (interp.log10() - base_p) * 1000.0;
         (delta.round() as i32).clamp(0, 2800)

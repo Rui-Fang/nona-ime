@@ -7,23 +7,25 @@ import org.junit.Test
 class AdaptiveRescoreCadenceTest {
 
     @Test
-    fun defaultCadenceTargets80ms() {
-        val cadence = AdaptiveRescoreCadence()
-        assertEquals(80L, cadence.computeDelayMs())
+    fun adaptiveDelayBounds() {
+        assertEquals(115L, AdaptiveRescoreCadence().computeDelayMs())
+        assertEquals(155L, AdaptiveRescoreCadence.computeDelayMs(60f))
+        assertEquals(115L, AdaptiveRescoreCadence.computeDelayMs(140f))
+        assertEquals(95L, AdaptiveRescoreCadence.computeDelayMs(260f))
     }
 
     @Test
-    fun fastBurstExtendsDebounceAboveInterKeyIntervalAndSlowTypingStaysSnappy() {
-        // Fast burst (~75 ms/key) extends delay above 100 ms to suppress mid-burst neural runs
-        val fastDelay = AdaptiveRescoreCadence.computeDelayMs(75f)
-        assertTrue("Expected fast burst delay in 100..115ms, got $fastDelay", fastDelay in 100L..115L)
-
-        // Normal cadence (140 ms/key) stays right at 80 ms
-        assertEquals(80L, AdaptiveRescoreCadence.computeDelayMs(140f))
-
-        // Deliberate slow typing (260 ms/key) trims slightly for snappy feedback
-        val slowDelay = AdaptiveRescoreCadence.computeDelayMs(260f)
-        assertTrue("Expected slow typing delay in 70..75ms, got $slowDelay", slowDelay in 70L..75L)
+    fun consecutiveNormalKeysSupersedeThePendingTimer() {
+        val cadence = AdaptiveRescoreCadence()
+        var now = 1000L
+        cadence.onKeystroke(now)
+        for (interval in listOf(130L, 180L, 150L, 175L)) {
+            now += interval
+            cadence.onKeystroke(now)
+            assertTrue(cadence.computeDelayMs() > 180L)
+        }
+        cadence.resetBurst()
+        assertEquals(115L, cadence.computeDelayMs())
     }
 
     @Test

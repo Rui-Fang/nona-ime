@@ -52,6 +52,7 @@ class EngineSnapshotDecodeTest {
         buf.putInt(
             NonaEngineBridge.FLAG_COMPOSING or
                 NonaEngineBridge.FLAG_HAS_LOCKS or
+                NonaEngineBridge.FLAG_NEURAL_ELIGIBLE or
                 NonaEngineBridge.FLAG_HAS_COMMIT
         )
         buf.putLong(7L)
@@ -64,6 +65,8 @@ class EngineSnapshotDecodeTest {
 
         val snap = NonaEngineBridge.decodeSnapshot(buf, total, ByteArray(1024))
         assertTrue(snap.composing)
+        assertTrue(snap.neuralEligible)
+        assertEquals(false, EngineSnapshot.EMPTY.neuralEligible)
         assertTrue(snap.hasLocks)
         assertEquals(7L, snap.revision)
         assertEquals("你好", snap.commitText)

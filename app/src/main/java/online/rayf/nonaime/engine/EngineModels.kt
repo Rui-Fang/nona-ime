@@ -100,6 +100,7 @@ data class EngineSnapshot(
     val composing: Boolean = false,
     val hasLocks: Boolean = false,
     val isChaizi: Boolean = false,
+    val neuralEligible: Boolean = false,
     val revision: Long = 0L,
     val commitText: String = "",
     val strokeFilter: String = "",

@@ -47,6 +47,10 @@ impl NdictView {
         let file = File::open(path)?;
         // SAFETY: `.ndict` files are immutable compiled artifacts opened read-only.
         let mmap = unsafe { Mmap::map(&file)? };
+        #[cfg(unix)]
+        {
+            let _ = mmap.advise(memmap2::Advice::Random);
+        }
         let len = mmap.len();
         Self::from_backing(Backing::Mmap(mmap), 0, len)
     }
@@ -153,6 +157,10 @@ impl NdictView {
             return Err(DictError::Corrupted("file slice out of bounds"));
         }
         let mmap = memmap2::MmapOptions::new().offset(offset).len(len).map(file)?;
+        #[cfg(unix)]
+        {
+            let _ = mmap.advise(memmap2::Advice::Random);
+        }
         Self::from_backing(Backing::Mmap(mmap), 0, len)
     }
 

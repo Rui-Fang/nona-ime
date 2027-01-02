@@ -99,6 +99,10 @@ impl NlmView {
         let file = File::open(path)?;
         // SAFETY: `.nlm` files are immutable read-only compiled language models.
         let mmap = unsafe { Mmap::map(&file)? };
+        #[cfg(unix)]
+        {
+            let _ = mmap.advise(memmap2::Advice::Random);
+        }
         Self::from_backing(Backing::Mmap(mmap))
     }
 
@@ -113,6 +117,10 @@ impl NlmView {
             return Err(LmError::Corrupted("file slice out of bounds"));
         }
         let mmap = memmap2::MmapOptions::new().offset(offset).len(len).map(file)?;
+        #[cfg(unix)]
+        {
+            let _ = mmap.advise(memmap2::Advice::Random);
+        }
         Self::from_backing(Backing::Mmap(mmap))
     }
 
@@ -208,6 +216,10 @@ impl NlmView {
     #[inline]
     pub fn unk_id(&self) -> u32 {
         self.header.unk_id
+    }
+
+    pub fn unk_prob_q1000(&self) -> i32 {
+        self.header.unk_prob_q1000
     }
 
     #[inline]

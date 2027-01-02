@@ -21,11 +21,6 @@ fetch_and_verify() {
 }
 
 fetch_and_verify \
-  "https://download.fcitx-im.org/data/lm_sc.arpa-20260629.tar.zst" \
-  "lm_sc.arpa-20260629.tar.zst" \
-  "06808333b9173e5374cf2cb5afc12d08f5625bf9abb536489cac376fc05f2e7f"
-
-fetch_and_verify \
   "https://download.fcitx-im.org/data/dict-20260703.tar.zst" \
   "dict-20260703.tar.zst" \
   "c686cab6df8964c48d596f57d205bac31fc72870b06a83017e44503df8c09697"
@@ -75,9 +70,16 @@ fetch_and_verify \
   "nona-v3-r1-nona_char_15m_s2.nnlm" \
   "9a5259099c85fa66b5637a5b0967fa2ceebfb81d00b3f0df261483e226942e1b"
 
-if [ ! -f "$DEST/extracted/lm_sc.arpa" ]; then
-  echo "Extracting lm_sc.arpa..."
-  tar --zstd -xf "$DEST/tarballs/lm_sc.arpa-20260629.tar.zst" -C "$DEST/extracted"
+# Standalone legacy build-assets still accepts ARPA input. The v3 build supplies its own LM.
+if [[ "${NONA_SKIP_ARPA:-0}" != 1 ]]; then
+  fetch_and_verify \
+    "https://download.fcitx-im.org/data/lm_sc.arpa-20260629.tar.zst" \
+    "lm_sc.arpa-20260629.tar.zst" \
+    "06808333b9173e5374cf2cb5afc12d08f5625bf9abb536489cac376fc05f2e7f"
+  if [ ! -f "$DEST/extracted/lm_sc.arpa" ]; then
+    echo "Extracting lm_sc.arpa..."
+    tar --zstd -xf "$DEST/tarballs/lm_sc.arpa-20260629.tar.zst" -C "$DEST/extracted"
+  fi
 fi
 if [ ! -f "$DEST/extracted/dict_sc.txt" ]; then
   echo "Extracting dict_sc.txt & dict_extb.txt..."

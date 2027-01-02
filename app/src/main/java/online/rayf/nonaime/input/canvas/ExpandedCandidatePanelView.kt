@@ -499,6 +499,20 @@ class ExpandedCandidatePanelView(context: Context) : LinearLayout(context) {
         }
     }
 
+    private var touchActive = false
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        touchActive = event.actionMasked != MotionEvent.ACTION_UP && event.actionMasked != MotionEvent.ACTION_CANCEL
+        val handled = super.dispatchTouchEvent(event)
+        if (!handled) touchActive = false
+        return handled
+    }
+
+    fun isInteracting(): Boolean = touchActive || isUserScrolled()
+
+    fun isUserScrolled(): Boolean =
+        recyclerView.canScrollVertically(-1) || recyclerView.scrollState != RecyclerView.SCROLL_STATE_IDLE
+
     fun update(
         candidates: List<EngineCandidate>,
         t9Options: List<T9SyllableOption> = emptyList(),

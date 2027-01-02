@@ -54,6 +54,11 @@ fn effective_user_boost(
     user: &UserStore,
 ) -> i32 {
     let raw = user.score_boost_q1000_from_base(prev_word, &edge.word, lm_p);
+    clamp_user_boost(is_t9_mode, edge, raw)
+}
+
+#[inline]
+fn clamp_user_boost(is_t9_mode: bool, edge: &WordEdge, raw: i32) -> i32 {
     if is_t9_mode && edge.syllables.len() == 1 && edge.dict_cost_q1000 <= -700 {
         (raw / 2).min(450)
     } else {
@@ -2329,9 +2334,9 @@ impl IncrementalDecoder {
         self.prefix_prev_word.as_deref()
     }
 
-    pub(crate) fn beam_snapshot(&self, lm: &NlmView, user: &UserStore) -> BeamLattice {
+    pub(crate) fn beam_snapshot(&self, _lm: &NlmView, user: &UserStore) -> BeamLattice {
         let end = (1..=self.input.len()).rev().find(|&c| !self.view_col(c).beam.is_empty()).unwrap_or(0);
-        let columns = (0..=end).map(|c| self.view_col(c).edges.clone()).collect();
+        let columns: Vec<_> = (0..=end).map(|c| self.view_col(c).edges.clone()).collect();
         let hop = (0..=end).map(|c| self.view_col(c).beam.iter().any(|h| h.edge_idx == u16::MAX)).collect();
         let mut protected = vec![false; end + 1];
         let mut c = end;
@@ -2342,22 +2347,66 @@ impl IncrementalDecoder {
             c = h.prev_col as usize;
             bi = h.prev_beam_idx as usize;
         }
-        let mut lattice = BeamLattice {
+        let boosts = UserBoostSnapshot::capture(&columns, self.prefix_prev_word.as_deref(), user);
+        BeamLattice {
             columns,
             hop,
             protected,
             prefix_lm_state: self.prefix_lm_state,
             prefix_prev_word: self.prefix_prev_word.clone(),
-            boosts: FxHashMap::default(),
-        };
-        if user.has_history() {
-            lattice.capture_boosts(lm, user, self.mode);
+            boosts,
+            is_t9: self.mode == DecoderMode::T9,
         }
-        lattice
     }
 }
 
-type WordBoosts = FxHashMap<String, FxHashMap<i32, i32>>;
+// Capture only personal probabilities. The trigram score depends on the
+// actual beam hypothesis and is already computed during off-lock decoding.
+#[derive(Default)]
+struct UserBoostSnapshot {
+    uni_prob: FxHashMap<String, f64>,
+    bi_prob: FxHashMap<String, FxHashMap<String, f64>>,
+}
+
+impl UserBoostSnapshot {
+    fn capture(columns: &[Vec<WordEdge>], prefix: Option<&str>, user: &UserStore) -> Self {
+        let mut snapshot = Self::default();
+        if !user.has_history() {
+            return snapshot;
+        }
+        for word in columns.iter().flatten().map(|e| e.word.as_str()).chain(prefix) {
+            if !snapshot.uni_prob.contains_key(word) {
+                if let Some(prob) = user.effective_user_prob(None, word) {
+                    snapshot.uni_prob.insert(word.to_owned(), prob);
+                }
+            }
+        }
+        for prev in snapshot.uni_prob.keys() {
+            let mut row = FxHashMap::default();
+            for word in user.bigram_targets(prev) {
+                if snapshot.uni_prob.contains_key(word) {
+                    if let Some(prob) = user.effective_user_prob(Some(prev), word) {
+                        row.insert(word.to_owned(), prob);
+                    }
+                }
+            }
+            if !row.is_empty() {
+                snapshot.bi_prob.insert(prev.clone(), row);
+            }
+        }
+        snapshot
+    }
+
+    fn boost(&self, is_t9: bool, edge: &WordEdge, prev: Option<&str>, base: i32) -> i32 {
+        let prob = prev
+            .and_then(|p| self.bi_prob.get(p))
+            .and_then(|row| row.get(&edge.word))
+            .or_else(|| self.uni_prob.get(&edge.word));
+        prob.map_or(0, |&p| {
+            clamp_user_boost(is_t9, edge, UserStore::score_boost_from_user_prob(p, base))
+        })
+    }
+}
 
 pub(crate) struct BeamLattice {
     columns: Vec<Vec<WordEdge>>,
@@ -2365,53 +2414,11 @@ pub(crate) struct BeamLattice {
     protected: Vec<bool>,
     prefix_lm_state: LmState,
     prefix_prev_word: Option<String>,
-    boosts: FxHashMap<(usize, usize), WordBoosts>,
+    boosts: UserBoostSnapshot,
+    is_t9: bool,
 }
 
 impl BeamLattice {
-    // Separator hops preserve both the previous word and the LM state.
-    fn predecessors(&self, mut col: usize) -> impl Iterator<Item = Option<&WordEdge>> {
-        let end = col;
-        while col > 0 && self.hop[col] {
-            col -= 1;
-        }
-        (col..=end).flat_map(|c| self.columns[c].iter().map(Some)).chain((col == 0).then_some(None))
-    }
-
-    // A trigram baseline depends only on the last two words. Cache exact
-    // interpolated boosts for learned edges without retaining the user store.
-    fn capture_boosts(&mut self, lm: &NlmView, user: &UserStore, mode: DecoderMode) {
-        for (c, edges) in self.columns.iter().enumerate() {
-            for (ei, edge) in edges.iter().enumerate() {
-                if !user.has_unigram(&edge.word) {
-                    continue;
-                }
-                let mut boosts = WordBoosts::default();
-                for prev in self.predecessors(edge.start as usize) {
-                    let word = prev.map(|e| e.word.as_str()).or(self.prefix_prev_word.as_deref());
-                    let scores = boosts.entry(word.unwrap_or_default().to_owned()).or_default();
-                    let mut record = |state| {
-                        let p =
-                            lm.score_prepared(&lm.prepare_state(state), edge.word_id, edge.uni_prob_q1000);
-                        scores.entry(p).or_insert_with(|| {
-                            effective_user_boost(mode == DecoderMode::T9, edge, p, word, user)
-                        });
-                    };
-                    if let Some(prev) = prev {
-                        for older in self.predecessors(prev.start as usize) {
-                            let state = older
-                                .map_or(self.prefix_lm_state, |e| self.prefix_lm_state.advance(e.word_id));
-                            record(state.advance(prev.word_id));
-                        }
-                    } else {
-                        record(self.prefix_lm_state);
-                    }
-                }
-                self.boosts.insert((c, ei), boosts);
-            }
-        }
-    }
-
     /// Second pass over the immutable input lattice. The first-pass beam supplies
     /// endpoints, separator hops and a protected path, never a recombination key.
     pub(crate) fn neural_guided_decode(
@@ -2526,11 +2533,11 @@ impl BeamLattice {
                     None => (c - 1, "", u16::MAX),
                 };
                 let chars = word.chars().count() as u16;
-                let boosts = self.boosts.get(&(c, ei));
+                let learned = self.boosts.uni_prob.contains_key(word);
                 for (bi, prev) in beams[start].iter().enumerate() {
                     let step = if let Some(e) = edge {
                         let p = lm.score_prepared(&prev.prep_lm, e.word_id, e.uni_prob_q1000);
-                        let boost = if let Some(boosts) = boosts {
+                        let boost = if learned {
                             let mut at = start;
                             let mut h = prev;
                             while at > 0 && h.edge_idx == u16::MAX {
@@ -2542,7 +2549,7 @@ impl BeamLattice {
                             } else {
                                 Some(self.columns[at][h.edge_idx as usize].word.as_str())
                             };
-                            boosts[prev_word.unwrap_or_default()][&p]
+                            self.boosts.boost(self.is_t9, e, prev_word, p)
                         } else {
                             0
                         };
@@ -3276,6 +3283,111 @@ mod tests {
     use nona_dict::{compile_entries_to_bytes, DictEntryInput};
     use nona_lm::compiler::{compile_arpa_to_file, ArpaCompileOptions};
     use nona_pinyin::syllable::encode_pinyin_sequence;
+
+    #[test]
+    fn snapshot_matches_live_user_boost() {
+        let mut user = UserStore::new_in_memory();
+        user.learn_sentence(&[("你".into(), "ni".into(), false), ("好".into(), "hao".into(), false)], 1);
+        user.learn_sentence(&[("好".into(), "hao".into(), false)], 604_800_001);
+        let edges = ["好", "号"].map(|word| WordEdge {
+            start: 0,
+            end: 3,
+            word: word.into(),
+            word_id: 1,
+            uni_prob_q1000: -4000,
+            dict_cost_q1000: -700,
+            is_user_word: false,
+            syllables: SmallVec::from_slice(&[SyllableId::parse("hao").unwrap()]),
+            syl_lens: SmallVec::from_slice(&[3]),
+        });
+        let columns = [Vec::from(edges)];
+        let snapshot = UserBoostSnapshot::capture(&columns, Some("你"), &user);
+        assert!(snapshot.bi_prob["你"]["好"] > snapshot.uni_prob["好"]);
+        for edge in &columns[0] {
+            for prev in [None, Some("你"), Some("好"), Some("号")] {
+                for base in [-8000, -5000, -3729, -2000, 0] {
+                    for t9 in [false, true] {
+                        assert_eq!(
+                            snapshot.boost(t9, edge, prev, base),
+                            effective_user_boost(t9, edge, base, prev, &user)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NONA_ASSETS and a release build for the 2 ms latency budget"]
+    fn populated_t9_latency() {
+        use std::time::{Duration, Instant};
+        let dir = std::path::PathBuf::from(std::env::var_os("NONA_ASSETS").unwrap());
+        let dict = NdictView::from_file(dir.join("base.ndict")).unwrap();
+        let modern = NlmView::from_file(dir.join("base.nlm")).unwrap();
+        let mut ids: Vec<_> = (0..modern.vocab_count())
+            .filter(|&id| modern.word_str(id).starts_with(|c| ('一'..='鿿').contains(&c)))
+            .collect();
+        ids.sort_unstable_by_key(|&id| std::cmp::Reverse(modern.unigram_score(id)));
+        let words: Vec<_> = ids[..300]
+            .iter()
+            .map(|&id| (modern.word_str(id).to_owned(), String::new(), false))
+            .collect();
+        let mut user = UserStore::new_in_memory();
+        user.learn_sentence(&words, 1);
+        assert!(words.iter().all(|(w, _, _)| user.has_unigram(w)));
+
+        const INPUT: &str = "5468426842674936639264";
+        let mut decoder = IncrementalDecoder::new(DecoderMode::T9, modern.bos_state());
+        for ch in INPUT.chars() {
+            decoder.push_char(ch, &[&dict], &modern, &user, &DecodeConfig::default());
+        }
+        let start = Instant::now();
+        let lattice = decoder.beam_snapshot(&modern, &user);
+        let elapsed = start.elapsed();
+        eprintln!("beam_snapshot={elapsed:?} columns={}", lattice.columns.len());
+        assert_eq!(lattice.columns.len(), INPUT.len() + 1);
+        assert!(!lattice.boosts.uni_prob.is_empty());
+        assert!(elapsed < Duration::from_millis(2));
+
+        use crate::{EngineConfig, EngineResources, InputMode, NonaSession};
+        use std::sync::Arc;
+        let base_dict = Arc::new(dict);
+        let measure = |lm| {
+            let resources = EngineResources {
+                base_dict: base_dict.clone(),
+                lm: Arc::new(lm),
+                tw_dict: None,
+                hk_dict: None,
+                extra_dicts: Vec::new(),
+                nnlm: None,
+                opencc: None,
+                chaizi: None,
+                stroke: None,
+                english: None,
+            };
+            let cfg = EngineConfig { input_mode: InputMode::ChineseT9, ..Default::default() };
+            let mut history = UserStore::new_in_memory();
+            history.learn_sentence(&words, 1);
+            let mut session = NonaSession::new(resources, history, cfg);
+            let mut times = Vec::new();
+            for run in 0..21 {
+                session.reset();
+                for ch in INPUT.chars() {
+                    let start = Instant::now();
+                    session.push_char(ch);
+                    if run > 0 {
+                        times.push(start.elapsed());
+                    }
+                }
+            }
+            times.sort_unstable();
+            eprintln!("push_char p50={:?} p95={:?}", times[times.len() / 2], times[times.len() * 95 / 100]);
+        };
+        measure(modern);
+        if let Some(path) = std::env::var_os("NONA_COMPARE_LM") {
+            measure(NlmView::from_file(path).unwrap());
+        }
+    }
 
     fn make_test_resources() -> (NdictView, NlmView, std::path::PathBuf) {
         let dir = std::env::temp_dir().join("nona_arena_reg_test");

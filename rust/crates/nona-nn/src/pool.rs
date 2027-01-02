@@ -56,13 +56,21 @@ pub fn global_pool() -> &'static ParallelPool {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        // Up to 4 threads (calling thread + 3 workers) — leaves cores free for foreground UI
+        #[cfg(target_os = "android")]
+        let num_threads = cores.clamp(1, 3);
+        #[cfg(not(target_os = "android"))]
         let num_threads = cores.clamp(1, 4);
         ParallelPool::new(num_threads)
     })
 }
 
+#[cfg(target_os = "android")]
+const WORKER_SPIN_ITERS: u32 = 400;
+#[cfg(target_os = "android")]
+const CALLER_SPIN_ITERS: u32 = 600;
+#[cfg(not(target_os = "android"))]
 const WORKER_SPIN_ITERS: u32 = 3000;
+#[cfg(not(target_os = "android"))]
 const CALLER_SPIN_ITERS: u32 = 4000;
 
 impl ParallelPool {

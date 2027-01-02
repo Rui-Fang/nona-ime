@@ -6,6 +6,10 @@ object SurroundingContextExtractor {
 
     const val DEFAULT_MAX_CHARS = 8
     const val DEFAULT_MAX_CONTEXT_CHARS = 32
+    const val COMMITTED_TAIL_CHARS = 40
+
+    fun committedTail(before: String, appended: String = ""): String =
+        extractContext(before + appended, COMMITTED_TAIL_CHARS)
 
     private fun isZeroWidth(c: Char): Boolean =
         c == '\u200B' || c == '\u200C' || c == '\u200D' || c == '\uFEFF'

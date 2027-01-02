@@ -20,7 +20,7 @@ use nona_dict::{
     compile_entries_to_file, compile_entries_to_file_with_lm, load_libime_binary_dict,
     load_libime_text_dict, load_rime_yaml_dict, load_scel_dict, NdictView,
 };
-use nona_engine::session::NeuralGateMode;
+use nona_engine::session::{BeamRescoreResult, NeuralGateMode};
 use nona_engine::{
     encode_snapshot_to_buf, EngineConfig, EngineResources, InputMode, NonaSession,
 };
@@ -34,7 +34,13 @@ use nona_user::{escape_tsv_field, unescape_tsv_field, CustomPhrase, UserStore};
 #[cfg(unix)]
 use std::os::unix::io::FromRawFd;
 
+enum PendingRescore {
+    Beam(BeamRescoreResult),
+    Scores(Vec<usize>, Vec<f32>),
+}
+
 pub struct EngineHandle {
+    pending_rescore: Mutex<Option<(u64, PendingRescore)>>,
     session: Mutex<NonaSession>,
     kv_tree: Mutex<Option<(Arc<NnlmView>, Box<KvTreeSession>)>>,
 }
@@ -42,15 +48,14 @@ pub struct EngineHandle {
 fn apply_recommended_neural_profile(cfg: &mut EngineConfig, has_char_nnlm: bool) {
     cfg.neural_gate_mode = if has_char_nnlm { NeuralGateMode::Contextual } else { NeuralGateMode::Legacy };
     cfg.neural_beta_q1000 = 700.0;
+    cfg.neural_beam_size = 0;
     if has_char_nnlm && cfg.input_mode == InputMode::ChineseT9 {
         cfg.neural_min_chars = 3;
         cfg.neural_topk = 16;
-        cfg.neural_beam_size = 4;
         cfg.neural_beam_expand = 16;
     } else {
         cfg.neural_min_chars = 5;
         cfg.neural_topk = 8;
-        cfg.neural_beam_size = 0;
         cfg.neural_beam_expand = EngineConfig::default().neural_beam_expand;
     }
 }
@@ -68,7 +73,11 @@ fn handle_registry() -> &'static Mutex<HashMap<jlong, Arc<EngineHandle>>> {
 
 fn register_handle(session: NonaSession) -> jlong {
     let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
-    let arc = Arc::new(EngineHandle { session: Mutex::new(session), kv_tree: Mutex::new(None) });
+    let arc = Arc::new(EngineHandle {
+        session: Mutex::new(session),
+        kv_tree: Mutex::new(None),
+        pending_rescore: Mutex::new(None),
+    });
     let mut reg = handle_registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.insert(id, arc);
     id
@@ -387,6 +396,21 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativePr
                     s.forget_candidate(idx);
                 }
             }
+            // The UI has checked the active gesture and can publish new slots now.
+            12 => {
+                let pending = h.pending_rescore.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let Some((rev, result)) = pending else { return 0 };
+                if rev != arg0 as u64 || rev != s.revision {
+                    return 0;
+                }
+                let changed = match result {
+                    PendingRescore::Beam(result) => s.apply_neural_beam_rescore(result),
+                    PendingRescore::Scores(indices, scores) => s.apply_neural_rescore(rev, &indices, &scores),
+                };
+                if !changed {
+                    return 0;
+                }
+            }
             _ => return 0,
         }
 
@@ -399,40 +423,19 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativePr
 
 #[no_mangle]
 pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeRescoreAsync(
-    mut env: JNIEnv,
+    _env: JNIEnv,
     _cls: JClass,
     handle: jlong,
     expected_rev: jlong,
-    max_cands: jint,
-    out_buf: JByteBuffer,
 ) -> jint {
     catch_unwind(AssertUnwindSafe(move || {
         let Some(h) = handle_arc(handle) else { return 0 };
         if expected_rev < 0 {
             return 0;
         }
-        let ptr = match env.get_direct_buffer_address(&out_buf) {
-            Ok(p) => p,
-            Err(_) => {
-                clear_exc(&mut env);
-                return 0;
-            }
-        };
-        let cap = match env.get_direct_buffer_capacity(&out_buf) {
-            Ok(c) => c,
-            Err(_) => {
-                clear_exc(&mut env);
-                return 0;
-            }
-        };
-        if ptr.is_null() || cap < 32 {
-            return 0;
-        }
-
-        // Neither inference path holds the session lock. Release the tree
-        // before reacquiring the session to publish the revision-checked result.
-        let mut s = lock_session(&h);
-        let changed = if let Some(job) = s.prepare_neural_beam_rescore(expected_rev as u64) {
+        // Inference never changes the mapping of visible slots under a user's finger.
+        let s = lock_session(&h);
+        let result = if let Some(job) = s.prepare_neural_beam_rescore(expected_rev as u64) {
             drop(s);
             let result = {
                 let mut cache = h.kv_tree.lock().unwrap_or_else(|e| e.into_inner());
@@ -441,23 +444,17 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeRe
                 }
                 job.execute(&mut cache.as_mut().unwrap().1)
             };
-            s = lock_session(&h);
-            s.apply_neural_beam_rescore(result)
+            PendingRescore::Beam(result)
         } else {
             let Some(job) = s.prepare_neural_rescore(expected_rev as u64) else { return 0 };
             drop(s);
             let refs: Vec<&str> = job.texts.iter().map(|t| t.as_str()).collect();
             let scores = job.nnlm.score_candidates_for_ranking(&job.context, &refs);
-            s = lock_session(&h);
-            s.apply_neural_rescore(job.revision, &job.indices, &scores)
+            PendingRescore::Scores(job.indices, scores)
         };
-        if !changed {
-            return 0;
-        }
-
-        // SAFETY: Caller provides a valid writable DirectByteBuffer for the duration of this JNI call.
-        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
-        encode_snapshot_to_buf(&mut s, max_cands.max(1) as usize, slice) as jint
+        *h.pending_rescore.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((expected_rev as u64, result));
+        1
     }))
     .unwrap_or(0)
 }
@@ -902,7 +899,7 @@ fn neural_profile_tracks_model_and_input_mode() {
     assert_eq!(cfg.neural_beta_q1000, 700.0);
     assert_eq!(
         (cfg.neural_min_chars, cfg.neural_topk, cfg.neural_beam_size, cfg.neural_beam_expand),
-        (3, 16, 4, 16)
+        (3, 16, 0, 16)
     );
 
     cfg.input_mode = InputMode::ChineseQwerty;

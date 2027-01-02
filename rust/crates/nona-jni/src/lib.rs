@@ -5,6 +5,7 @@
 //! - Personal dictionary snapshot, WAL compaction, custom phrases, and voice hotword export
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs::File;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -19,11 +20,12 @@ use nona_dict::{
     compile_entries_to_file, compile_entries_to_file_with_lm, load_libime_binary_dict,
     load_libime_text_dict, load_rime_yaml_dict, load_scel_dict, NdictView,
 };
+use nona_engine::session::NeuralGateMode;
 use nona_engine::{
     encode_snapshot_to_buf, EngineConfig, EngineResources, InputMode, NonaSession,
 };
 use nona_lm::NlmView;
-use nona_nn::NnlmView;
+use nona_nn::{KvTreeSession, NnlmView};
 use nona_pinyin::graph::KeyAlts;
 use nona_pinyin::{FuzzyFlags, ShuangpinScheme, SyllableId};
 use nona_text::{ChaiziTable, EnglishTable, OpenCcMode, OpenCcTable, StrokeTable};
@@ -34,6 +36,27 @@ use std::os::unix::io::FromRawFd;
 
 pub struct EngineHandle {
     session: Mutex<NonaSession>,
+    kv_tree: Mutex<Option<(Arc<NnlmView>, Box<KvTreeSession>)>>,
+}
+
+fn apply_recommended_neural_profile(cfg: &mut EngineConfig, has_char_nnlm: bool) {
+    cfg.neural_gate_mode = if has_char_nnlm { NeuralGateMode::Contextual } else { NeuralGateMode::Legacy };
+    cfg.neural_beta_q1000 = 700.0;
+    if has_char_nnlm && cfg.input_mode == InputMode::ChineseT9 {
+        cfg.neural_min_chars = 3;
+        cfg.neural_topk = 16;
+        cfg.neural_beam_size = 4;
+        cfg.neural_beam_expand = 16;
+    } else {
+        cfg.neural_min_chars = 5;
+        cfg.neural_topk = 8;
+        cfg.neural_beam_size = 0;
+        cfg.neural_beam_expand = EngineConfig::default().neural_beam_expand;
+    }
+}
+
+fn has_char_model(res: &EngineResources) -> bool {
+    res.nnlm.as_ref().is_some_and(|model| model.header().is_char_tokenizer())
 }
 
 static NEXT_HANDLE_ID: AtomicI64 = AtomicI64::new(1);
@@ -45,9 +68,7 @@ fn handle_registry() -> &'static Mutex<HashMap<jlong, Arc<EngineHandle>>> {
 
 fn register_handle(session: NonaSession) -> jlong {
     let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
-    let arc = Arc::new(EngineHandle {
-        session: Mutex::new(session),
-    });
+    let arc = Arc::new(EngineHandle { session: Mutex::new(session), kv_tree: Mutex::new(None) });
     let mut reg = handle_registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.insert(id, arc);
     id
@@ -96,6 +117,7 @@ fn jstr(env: &mut JNIEnv, s: &JString) -> String {
     }
 }
 
+#[cfg(unix)]
 fn checked_slice_args(off: jlong, len: jlong) -> Option<(u64, usize)> {
     if off < 0 || len <= 0 {
         return None;
@@ -151,7 +173,9 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
             stroke,
             english,
         };
-        let session = NonaSession::new(res, user, EngineConfig::default());
+        let mut cfg = EngineConfig::default();
+        apply_recommended_neural_profile(&mut cfg, has_char_model(&res));
+        let session = NonaSession::new(res, user, cfg);
         register_handle(session)
     }))
     .unwrap_or(0)
@@ -255,7 +279,9 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeCr
             stroke,
             english,
         };
-        let session = NonaSession::new(res, user, EngineConfig::default());
+        let mut cfg = EngineConfig::default();
+        apply_recommended_neural_profile(&mut cfg, has_char_model(&res));
+        let session = NonaSession::new(res, user, cfg);
         register_handle(session)
     }))
     .unwrap_or(0)
@@ -403,19 +429,29 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeRe
             return 0;
         }
 
-        let job = {
-            let s = lock_session(&h);
-            s.prepare_neural_rescore(expected_rev as u64)
-        };
-        let Some(job) = job else { return 0 };
-
-        // Lock-free neural inference: session mutex is NOT held during forward pass
-        // while `h: Arc<EngineHandle>` keeps the handle alive even across concurrent `nativeDestroy`.
-        let refs: Vec<&str> = job.texts.iter().map(|t| t.as_str()).collect();
-        let scores = job.nnlm.score_candidates_for_ranking(&job.context, &refs);
-
+        // Neither inference path holds the session lock. Release the tree
+        // before reacquiring the session to publish the revision-checked result.
         let mut s = lock_session(&h);
-        if !s.apply_neural_rescore(job.revision, &job.indices, &scores) {
+        let changed = if let Some(job) = s.prepare_neural_beam_rescore(expected_rev as u64) {
+            drop(s);
+            let result = {
+                let mut cache = h.kv_tree.lock().unwrap_or_else(|e| e.into_inner());
+                if !cache.as_ref().is_some_and(|(model, _)| Arc::ptr_eq(model, &job.nnlm)) {
+                    *cache = Some((job.nnlm.clone(), Box::new(KvTreeSession::new(&job.nnlm))));
+                }
+                job.execute(&mut cache.as_mut().unwrap().1)
+            };
+            s = lock_session(&h);
+            s.apply_neural_beam_rescore(result)
+        } else {
+            let Some(job) = s.prepare_neural_rescore(expected_rev as u64) else { return 0 };
+            drop(s);
+            let refs: Vec<&str> = job.texts.iter().map(|t| t.as_str()).collect();
+            let scores = job.nnlm.score_candidates_for_ranking(&job.context, &refs);
+            s = lock_session(&h);
+            s.apply_neural_rescore(job.revision, &job.indices, &scores)
+        };
+        if !changed {
             return 0;
         }
 
@@ -454,6 +490,7 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeUp
         cfg.enable_english_completion = enable_en_comp != 0;
         cfg.enable_learning = enable_learning != 0;
         cfg.enable_neural_rescore = enable_neural_rescore != 0;
+        apply_recommended_neural_profile(&mut cfg, has_char_model(&s.resources));
         s.set_config(cfg);
     }));
 }
@@ -855,4 +892,26 @@ pub extern "system" fn Java_online_rayf_nonaime_engine_NonaEngineBridge_nativeEx
         arr.into_raw()
     }))
     .unwrap_or(std::ptr::null_mut())
+}
+
+#[test]
+fn neural_profile_tracks_model_and_input_mode() {
+    let mut cfg = EngineConfig { input_mode: InputMode::ChineseT9, ..Default::default() };
+    apply_recommended_neural_profile(&mut cfg, true);
+    assert_eq!(cfg.neural_gate_mode, NeuralGateMode::Contextual);
+    assert_eq!(cfg.neural_beta_q1000, 700.0);
+    assert_eq!(
+        (cfg.neural_min_chars, cfg.neural_topk, cfg.neural_beam_size, cfg.neural_beam_expand),
+        (3, 16, 4, 16)
+    );
+
+    cfg.input_mode = InputMode::ChineseQwerty;
+    apply_recommended_neural_profile(&mut cfg, true);
+    assert_eq!(cfg.neural_gate_mode, NeuralGateMode::Contextual);
+    assert_eq!((cfg.neural_min_chars, cfg.neural_topk, cfg.neural_beam_size), (5, 8, 0));
+
+    cfg.input_mode = InputMode::ChineseT9;
+    apply_recommended_neural_profile(&mut cfg, false);
+    assert_eq!(cfg.neural_gate_mode, NeuralGateMode::Legacy);
+    assert_eq!((cfg.neural_min_chars, cfg.neural_topk, cfg.neural_beam_size), (5, 8, 0));
 }

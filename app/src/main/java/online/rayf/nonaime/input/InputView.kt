@@ -1038,7 +1038,7 @@ class InputView(
         if (!NonaEngineManager.currentEnableNeuralRescore || !NonaEngineManager.hasNeuralModel) return
         if (snap.revision == rescoreRequestedRevision) return
         if (snap.candidates.size < 2) return
-        if (snap.candidates[0].display.length < 5) return
+        if (snap.candidates[0].display.isEmpty()) return
         val targetRev = snap.revision
         val maxC = if (activePanel == ActivePanel.EXPANDED_CANDIDATES || fullCandidatesLoadedRevision == targetRev) {
             NonaEngineManager.UNLIMITED_CANDS

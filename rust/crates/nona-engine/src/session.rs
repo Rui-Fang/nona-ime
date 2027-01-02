@@ -155,6 +155,87 @@ pub struct EngineResources {
     pub english: Option<Arc<EnglishTable>>,
 }
 
+pub struct BeamRescoreJob {
+    revision: u64,
+    pub nnlm: Arc<NnlmView>,
+    lm: Arc<NlmView>,
+    opencc: Option<Arc<OpenCcTable>>,
+    lattice: crate::arena::BeamLattice,
+    context: String,
+    config: EngineConfig,
+    indices: Vec<usize>,
+    first_pass: Vec<CandidateItem>,
+}
+
+pub struct BeamRescoreResult {
+    revision: u64,
+    indices: Vec<usize>,
+    items: Vec<CandidateItem>,
+    displays: FxHashSet<String>,
+}
+
+impl BeamRescoreJob {
+    pub fn execute(&self, tree: &mut KvTreeSession) -> BeamRescoreResult {
+        let nnlm = &self.nnlm;
+        let root = tree.reset_for_context(nnlm, &self.context);
+        let paths = self.lattice.neural_guided_decode(&self.lm, nnlm, tree, root, &self.config);
+        let end = self.first_pass[0].consume_end;
+        let mut union = Vec::new();
+        let mut missing = Vec::new();
+        for item in &self.first_pass {
+            if let Some((path, lp)) = paths.iter().find(|(p, _)| p.sentence == item.raw_simplified) {
+                if item.score_q1000 >= path.score {
+                    union.push((item.clone(), *lp));
+                }
+            } else {
+                missing.push(item);
+            }
+        }
+        let batch: Vec<_> = missing.iter().map(|c| (root, c.raw_simplified.as_str())).collect();
+        let scores = tree.score_text_extensions(nnlm, &batch);
+        union.extend(missing.into_iter().zip(scores).map(|(item, (_, lp))| (item.clone(), lp)));
+        for (path, lp) in paths {
+            if path.end_col != end
+                || path.sentence.is_empty()
+                || union.iter().any(|(item, _)| item.raw_simplified == path.sentence)
+            {
+                continue;
+            }
+            let item = CandidateItem {
+                display: self.opencc.as_ref().map_or_else(
+                    || path.sentence.clone(),
+                    |occ| occ.convert(&path.sentence, self.config.opencc_mode),
+                ),
+                raw_simplified: path.sentence,
+                comment: String::new(),
+                source: CandidateSource::Sentence,
+                consume_end: end,
+                syllables: path.segments.iter().flat_map(|s| s.syllables.iter().copied()).collect(),
+                is_user_word: path.segments.len() == 1 && path.segments[0].is_user_word,
+                score_q1000: path.score,
+                segments: path.segments,
+            };
+            union.push((item, lp));
+        }
+        let fused = |(item, lp): &(CandidateItem, f32)| {
+            item.score_q1000 as f64
+                + self.config.neural_beta_q1000 * *lp as f64
+                + self.config.neural_len_bonus_q1000 * item.raw_simplified.chars().count() as f64
+        };
+        union.sort_by(|a, b| {
+            fused(b).total_cmp(&fused(a)).then_with(|| a.0.raw_simplified.cmp(&b.0.raw_simplified))
+        });
+        let mut displays = FxHashSet::default();
+        union.retain(|(item, _)| displays.insert(item.display.clone()));
+        BeamRescoreResult {
+            revision: self.revision,
+            indices: self.indices.clone(),
+            items: union.into_iter().map(|(item, _)| item).collect(),
+            displays,
+        }
+    }
+}
+
 /// Self-contained snapshot extracted under lock so neural rescoring runs 100% lock-free.
 pub struct RescoreJob {
     pub revision: u64,
@@ -1704,76 +1785,48 @@ impl NonaSession {
             .collect()
     }
 
-    fn rescore_beam(&mut self, nnlm: Arc<NnlmView>) -> bool {
-        let context = self.neural_context();
-        let end = self.candidates[0].consume_end;
+    pub fn prepare_neural_beam_rescore(&self, expected_rev: u64) -> Option<BeamRescoreJob> {
+        if self.config.neural_beam_size == 0
+            || (expected_rev != 0 && self.revision != expected_rev)
+            || self.neural_gate_reason() != "none"
+        {
+            return None;
+        }
+        let nnlm = self.resources.nnlm.as_ref()?;
+        if !nnlm.header().is_char_tokenizer() {
+            return None;
+        }
         let indices = self.neural_sentence_indices();
-        if !self.kv_tree.as_ref().is_some_and(|(model, _)| Arc::ptr_eq(model, &nnlm)) {
-            self.kv_tree = Some((nnlm.clone(), Box::new(KvTreeSession::new(&nnlm))));
+        Some(BeamRescoreJob {
+            revision: self.revision,
+            nnlm: nnlm.clone(),
+            lm: self.resources.lm.clone(),
+            opencc: self.resources.opencc.clone().filter(|_| self.config.opencc_mode != OpenCcMode::Off),
+            lattice: self.decoder.beam_snapshot(&self.resources.lm, &self.user),
+            context: self.neural_context(),
+            config: self.config.clone(),
+            first_pass: indices.iter().map(|&i| self.candidates[i].clone()).collect(),
+            indices,
+        })
+    }
+
+    pub fn apply_neural_beam_rescore(&mut self, result: BeamRescoreResult) -> bool {
+        let BeamRescoreResult { revision, indices, items, displays } = result;
+        if self.revision != revision
+            || indices.iter().any(|&i| i >= self.candidates.len())
+            || items.len() < indices.len()
+        {
+            return false;
         }
-        let tree = &mut self.kv_tree.as_mut().unwrap().1;
-        let root = tree.reset_for_context(&nnlm, &context);
-        let paths = self.decoder.neural_guided_decode(
-            &self.resources.lm,
-            &self.user,
-            &nnlm,
-            tree,
-            root,
-            &self.config,
-        );
-        let mut union = Vec::new();
-        let mut missing = Vec::new();
-        for &i in &indices {
-            let item = &self.candidates[i];
-            if let Some((path, lp)) = paths.iter().find(|(p, _)| p.sentence == item.raw_simplified) {
-                if item.score_q1000 >= path.score {
-                    union.push((item.clone(), *lp));
-                }
-            } else {
-                missing.push(item);
-            }
-        }
-        let batch: Vec<_> = missing.iter().map(|c| (root, c.raw_simplified.as_str())).collect();
-        let scores = tree.score_text_extensions(&nnlm, &batch);
-        union.extend(missing.into_iter().zip(scores).map(|(item, (_, lp))| (item.clone(), lp)));
-        for (path, lp) in paths {
-            if path.end_col != end
-                || path.sentence.is_empty()
-                || union.iter().any(|(item, _)| item.raw_simplified == path.sentence)
-            {
-                continue;
-            }
-            let item = CandidateItem {
-                display: self.apply_opencc(&path.sentence),
-                raw_simplified: path.sentence,
-                comment: String::new(),
-                source: CandidateSource::Sentence,
-                consume_end: end,
-                syllables: path.segments.iter().flat_map(|s| s.syllables.iter().copied()).collect(),
-                is_user_word: path.segments.len() == 1 && path.segments[0].is_user_word,
-                score_q1000: path.score,
-                segments: path.segments,
-            };
-            union.push((item, lp));
-        }
-        let fused = |(item, lp): &(CandidateItem, f32)| {
-            item.score_q1000 as f64
-                + self.config.neural_beta_q1000 * *lp as f64
-                + self.config.neural_len_bonus_q1000 * item.raw_simplified.chars().count() as f64
-        };
-        union.sort_by(|a, b| {
-            fused(b).total_cmp(&fused(a)).then_with(|| a.0.raw_simplified.cmp(&b.0.raw_simplified))
-        });
-        let mut displays = FxHashSet::default();
-        union.retain(|(item, _)| displays.insert(item.display.clone()));
+        let end = self.candidates[0].consume_end;
         let changed = !indices
             .iter()
             .map(|&i| &self.candidates[i].raw_simplified)
-            .eq(union.iter().map(|(c, _)| &c.raw_simplified));
+            .eq(items.iter().map(|c| &c.raw_simplified));
         let old_top = self.candidates[0].raw_simplified.clone();
         let old_score = self.candidates[0].score_q1000;
         // Fill only the selected slots, preserving interleaved prefixes.
-        let mut items = union.into_iter().map(|(c, _)| c);
+        let mut items = items.into_iter();
         let insert = indices.last().copied().unwrap() + 1;
         for i in indices {
             self.candidates[i] = items.next().unwrap();
@@ -1803,11 +1856,12 @@ impl NonaSession {
 
     /// Synchronous neural rescore helper (used by CLI benchmark and tests).
     pub fn rescore_sync(&mut self) -> bool {
-        if self.config.neural_beam_size > 0 && self.neural_gate_reason() == "none" {
-            let nnlm = self.resources.nnlm.as_ref().unwrap();
-            if nnlm.header().is_char_tokenizer() {
-                return self.rescore_beam(nnlm.clone());
+        if let Some(job) = self.prepare_neural_beam_rescore(0) {
+            if !self.kv_tree.as_ref().is_some_and(|(model, _)| Arc::ptr_eq(model, &job.nnlm)) {
+                self.kv_tree = Some((job.nnlm.clone(), Box::new(KvTreeSession::new(&job.nnlm))));
             }
+            let result = job.execute(&mut self.kv_tree.as_mut().unwrap().1);
+            return self.apply_neural_beam_rescore(result);
         }
         let Some(job) = self.prepare_neural_rescore(0) else {
             return false;
@@ -2843,6 +2897,35 @@ ngram 3=0
     }
 
     #[test]
+    fn beam_job_matches_sync_and_rejects_stale_revision() {
+        let make = || {
+            let mut s = beam_session(true);
+            s.config.neural_beam_size = 4;
+            s.user.learn_sentence(
+                &[("垃圾".into(), "le'se".into(), false), ("巴达通".into(), "ba'da'tong".into(), false)],
+                1000,
+            );
+            for ch in "lesebadatong".chars() {
+                s.push_char(ch);
+            }
+            s
+        };
+        let snapshot = |s: &NonaSession| format!("{:?}{:?}", s.candidates, s.preedit_spans());
+        let mut sync = make();
+        let mut s = make();
+        let job = s.prepare_neural_beam_rescore(s.revision).unwrap();
+        let mut tree = KvTreeSession::new(&job.nnlm);
+        assert_eq!(s.apply_neural_beam_rescore(job.execute(&mut tree)), sync.rescore_sync());
+        assert_eq!(snapshot(&s), snapshot(&sync));
+        let stale = job.execute(&mut tree);
+        s.push_char('a');
+        let before = snapshot(&s);
+        assert!(s.prepare_neural_beam_rescore(job.revision).is_none());
+        assert!(!s.apply_neural_beam_rescore(stale));
+        assert_eq!(snapshot(&s), before);
+    }
+
+    #[test]
     fn neural_beam_matches_nbest_score_without_eos() {
         let mut s = beam_session(false);
         for ch in "lese".chars() {
@@ -2853,7 +2936,8 @@ ngram 3=0
         let model = s.resources.nnlm.as_ref().unwrap();
         let mut tree = KvTreeSession::new(model);
         let root = tree.reset_for_context(model, "");
-        let paths = s.decoder.neural_guided_decode(lm, &s.user, model, &mut tree, root, &s.config);
+        let paths =
+            s.decoder.beam_snapshot(lm, &s.user).neural_guided_decode(lm, model, &mut tree, root, &s.config);
         let nbest = s.decoder.nbest_sentences(lm, &s.user, 8);
         let expected = nbest.iter().find(|p| p.sentence == "垃圾").unwrap();
         let (actual, _) = paths.iter().find(|(p, _)| p.sentence == expected.sentence).unwrap();
@@ -2881,7 +2965,7 @@ ngram 3=0
             item("丙丁", 0),
             item("垃圾", -30000),
         ];
-        assert!(s.rescore_beam(s.resources.nnlm.clone().unwrap()));
+        assert!(s.rescore_sync());
         let texts: Vec<_> = s.candidates.iter().map(|c| c.display.as_str()).collect();
         assert_eq!(texts[0], "垃圾");
         assert_eq!(texts.iter().filter(|&&t| t == "垃圾").count(), 1);
@@ -2909,8 +2993,13 @@ ngram 3=0
         assert!(s.decoder.reference_trace("垃圾巴达通").1);
         let mut tree = KvTreeSession::new(&model);
         let root = tree.reset_for_context(&model, "");
-        let paths =
-            s.decoder.neural_guided_decode(&s.resources.lm, &s.user, &model, &mut tree, root, &s.config);
+        let paths = s.decoder.beam_snapshot(&s.resources.lm, &s.user).neural_guided_decode(
+            &s.resources.lm,
+            &model,
+            &mut tree,
+            root,
+            &s.config,
+        );
         for text in [target, "垃圾巴达通"] {
             assert!(paths.iter().any(|(p, _)| p.sentence == text));
         }

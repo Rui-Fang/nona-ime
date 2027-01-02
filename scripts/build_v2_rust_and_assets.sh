@@ -24,16 +24,14 @@ ASSETS_OUT="$ROOT/app/src/main/assets/nona"
 JNILIBS_OUT="$ROOT/app/src/main/jniLibs"
 
 if [[ "$SKIP_ASSETS" -eq 0 ]]; then
-  if [[ ! -f "$RAW_DIR/extracted/lm_sc.arpa" || ! -f "$RAW_DIR/rime-ice/cn_dicts/base.dict.yaml" || ! -f "$RAW_DIR/chewing-data/dict/chewing/tsi.csv" || ( ! -f "$RAW_DIR/wanxiang/dicts/jichu.dict.yaml" && ! -f "$RAW_DIR/wanxiang/dicts_unzipped/dicts/jichu.dict.yaml" ) || ! -f "$RAW_DIR/minimind3/pretrain_768.pth" ]]; then
+  if [[ ! -f "$RAW_DIR/extracted/lm_sc.arpa" || ! -f "$RAW_DIR/rime-ice/cn_dicts/base.dict.yaml" || ! -f "$RAW_DIR/chewing-data/dict/chewing/tsi.csv" || ( ! -f "$RAW_DIR/wanxiang/dicts/jichu.dict.yaml" && ! -f "$RAW_DIR/wanxiang/dicts_unzipped/dicts/jichu.dict.yaml" ) || ! -f "$RAW_DIR/nona_v3/modern_kb_040.nlm" || ! -f "$RAW_DIR/nona_v3/nona_char_15m_s2.nnlm" ]]; then
     bash "$ROOT/scripts/fetch_v2_data.sh" "$RAW_DIR"
   fi
   mkdir -p "$ASSETS_OUT"
   (cd "$ROOT/rust" && cargo run --release -p nona-cli -- build-assets "$RAW_DIR" "$ROOT/data" "$ASSETS_OUT")
-  python3 "$ROOT/scripts/build_nnlm.py" \
-    "$RAW_DIR/minimind3/config.json" \
-    "$RAW_DIR/minimind3/tokenizer.json" \
-    "$RAW_DIR/minimind3/pretrain_768.pth" \
-    "$ASSETS_OUT/base.nnlm"
+  cp -f "$RAW_DIR/nona_v3/modern_kb_040.nlm" "$ASSETS_OUT/base.nlm"
+  cp -f "$RAW_DIR/nona_v3/nona_char_15m_s2.nnlm" "$ASSETS_OUT/base.nnlm"
+  (cd "$ROOT/rust" && cargo run --release -p nona-cli -- smoke "$ASSETS_OUT")
   ls -lh "$ASSETS_OUT"
 fi
 

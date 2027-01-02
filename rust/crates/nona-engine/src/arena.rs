@@ -2329,6 +2329,266 @@ impl IncrementalDecoder {
         self.prefix_prev_word.as_deref()
     }
 
+    /// Second pass over the immutable input lattice. The first-pass beam supplies
+    /// endpoints, separator hops and a protected path, never a recombination key.
+    pub(crate) fn neural_guided_decode(
+        &self,
+        lm: &NlmView,
+        user: &UserStore,
+        nnlm: &nona_nn::NnlmView,
+        tree: &mut nona_nn::KvTreeSession,
+        root: u32,
+        cfg: &crate::session::EngineConfig,
+    ) -> Vec<(DecodedPath, f32)> {
+        #[derive(Clone)]
+        struct NeuralBeamHyp {
+            kv_node: u32,
+            lm_state: LmState,
+            prep_lm: PreparedLmState,
+            lattice_score: i32,
+            nn_log10: f32,
+            combined: f64,
+            char_count: u16,
+            prev_col: u16,
+            prev_hyp_idx: u16,
+            edge_idx: u16,
+        }
+        struct Proposal<'a> {
+            parent: u32,
+            word: &'a str,
+            start: usize,
+            bi: usize,
+            ei: u16,
+            lattice: i32,
+            chars: u16,
+            est: f64,
+        }
+
+        let Some(end) = (1..=self.input.len()).rev().find(|&c| !self.view_col(c).beam.is_empty()) else {
+            return Vec::new();
+        };
+        let mut back = vec![i32::MIN; end + 1];
+        let mut hop = vec![false; end + 1];
+        back[end] = 0;
+        for c in (1..=end).rev() {
+            if back[c] == i32::MIN {
+                continue;
+            }
+            let col = self.view_col(c);
+            for e in &col.edges {
+                let start = e.start as usize;
+                let future = back[c].saturating_add(e.uni_prob_q1000).saturating_add(e.dict_cost_q1000);
+                back[start] = back[start].max(future);
+            }
+            hop[c] = col.beam.iter().any(|h| h.edge_idx == u16::MAX);
+            if hop[c] {
+                back[c - 1] = back[c - 1].max(back[c].saturating_sub(1500));
+            }
+        }
+
+        // Compare complete paths in the same unigram units in both directions.
+        // Always protect the best contextual first-pass path as well.
+        let mut protected = vec![false; end + 1];
+        let mut c = end;
+        let mut bi = 0;
+        while c > 0 {
+            protected[c] = true;
+            let h = &self.view_col(c).beam[bi];
+            c = h.prev_col as usize;
+            bi = h.prev_beam_idx as usize;
+        }
+        let mut forward = vec![i32::MIN; end + 1];
+        forward[0] = 0;
+        for c in 1..=end {
+            if back[c] == i32::MIN {
+                continue;
+            }
+            for e in &self.view_col(c).edges {
+                let prev = forward[e.start as usize];
+                if prev != i32::MIN {
+                    forward[c] = forward[c]
+                        .max(prev.saturating_add(e.uni_prob_q1000).saturating_add(e.dict_cost_q1000));
+                }
+            }
+            if hop[c] {
+                forward[c] = forward[c].max(forward[c - 1].saturating_sub(1500));
+            }
+        }
+        const COLUMN_MARGIN_Q1000: i32 = 4_000;
+        let beta = cfg.neural_beta_q1000;
+        let bonus = cfg.neural_len_bonus_q1000;
+        let budget = cfg.neural_beam_expand.max(1);
+        let mut beams = vec![Vec::new(); end + 1];
+        beams[0].push(NeuralBeamHyp {
+            kv_node: root,
+            lm_state: self.prefix_lm_state,
+            prep_lm: lm.prepare_state(self.prefix_lm_state),
+            lattice_score: 0,
+            nn_log10: 0.0,
+            combined: 0.0,
+            char_count: 0,
+            prev_col: 0,
+            prev_hyp_idx: 0,
+            edge_idx: u16::MAX,
+        });
+        let mut proposals: Vec<Proposal> = Vec::new();
+        let mut unique = FxHashMap::default();
+        let mut counts = FxHashMap::default();
+        let mut batch = Vec::new();
+        let mut seen = FxHashSet::default();
+        for c in 1..=end {
+            if back[c] == i32::MIN {
+                continue;
+            }
+            if !protected[c]
+                && forward[c].saturating_add(back[c]) < back[0].saturating_sub(COLUMN_MARGIN_Q1000)
+            {
+                continue;
+            }
+            let col = self.view_col(c);
+            proposals.clear();
+            unique.clear();
+            for ei in 0..col.edges.len() + hop[c] as usize {
+                let edge = col.edges.get(ei);
+                let (start, word, idx) = match edge {
+                    Some(e) => (e.start as usize, e.word.as_str(), ei as u16),
+                    None => (c - 1, "", u16::MAX),
+                };
+                let chars = word.chars().count() as u16;
+                let use_user = user.has_history() && user.has_unigram(word);
+                for (bi, prev) in beams[start].iter().enumerate() {
+                    let step = if let Some(e) = edge {
+                        let p = lm.score_prepared(&prev.prep_lm, e.word_id, e.uni_prob_q1000);
+                        let boost = if use_user {
+                            let mut at = start;
+                            let mut h = prev;
+                            while at > 0 && h.edge_idx == u16::MAX {
+                                at = h.prev_col as usize;
+                                h = &beams[at][h.prev_hyp_idx as usize];
+                            }
+                            let prev_word = if at == 0 {
+                                self.prefix_prev_word.as_deref()
+                            } else {
+                                Some(self.view_col(at).edges[h.edge_idx as usize].word.as_str())
+                            };
+                            effective_user_boost(self.mode == DecoderMode::T9, e, p, prev_word, user)
+                        } else {
+                            0
+                        };
+                        p + e.dict_cost_q1000 + boost
+                    } else {
+                        -1500
+                    };
+                    let lattice = prev.lattice_score + step;
+                    let index = *unique.entry((prev.kv_node, word)).or_insert(proposals.len());
+                    let proposal = Proposal {
+                        parent: prev.kv_node,
+                        word,
+                        start,
+                        bi,
+                        ei: idx,
+                        lattice,
+                        chars: prev.char_count + chars,
+                        est: prev.combined + step as f64 + bonus * chars as f64,
+                    };
+                    if index == proposals.len() {
+                        proposals.push(proposal);
+                    } else if lattice > proposals[index].lattice {
+                        proposals[index] = proposal;
+                    }
+                }
+            }
+            if proposals.is_empty() {
+                continue;
+            }
+            if proposals.len() > budget {
+                proposals.sort_by(|a, b| b.est.total_cmp(&a.est));
+                // Reserve up to two per distinct prefix when feasible. The root
+                // competes for all spare slots, including single-parent columns.
+                counts.clear();
+                for p in &proposals {
+                    counts.entry(p.parent).or_insert(0usize);
+                }
+                let quota = (budget / counts.len()).min(2);
+                if quota > 0 {
+                    let mut reserved = 0;
+                    for i in 0..proposals.len() {
+                        let count = counts.get_mut(&proposals[i].parent).unwrap();
+                        if *count < quota {
+                            *count += 1;
+                            proposals[reserved..=i].rotate_right(1);
+                            reserved += 1;
+                        }
+                    }
+                }
+                proposals.truncate(budget);
+            }
+            batch.clear();
+            batch.extend(proposals.iter().map(|p| (p.parent, p.word)));
+            let scores = tree.score_text_extensions(nnlm, &batch);
+            let mut next = Vec::with_capacity(scores.len());
+            for (p, (kv_node, delta)) in proposals.iter().zip(scores) {
+                let prev = &beams[p.start][p.bi];
+                let nn_log10 = prev.nn_log10 + delta;
+                let lm_state = if p.ei == u16::MAX {
+                    prev.lm_state
+                } else {
+                    prev.lm_state.advance(col.edges[p.ei as usize].word_id)
+                };
+                next.push(NeuralBeamHyp {
+                    kv_node,
+                    lm_state,
+                    prep_lm: prev.prep_lm,
+                    lattice_score: p.lattice,
+                    nn_log10,
+                    char_count: p.chars,
+                    combined: p.lattice as f64 + beta * nn_log10 as f64 + bonus * p.chars as f64,
+                    prev_col: p.start as u16,
+                    prev_hyp_idx: p.bi as u16,
+                    edge_idx: p.ei,
+                });
+            }
+            next.sort_by(|a, b| b.combined.total_cmp(&a.combined));
+            seen.clear();
+            next.retain(|h| seen.insert(h.kv_node));
+            next.truncate(cfg.neural_beam_size.min(u16::MAX as usize));
+            for h in &mut next {
+                h.prep_lm = lm.prepare_state(h.lm_state);
+            }
+            beams[c] = next;
+        }
+
+        beams[end]
+            .iter()
+            .map(|hyp| {
+                let eos = lm.eos_id();
+                let eos_score = if eos == u32::MAX { 0 } else { lm.score(hyp.lm_state, eos).0 };
+                let score = hyp.lattice_score + eos_score;
+                let mut segments = Vec::new();
+                let mut c = end;
+                let mut h = hyp;
+                while c > 0 {
+                    if h.edge_idx != u16::MAX {
+                        let e = &self.view_col(c).edges[h.edge_idx as usize];
+                        segments.push(DecodedSegment {
+                            start: e.start,
+                            end: e.end,
+                            word: e.word.clone(),
+                            syllables: e.syllables.clone(),
+                            syl_lens: e.syl_lens.clone(),
+                            is_user_word: e.is_user_word,
+                        });
+                    }
+                    c = h.prev_col as usize;
+                    h = &beams[c][h.prev_hyp_idx as usize];
+                }
+                segments.reverse();
+                let sentence = segments.iter().map(|s| s.word.as_str()).collect();
+                (DecodedPath { sentence, score, end_col: end as u16, segments }, hyp.nn_log10)
+            })
+            .collect()
+    }
+
     /// Extract Top-K distinct full-sentence paths using A* backward search over the flat Arena columns.
     pub fn nbest_sentences(&self, lm: &NlmView, user: &UserStore, max_k: usize) -> Vec<DecodedPath> {
         let n = self.input.len();

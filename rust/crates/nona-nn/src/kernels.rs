@@ -102,6 +102,21 @@ pub fn dequantize_q8_row(row_bytes: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// One tied-embedding logit for a predictor with a cached log normalizer.
+pub(crate) fn dot_q8_q8(row: &[u8], act: &[ActQ8Block]) -> f32 {
+    assert_eq!(row.len(), act.len() * Q8_0_BLOCK_BYTES);
+    let mut sum = 0.0;
+    for (w, a) in row.chunks_exact(Q8_0_BLOCK_BYTES).zip(act) {
+        let scale = f16_to_f32(u16::from_le_bytes([w[0], w[1]]));
+        let mut dot = 0i32;
+        for j in 0..GROUP_SIZE {
+            dot += w[2 + j] as i8 as i32 * a.qs[j] as i32;
+        }
+        sum += dot as f32 * (scale * a.scale);
+    }
+    sum
+}
+
 /// Quantize a single f32 row (`row.len() == k`) into `[k/32]` `ActQ8Block`s.
 #[inline]
 pub fn quantize_row_q8(row: &[f32], out_row: &mut [ActQ8Block]) {

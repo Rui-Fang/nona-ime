@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use nona_dict::NdictView;
 use nona_lm::{LmState, NlmView};
-use nona_nn::NnlmView;
+use nona_nn::{KvTreeSession, NnlmView};
 use nona_pinyin::graph::{KeyAlts, SyllableLock};
 use nona_pinyin::{FuzzyFlags, ShuangpinScheme, SyllableId};
 use nona_text::{ChaiziTable, EnglishTable, OpenCcMode, OpenCcTable, StrokeTable};
@@ -106,6 +106,9 @@ pub struct EngineConfig {
     pub neural_len_bonus_q1000: f64,
     pub neural_beta_q1000: f64,
     pub neural_topk: usize,
+    /// Zero retains the original rerank-only neural pass.
+    pub neural_beam_size: usize,
+    pub neural_beam_expand: usize,
     pub decode: DecodeConfig,
 }
 
@@ -127,6 +130,8 @@ impl Default for EngineConfig {
             neural_len_bonus_q1000: 0.0,
             neural_beta_q1000: 700.0,
             neural_topk: 8,
+            neural_beam_size: 0,
+            neural_beam_expand: 24,
             decode: DecodeConfig::default(),
         }
     }
@@ -249,6 +254,7 @@ pub struct NonaSession {
     pub user: UserStore,
     pub config: EngineConfig,
     decoder: IncrementalDecoder,
+    kv_tree: Option<(Arc<NnlmView>, Box<KvTreeSession>)>,
     /// Complete raw key string for the current utterance (including bytes consumed by `committed_prefix`).
     full_input: String,
     /// Spatial touch-drift alternatives parallel to `full_input` (one entry per byte).
@@ -297,6 +303,7 @@ impl NonaSession {
             resources,
             user,
             config,
+            kv_tree: None,
             decoder: IncrementalDecoder::new(dmode, bos),
             full_input: String::new(),
             full_alts: Vec::new(),
@@ -1613,28 +1620,9 @@ impl NonaSession {
             return None;
         }
         let nnlm = self.resources.nnlm.clone()?;
-        let target_end = self.candidates[0].consume_end;
-        let topk = self.config.neural_topk.max(2).min(self.candidates.len());
-        let mut indices = Vec::with_capacity(topk);
-        let mut texts = Vec::with_capacity(topk);
-        for (i, c) in self.candidates.iter().enumerate() {
-            if c.source == CandidateSource::Sentence && c.consume_end == target_end {
-                indices.push(i);
-                texts.push(c.raw_simplified.clone());
-                if indices.len() >= topk {
-                    break;
-                }
-            }
-        }
-        let mut context = String::new();
-        if !self.surrounding_text.is_empty() {
-            context.push_str(&self.surrounding_text);
-        } else if let Some(ref sw) = self.surrounding_word {
-            context.push_str(sw);
-        }
-        for (w, _, _) in &self.committed_prefix {
-            context.push_str(w);
-        }
+        let indices = self.neural_sentence_indices();
+        let texts = indices.iter().map(|&i| self.candidates[i].raw_simplified.clone()).collect();
+        let context = self.neural_context();
         Some(RescoreJob {
             revision: self.revision,
             nnlm,
@@ -1688,8 +1676,139 @@ impl NonaSession {
         true
     }
 
+    fn neural_context(&self) -> String {
+        let mut context = String::new();
+        if !self.surrounding_text.is_empty() {
+            context.push_str(&self.surrounding_text);
+        } else if let Some(ref sw) = self.surrounding_word {
+            context.push_str(sw);
+        }
+        for (w, _, _) in &self.committed_prefix {
+            context.push_str(w);
+        }
+        context
+    }
+
+    pub fn neural_batch_counts(&self) -> Option<(usize, usize, usize, usize)> {
+        self.kv_tree.as_ref().map(|(_, tree)| tree.batch_counts())
+    }
+
+    fn neural_sentence_indices(&self) -> Vec<usize> {
+        let end = self.candidates[0].consume_end;
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.source == CandidateSource::Sentence && c.consume_end == end)
+            .take(self.config.neural_topk.max(2))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn rescore_beam(&mut self, nnlm: Arc<NnlmView>) -> bool {
+        let context = self.neural_context();
+        let end = self.candidates[0].consume_end;
+        let indices = self.neural_sentence_indices();
+        if !self.kv_tree.as_ref().is_some_and(|(model, _)| Arc::ptr_eq(model, &nnlm)) {
+            self.kv_tree = Some((nnlm.clone(), Box::new(KvTreeSession::new(&nnlm))));
+        }
+        let tree = &mut self.kv_tree.as_mut().unwrap().1;
+        let root = tree.reset_for_context(&nnlm, &context);
+        let paths = self.decoder.neural_guided_decode(
+            &self.resources.lm,
+            &self.user,
+            &nnlm,
+            tree,
+            root,
+            &self.config,
+        );
+        let mut union = Vec::new();
+        let mut missing = Vec::new();
+        for &i in &indices {
+            let item = &self.candidates[i];
+            if let Some((path, lp)) = paths.iter().find(|(p, _)| p.sentence == item.raw_simplified) {
+                if item.score_q1000 >= path.score {
+                    union.push((item.clone(), *lp));
+                }
+            } else {
+                missing.push(item);
+            }
+        }
+        let batch: Vec<_> = missing.iter().map(|c| (root, c.raw_simplified.as_str())).collect();
+        let scores = tree.score_text_extensions(&nnlm, &batch);
+        union.extend(missing.into_iter().zip(scores).map(|(item, (_, lp))| (item.clone(), lp)));
+        for (path, lp) in paths {
+            if path.end_col != end
+                || path.sentence.is_empty()
+                || union.iter().any(|(item, _)| item.raw_simplified == path.sentence)
+            {
+                continue;
+            }
+            let item = CandidateItem {
+                display: self.apply_opencc(&path.sentence),
+                raw_simplified: path.sentence,
+                comment: String::new(),
+                source: CandidateSource::Sentence,
+                consume_end: end,
+                syllables: path.segments.iter().flat_map(|s| s.syllables.iter().copied()).collect(),
+                is_user_word: path.segments.len() == 1 && path.segments[0].is_user_word,
+                score_q1000: path.score,
+                segments: path.segments,
+            };
+            union.push((item, lp));
+        }
+        let fused = |(item, lp): &(CandidateItem, f32)| {
+            item.score_q1000 as f64
+                + self.config.neural_beta_q1000 * *lp as f64
+                + self.config.neural_len_bonus_q1000 * item.raw_simplified.chars().count() as f64
+        };
+        union.sort_by(|a, b| {
+            fused(b).total_cmp(&fused(a)).then_with(|| a.0.raw_simplified.cmp(&b.0.raw_simplified))
+        });
+        let mut displays = FxHashSet::default();
+        union.retain(|(item, _)| displays.insert(item.display.clone()));
+        let changed = !indices
+            .iter()
+            .map(|&i| &self.candidates[i].raw_simplified)
+            .eq(union.iter().map(|(c, _)| &c.raw_simplified));
+        let old_top = self.candidates[0].raw_simplified.clone();
+        let old_score = self.candidates[0].score_q1000;
+        // Fill only the selected slots, preserving interleaved prefixes.
+        let mut items = union.into_iter().map(|(c, _)| c);
+        let insert = indices.last().copied().unwrap() + 1;
+        for i in indices {
+            self.candidates[i] = items.next().unwrap();
+        }
+        if changed {
+            self.cached_tail_state = None;
+            self.cached_tail_start = 0;
+            self.candidates.splice(insert..insert, items);
+            // Prefer the ranked copy even over an earlier interleaved prefix.
+            let mut ranked = displays.len();
+            self.candidates.retain(|c| {
+                if ranked > 0 && c.source == CandidateSource::Sentence && c.consume_end == end {
+                    ranked -= 1;
+                    true
+                } else {
+                    !displays.contains(&c.display)
+                }
+            });
+        }
+        if self.candidates[0].raw_simplified != old_top || self.candidates[0].score_q1000 != old_score {
+            let segs = self.candidates[0].segments.clone();
+            self.rebuild_preedit_from_segments(&segs);
+        }
+        self.rebuild_display_order();
+        changed
+    }
+
     /// Synchronous neural rescore helper (used by CLI benchmark and tests).
     pub fn rescore_sync(&mut self) -> bool {
+        if self.config.neural_beam_size > 0 && self.neural_gate_reason() == "none" {
+            let nnlm = self.resources.nnlm.as_ref().unwrap();
+            if nnlm.header().is_char_tokenizer() {
+                return self.rescore_beam(nnlm.clone());
+            }
+        }
         let Some(job) = self.prepare_neural_rescore(0) else {
             return false;
         };
@@ -2518,6 +2637,10 @@ mod tests {
     }
 
     fn make_mini_resources() -> EngineResources {
+        mini_resources_with_eos(true)
+    }
+
+    fn mini_resources_with_eos(with_eos: bool) -> EngineResources {
         let base_entries = vec![
             DictEntryInput {
                 word: "乐".into(),
@@ -2610,6 +2733,11 @@ ngram 3=0
             std::process::id(),
             seq
         ));
+        let arpa = if with_eos {
+            arpa.to_owned()
+        } else {
+            arpa.replace("</s>", "未使用")
+        };
         std::fs::write(&tmp, arpa).unwrap();
         let lm_bytes = compile_arpa_to_bytes(&tmp, &ArpaCompileOptions::default()).unwrap();
         let _ = std::fs::remove_file(&tmp);
@@ -2657,6 +2785,143 @@ ngram 3=0
         s.user.learn_bigram("测试", "乐色", 1000);
         assert!(s.forget_candidate(3));
         assert!(s.user.predict_next_words("测试", 4).is_empty());
+    }
+
+    fn beam_session(with_eos: bool) -> NonaSession {
+        let mut res = mini_resources_with_eos(with_eos);
+        // Both prefixes end in the same pair of LM IDs after 巴 and 达.
+        let entries = [
+            ("乐色", "le'se"),
+            ("垃圾", "le'se"),
+            ("巴", "ba"),
+            ("达", "da"),
+            ("通", "tong"),
+            ("乐", "le"),
+            ("色", "se"),
+        ]
+        .map(|(word, py)| DictEntryInput {
+            word: word.into(),
+            syllables: encode_pinyin_sequence(py).unwrap(),
+            log10_prob: 0.0,
+        });
+        res.base_dict = Arc::new(NdictView::from_bytes(compile_entries_to_bytes(&entries).unwrap()).unwrap());
+        // A uniform character model deliberately maps every scalar to UNK.
+        let mut bytes = vec![0u8; 9216];
+        bytes[..4].copy_from_slice(b"NNLM");
+        bytes[128..132].copy_from_slice(b"CTOK");
+        for (slot, value) in bytes[4..52].chunks_exact_mut(4).zip([
+            1u32,
+            2,
+            32,
+            32,
+            1,
+            1,
+            1,
+            32,
+            0,
+            nona_nn::FLAG_CHAR_TOKENIZER,
+            1e-6f32.to_bits(),
+            10000f32.to_bits(),
+        ]) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        for (slot, value) in bytes[52..100].chunks_exact_mut(8).zip([128u64, 12, 704, 832, 8192, 9024]) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        let model = Arc::new(NnlmView::from_bytes(bytes).unwrap());
+        res.nnlm = Some(model.clone());
+        NonaSession::new(
+            res,
+            UserStore::new_in_memory(),
+            EngineConfig {
+                input_mode: InputMode::ChineseQwerty,
+                neural_beam_size: 8,
+                neural_gate_mode: NeuralGateMode::All,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn neural_beam_matches_nbest_score_without_eos() {
+        let mut s = beam_session(false);
+        for ch in "lese".chars() {
+            s.push_char(ch);
+        }
+        let lm = &s.resources.lm;
+        assert_eq!(lm.eos_id(), u32::MAX);
+        let model = s.resources.nnlm.as_ref().unwrap();
+        let mut tree = KvTreeSession::new(model);
+        let root = tree.reset_for_context(model, "");
+        let paths = s.decoder.neural_guided_decode(lm, &s.user, model, &mut tree, root, &s.config);
+        let nbest = s.decoder.nbest_sentences(lm, &s.user, 8);
+        let expected = nbest.iter().find(|p| p.sentence == "垃圾").unwrap();
+        let (actual, _) = paths.iter().find(|(p, _)| p.sentence == expected.sentence).unwrap();
+        assert_eq!(actual.score, expected.score);
+    }
+
+    #[test]
+    fn neural_beam_limits_first_pass_and_promotes_tail_once() {
+        let mut s = beam_session(true);
+        s.config.neural_topk = 2;
+        for ch in "lese".chars() {
+            s.push_char(ch);
+        }
+        let item = |text: &str, score| CandidateItem {
+            display: text.into(),
+            raw_simplified: text.into(),
+            score_q1000: score,
+            ..s.candidates[0].clone()
+        };
+        // Only 垃圾 is reachable among the first-pass sentences.
+        s.candidates = vec![
+            item("甲乙", -20000),
+            CandidateItem { source: CandidateSource::PrefixWord, ..item("乐色", 0) },
+            item("乙丙", -21000),
+            item("丙丁", 0),
+            item("垃圾", -30000),
+        ];
+        assert!(s.rescore_beam(s.resources.nnlm.clone().unwrap()));
+        let texts: Vec<_> = s.candidates.iter().map(|c| c.display.as_str()).collect();
+        assert_eq!(texts[0], "垃圾");
+        assert_eq!(texts.iter().filter(|&&t| t == "垃圾").count(), 1);
+        assert!(s.candidates.iter().all(|c| c.source == CandidateSource::Sentence));
+        assert_eq!(texts.last(), Some(&"丙丁"));
+    }
+
+    #[test]
+    fn neural_beam_recovers_recombined_text_and_rewinds_exactly() {
+        let mut s = beam_session(true);
+        let model = s.resources.nnlm.clone().unwrap();
+        let snapshot = |s: &NonaSession| {
+            s.display_candidates()
+                .map(|c| (c.display.clone(), c.consume_end, c.score_q1000))
+                .collect::<Vec<_>>()
+        };
+        let mut history = Vec::new();
+        for ch in "lesebadatong".chars() {
+            history.push(snapshot(&s));
+            s.push_char(ch);
+        }
+        let target = "乐色巴达通";
+        let (proposed, survived, _) = s.decoder.reference_trace(target);
+        assert!(proposed && !survived, "{proposed} {survived} {:?}", snapshot(&s));
+        assert!(s.decoder.reference_trace("垃圾巴达通").1);
+        let mut tree = KvTreeSession::new(&model);
+        let root = tree.reset_for_context(&model, "");
+        let paths =
+            s.decoder.neural_guided_decode(&s.resources.lm, &s.user, &model, &mut tree, root, &s.config);
+        for text in [target, "垃圾巴达通"] {
+            assert!(paths.iter().any(|(p, _)| p.sentence == text));
+        }
+        let mut invoked = false;
+        for expected in history.into_iter().rev() {
+            s.rescore_sync();
+            invoked |= s.neural_batch_counts().is_some();
+            s.backspace();
+            assert_eq!(snapshot(&s), expected);
+        }
+        assert!(invoked);
     }
 
     #[test]

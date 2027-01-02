@@ -68,9 +68,10 @@ fn main() {
         eprintln!("  nona-cli mine-nbest <assets_dir> --in queries.jsonl --out candidates.jsonl [--threads 16] [--nbest 16] [--beam 24] [--frame 36]");
         eprintln!("  nona-cli dump <assets_dir> <input> [--mode t9|qwerty] [--context text] [--max 15] [--neural]");
         eprintln!("  nona-cli eval-v3 <assets_dir> <jsonl> [--mode t9|qwerty] [--split all|dev|test] [--neural] [--json-out path]");
-        eprintln!("  nona-cli diagnose <assets_dir> <dataset.jsonl|tsv> [--mode t9|qwerty] [--neural] [--sweep] [--json-out path]");
+        eprintln!("  nona-cli diagnose <assets_dir> <dataset.jsonl|tsv> [--mode t9|qwerty] [--neural] [--split all|dev|test] [--sweep] [--json-out path]");
         eprintln!("  bench, eval-v3, diagnose and dump support --neural or --nnlm <path> (implies --neural)");
         eprintln!("    [--neural-gate legacy|contextual|all] [--neural-beta 700] [--neural-topk 8]");
+        eprintln!("    [--neural-beam 0] [--neural-beam-expand 24]");
         eprintln!("    [--neural-min-chars 5] [--neural-rescore-single-seg] [--neural-len-bonus 0]");
         eprintln!("  nona-cli smoke <assets_dir>");
         std::process::exit(2);
@@ -1638,6 +1639,13 @@ fn evaluation_setup(
         cfg.neural_len_bonus_q1000 = bonus.parse().expect("invalid --neural-len-bonus");
         assert!(cfg.neural_len_bonus_q1000.is_finite(), "non-finite --neural-len-bonus");
     }
+    if let Some(b) = value("--neural-beam") {
+        cfg.neural_beam_size = b.parse().expect("invalid --neural-beam");
+    }
+    if let Some(m) = value("--neural-beam-expand") {
+        cfg.neural_beam_expand = m.parse().expect("invalid --neural-beam-expand");
+        assert!(cfg.neural_beam_expand > 0);
+    }
     if let Some(k) = value("--neural-topk") {
         cfg.neural_topk = k.parse().expect("invalid --neural-topk");
     }
@@ -1813,6 +1821,7 @@ struct Timing {
     typing: Vec<f64>,
     back: Vec<f64>,
     nn: Vec<f64>,
+    batches: [usize; 4],
     reordered: usize,
     checks: usize,
     mismatches: usize,
@@ -1845,7 +1854,17 @@ impl Timing {
             .collect()
     }
     fn score(&mut self, s: &mut NonaSession) {
-        if let Some(job) = s.prepare_neural_rescore(0) {
+        if s.config.neural_beam_size > 0 {
+            if s.neural_gate_reason() != "none" { return; }
+            let start = Instant::now();
+            self.reordered += s.rescore_sync() as usize;
+            self.nn.push(start.elapsed().as_secs_f64() * 1000.);
+            if let Some((f, fr, h, hr)) = s.neural_batch_counts() {
+                for (total, count) in self.batches.iter_mut().zip([f, fr, h, hr]) {
+                    *total += count;
+                }
+            }
+        } else if let Some(job) = s.prepare_neural_rescore(0) {
             let texts: Vec<_> = job.texts.iter().map(String::as_str).collect();
             let start = Instant::now();
             let scores = job.nnlm.score_candidates_for_ranking(&job.context, &texts);
@@ -1864,14 +1883,18 @@ impl Timing {
     }
     fn json(&mut self) -> String {
         format!(
-            r#"{{"type_ms":{},"back_ms":{},"neural_invoked":{},"neural_reordered":{},"neural_ms":{},"backspace_checks":{},"backspace_mismatches":{}}}"#,
+            r#"{{"type_ms":{},"back_ms":{},"neural_invoked":{},"neural_reordered":{},"neural_ms":{},"backspace_checks":{},"backspace_mismatches":{}{}}}"#,
             latency(&mut self.typing),
             latency(&mut self.back),
             self.nn.len(),
             self.reordered,
             latency(&mut self.nn),
             self.checks,
-            self.mismatches
+            self.mismatches,
+            if self.batches[0] > 0 {
+                format!(r#","forward_calls":{},"forward_rows":{},"head_calls":{},"head_rows":{}"#,
+                    self.batches[0], self.batches[1], self.batches[2], self.batches[3])
+            } else { String::new() }
         )
     }
 }
@@ -2291,7 +2314,7 @@ struct DiagnosticRow {
     noise: bool,
 }
 
-fn diagnostic_rows(path: &str, mode: &str) -> Vec<DiagnosticRow> {
+fn diagnostic_rows(path: &str, mode: &str, split: &str) -> Vec<DiagnosticRow> {
     let json = path.ends_with(".jsonl");
     let mut rows = vec![];
     for line in std::fs::read_to_string(path)
@@ -2302,7 +2325,7 @@ fn diagnostic_rows(path: &str, mode: &str) -> Vec<DiagnosticRow> {
     {
         let row = if json {
             let r = Reader(line).value();
-            if r.get("events").is_some() {
+            if r.get("events").is_some() || (split != "all" && r.field("split") != split) {
                 continue;
             }
             let Some(keys) = r.array("inputs").iter().find(|k| k.field("layout") == mode) else {
@@ -2427,7 +2450,10 @@ fn diagnostic_groups(groups: &BTreeMap<&str, DiagnosisCounts>) -> String {
 fn cmd_diagnose(args: &[String]) {
     assert!(args.len() >= 4, "diagnose requires assets and a JSONL or TSV dataset");
     let mode = option(args, "--mode", "t9");
-    let rows = diagnostic_rows(&args[3], mode);
+    let split = option(args, "--split", "all");
+    assert!(split == "all" || (args[3].ends_with(".jsonl") && matches!(split, "dev" | "test")));
+    let rows = diagnostic_rows(&args[3], mode, split);
+    let measure_beam = args.iter().any(|arg| arg == "--neural-beam");
     let (res, cfg) = evaluation_setup(Path::new(&args[2]), None, mode, args);
     let neural = cfg.enable_neural_rescore;
     let mut s = NonaSession::new(res, UserStore::new_in_memory(), cfg);
@@ -2463,7 +2489,7 @@ fn cmd_diagnose(args: &[String]) {
             s.set_surrounding_context(&r.context);
             s.reset();
             let t = if r.noise { &mut noisy } else { &mut timing };
-            t.type_keys(&mut s, &r.input);
+            let history = t.type_keys(&mut s, &r.input);
             let gate = s.neural_gate_reason();
             t.score(&mut s);
             let d = s.diagnose_reference(&r.target, &r.pinyin, &lex, gate);
@@ -2504,11 +2530,19 @@ fn cmd_diagnose(args: &[String]) {
                 }
             }
             cases.push(case);
+            if measure_beam {
+                t.rewind(&mut s, &history);
+            }
         }
         timing.typing.sort_by(f64::total_cmp);
         let [p50, p95, p99] = [0.50, 0.95, 0.99].map(|p| percentile(&timing.typing, p));
+        let beam_timing = if measure_beam {
+            format!(r#","timing":{},"noise_timing":{}"#, timing.json(), noisy.json())
+        } else {
+            String::new()
+        };
         let header = format!(
-            r#""beam_size":{beam_size},"frame_size":{frame_size},"nbest":{nbest},"type_ms":{{"p50":{p50:.6},"p95":{p95:.6},"p99":{p99:.6}}},"overall":{}"#,
+            r#""beam_size":{beam_size},"frame_size":{frame_size},"nbest":{nbest},"type_ms":{{"p50":{p50:.6},"p95":{p95:.6},"p99":{p99:.6}}}{beam_timing},"overall":{}"#,
             overall.json()
         );
         let samples = samples

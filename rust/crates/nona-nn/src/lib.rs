@@ -574,6 +574,287 @@ impl NnlmView {
         }
     }
 
+    // Nodes in this workspace are indexed by dense evaluation slot. Parents may
+    // refer to a cached row or another row in this same layer's batch.
+    fn forward_tree(&self, sc: &mut NnScratch, cached_len: usize, save_extra: usize, emb_table: &[u8]) {
+        let h = &self.header;
+        let hidden = h.hidden_size;
+        let bytes = self.backing.as_bytes();
+        let emb_row_bytes = (hidden / GROUP_SIZE) * Q8_0_BLOCK_BYTES;
+        let m_new = sc.nodes.len() - cached_len;
+        let q_dim = h.num_heads * h.head_dim;
+        let kv_dim = h.num_kv_heads * h.head_dim;
+        let inter = h.intermediate_size;
+        let head_dim = h.head_dim;
+        let half_dim = head_dim / 2;
+        let gqa_ratio = h.num_heads / h.num_kv_heads;
+        let scale_attn = 1.0f32 / (head_dim as f32).sqrt();
+
+        // Embed ONLY uncached tree nodes `cached_len..m`
+        sc.x.resize(m_new * hidden, 0.0);
+        for i in 0..m_new {
+            let tid = (sc.nodes[cached_len + i].token_id as usize).min(h.vocab_size - 1);
+            let row = &emb_table[tid * emb_row_bytes..(tid + 1) * emb_row_bytes];
+            dequantize_q8_row(row, &mut sc.x[i * hidden..(i + 1) * hidden]);
+        }
+
+        sc.q_buf.resize(m_new * q_dim, 0.0);
+        sc.k_buf.resize(m_new * kv_dim, 0.0);
+        sc.v_buf.resize(m_new * kv_dim, 0.0);
+        sc.attn_out.resize(m_new * q_dim, 0.0);
+        sc.proj_out.resize(m_new * hidden, 0.0);
+        sc.gate_buf.resize(m_new * inter, 0.0);
+
+        // 3. Transformer layers 0..num_layers over `m_new` uncached nodes
+        let ll = &self.layer_layout;
+        let has_qk_norm = h.has_qk_norm();
+        let nodes_slice = &sc.nodes;
+
+        for l in 0..h.num_layers {
+            let l_base = h.layers_off + l * h.layer_stride;
+
+            // 3a. Parallel fused RMSNorm + Q8_0 activation quantization (zero `x_norm` DRAM traffic)
+            rms_norm_and_quantize_parallel(
+                &sc.x[..m_new * hidden],
+                &self.in_norms[l],
+                &mut sc.act_q8,
+                m_new,
+                hidden,
+                h.rms_norm_eps,
+            );
+
+            // 3b. Fused Q/K/V projections (1 activation pack + 1 thread barrier)
+            gemm_q4_q8_qkv(
+                &bytes[l_base + ll.q_off..l_base + ll.q_off + ll.q_len],
+                &bytes[l_base + ll.k_off..l_base + ll.k_off + ll.k_len],
+                &bytes[l_base + ll.v_off..l_base + ll.v_off + ll.v_len],
+                &sc.act_q8,
+                &mut sc.q_buf[..m_new * q_dim],
+                &mut sc.k_buf[..m_new * kv_dim],
+                &mut sc.v_buf[..m_new * kv_dim],
+                m_new,
+                q_dim,
+                kv_dim,
+                hidden,
+                &mut sc.act_pack,
+            );
+
+            // 3c. Parallel QK-Norm + NeoX half-split RoPE across `m_new` nodes
+            let q_addr = sc.q_buf.as_mut_ptr() as usize;
+            let k_addr = sc.k_buf.as_mut_ptr() as usize;
+            let rope_cos = &self.rope_cos;
+            let rope_sin = &self.rope_sin;
+            let q_norm_l = if has_qk_norm { self.q_norms[l].as_slice() } else { &[] };
+            let k_norm_l = if has_qk_norm { self.k_norms[l].as_slice() } else { &[] };
+            let num_heads = h.num_heads;
+            let num_kv_heads = h.num_kv_heads;
+            let eps = h.rms_norm_eps;
+
+            global_pool().parallel_range(m_new, |i_start, i_end| {
+                let qp = q_addr as *mut f32;
+                let kp = k_addr as *mut f32;
+                for i in i_start..i_end {
+                    let pos = nodes_slice[cached_len + i].pos as usize;
+                    let cos = &rope_cos[pos * half_dim..(pos + 1) * half_dim];
+                    let sin = &rope_sin[pos * half_dim..(pos + 1) * half_dim];
+
+                    let q_row = unsafe { std::slice::from_raw_parts_mut(qp.add(i * q_dim), q_dim) };
+                    for head in 0..num_heads {
+                        let hs = &mut q_row[head * head_dim..(head + 1) * head_dim];
+                        if has_qk_norm {
+                            rms_norm_inplace(hs, q_norm_l, eps);
+                        }
+                        apply_rope_half_split(hs, cos, sin);
+                    }
+
+                    let k_row = unsafe { std::slice::from_raw_parts_mut(kp.add(i * kv_dim), kv_dim) };
+                    for kv_head in 0..num_kv_heads {
+                        let hs = &mut k_row[kv_head * head_dim..(kv_head + 1) * head_dim];
+                        if has_qk_norm {
+                            rms_norm_inplace(hs, k_norm_l, eps);
+                        }
+                        apply_rope_half_split(hs, cos, sin);
+                    }
+                }
+            });
+
+            // 3d. Parallel Tree-causal GQA Attention reading cached prefix K/V + new K/V
+            let attn_addr = sc.attn_out.as_mut_ptr() as usize;
+            let q_ro = &sc.q_buf[..m_new * q_dim];
+            let k_ro = &sc.k_buf[..m_new * kv_dim];
+            let v_ro = &sc.v_buf[..m_new * kv_dim];
+            let k_cache_l = &sc.kv.k_layers[l];
+            let v_cache_l = &sc.kv.v_layers[l];
+
+            global_pool().parallel_range(m_new, |i_start, i_end| {
+                let op = attn_addr as *mut f32;
+                let mut anc_stack = [0usize; 64];
+                let mut scores_stack = [0.0f32; 64];
+                let mut anc_heap: Vec<usize> = Vec::new();
+                let mut scores_heap: Vec<f32> = Vec::new();
+
+                for i in i_start..i_end {
+                    let node_i = cached_len + i;
+                    let mut depth = 0usize;
+                    let mut cur = node_i as i32;
+                    anc_heap.clear();
+                    while cur >= 0 {
+                        let u = cur as usize;
+                        if depth < 64 {
+                            anc_stack[depth] = u;
+                        } else {
+                            if depth == 64 {
+                                anc_heap.extend_from_slice(&anc_stack);
+                            }
+                            anc_heap.push(u);
+                        }
+                        depth += 1;
+                        cur = nodes_slice[u].parent;
+                    }
+                    let anc_chain: &[usize] = if depth <= 64 {
+                        &anc_stack[..depth]
+                    } else {
+                        &anc_heap
+                    };
+                    let scores: &mut [f32] = if depth <= 64 {
+                        &mut scores_stack[..depth]
+                    } else {
+                        scores_heap.resize(depth, 0.0);
+                        &mut scores_heap
+                    };
+
+                    let q_row = &q_ro[i * q_dim..(i + 1) * q_dim];
+                    let o_row = unsafe { std::slice::from_raw_parts_mut(op.add(i * q_dim), q_dim) };
+                    o_row.fill(0.0);
+
+                    for head in 0..num_heads {
+                        let kv_head = head / gqa_ratio;
+                        let kv_off = kv_head * head_dim;
+                        let qh = &q_row[head * head_dim..(head + 1) * head_dim];
+                        let oh = &mut o_row[head * head_dim..(head + 1) * head_dim];
+
+                        let mut max_s = f32::NEG_INFINITY;
+                        for (ai, &anc) in anc_chain.iter().enumerate() {
+                            let kh = if anc < cached_len {
+                                let b = anc * kv_dim + kv_off;
+                                &k_cache_l[b..b + head_dim]
+                            } else {
+                                let b = (anc - cached_len) * kv_dim + kv_off;
+                                &k_ro[b..b + head_dim]
+                            };
+                            let mut d0 = 0.0f32;
+                            let mut d1 = 0.0f32;
+                            let mut d2 = 0.0f32;
+                            let mut d3 = 0.0f32;
+                            let mut d = 0usize;
+                            while d + 4 <= head_dim {
+                                d0 += qh[d] * kh[d];
+                                d1 += qh[d + 1] * kh[d + 1];
+                                d2 += qh[d + 2] * kh[d + 2];
+                                d3 += qh[d + 3] * kh[d + 3];
+                                d += 4;
+                            }
+                            let mut dot = (d0 + d1) + (d2 + d3);
+                            while d < head_dim {
+                                dot += qh[d] * kh[d];
+                                d += 1;
+                            }
+                            let s = dot * scale_attn;
+                            if s > max_s {
+                                max_s = s;
+                            }
+                            scores[ai] = s;
+                        }
+                        let mut sum_e = 0.0f32;
+                        for s in scores.iter_mut() {
+                            let e = (*s - max_s).exp();
+                            *s = e;
+                            sum_e += e;
+                        }
+                        let inv_sum = 1.0 / sum_e;
+                        for (&anc, &w_e) in anc_chain.iter().zip(scores.iter()) {
+                            let w = w_e * inv_sum;
+                            let vh = if anc < cached_len {
+                                let b = anc * kv_dim + kv_off;
+                                &v_cache_l[b..b + head_dim]
+                            } else {
+                                let b = (anc - cached_len) * kv_dim + kv_off;
+                                &v_ro[b..b + head_dim]
+                            };
+                            let mut d = 0usize;
+                            while d + 4 <= head_dim {
+                                oh[d] += w * vh[d];
+                                oh[d + 1] += w * vh[d + 1];
+                                oh[d + 2] += w * vh[d + 2];
+                                oh[d + 3] += w * vh[d + 3];
+                                d += 4;
+                            }
+                            while d < head_dim {
+                                oh[d] += w * vh[d];
+                                d += 1;
+                            }
+                        }
+                    }
+                }
+            });
+
+            // Extend linear-prefix KV-cache for layer `l`
+            if save_extra > 0 {
+                sc.kv.k_layers[l].extend_from_slice(&sc.k_buf[..save_extra * kv_dim]);
+                sc.kv.v_layers[l].extend_from_slice(&sc.v_buf[..save_extra * kv_dim]);
+            }
+
+            // 3e. Output projection + residual
+            quantize_activations_parallel(&sc.attn_out[..m_new * q_dim], m_new, q_dim, &mut sc.act_q8);
+            gemm_q4_q8_with_pack(
+                &bytes[l_base + ll.o_off..l_base + ll.o_off + ll.o_len],
+                &sc.act_q8,
+                &mut sc.proj_out[..m_new * hidden],
+                m_new,
+                hidden,
+                q_dim,
+                &mut sc.act_pack,
+            );
+            for idx in 0..(m_new * hidden) {
+                sc.x[idx] += sc.proj_out[idx];
+            }
+
+            // 3f. Post-attention fused RMSNorm+Quantize + fused SwiGLU (gate+up+SiLU) + down + residual
+            rms_norm_and_quantize_parallel(
+                &sc.x[..m_new * hidden],
+                &self.post_norms[l],
+                &mut sc.act_q8,
+                m_new,
+                hidden,
+                h.rms_norm_eps,
+            );
+            gemm_q4_q8_swiglu(
+                &bytes[l_base + ll.gate_off..l_base + ll.gate_off + ll.gate_len],
+                &bytes[l_base + ll.up_off..l_base + ll.up_off + ll.up_len],
+                &sc.act_q8,
+                &mut sc.gate_buf[..m_new * inter],
+                m_new,
+                inter,
+                hidden,
+                &mut sc.act_pack,
+            );
+            quantize_activations_parallel(&sc.gate_buf[..m_new * inter], m_new, inter, &mut sc.act_q8);
+            gemm_q4_q8_with_pack(
+                &bytes[l_base + ll.down_off..l_base + ll.down_off + ll.down_len],
+                &sc.act_q8,
+                &mut sc.proj_out[..m_new * hidden],
+                m_new,
+                hidden,
+                inter,
+                &mut sc.act_pack,
+            );
+            for idx in 0..(m_new * hidden) {
+                sc.x[idx] += sc.proj_out[idx];
+            }
+        }
+
+    }
+
     fn score_with_scratch(
         &self,
         sc: &mut NnScratch,
@@ -583,13 +864,7 @@ impl NnlmView {
     ) -> Vec<f32> {
         let h = &self.header;
         let hidden = h.hidden_size;
-        let q_dim = h.num_heads * h.head_dim;
         let kv_dim = h.num_kv_heads * h.head_dim;
-        let inter = h.intermediate_size;
-        let head_dim = h.head_dim;
-        let half_dim = head_dim / 2;
-        let gqa_ratio = h.num_heads / h.num_kv_heads;
-        let scale_attn = 1.0f32 / (head_dim as f32).sqrt();
 
         // 1. Build compact prefix tree in reusable scratch (zero per-call inner Vec allocations).
         sc.nodes.clear();
@@ -718,270 +993,8 @@ impl NnlmView {
         let emb_table = &bytes[h.embed_off..h.embed_off + h.vocab_size * emb_row_bytes];
 
         if m_new > 0 {
-            // Embed ONLY uncached tree nodes `cached_len..m`
-            sc.x.resize(m_new * hidden, 0.0);
-            for i in 0..m_new {
-                let tid = (sc.nodes[cached_len + i].token_id as usize).min(h.vocab_size - 1);
-                let row = &emb_table[tid * emb_row_bytes..(tid + 1) * emb_row_bytes];
-                dequantize_q8_row(row, &mut sc.x[i * hidden..(i + 1) * hidden]);
-            }
-
-            sc.q_buf.resize(m_new * q_dim, 0.0);
-            sc.k_buf.resize(m_new * kv_dim, 0.0);
-            sc.v_buf.resize(m_new * kv_dim, 0.0);
-            sc.attn_out.resize(m_new * q_dim, 0.0);
-            sc.proj_out.resize(m_new * hidden, 0.0);
-            sc.gate_buf.resize(m_new * inter, 0.0);
-
-            // 3. Transformer layers 0..num_layers over `m_new` uncached nodes
-            let ll = &self.layer_layout;
-            let has_qk_norm = h.has_qk_norm();
-            let nodes_slice = &sc.nodes;
             let save_extra = max_linear.saturating_sub(cached_len);
-
-            for l in 0..h.num_layers {
-                let l_base = h.layers_off + l * h.layer_stride;
-
-                // 3a. Parallel fused RMSNorm + Q8_0 activation quantization (zero `x_norm` DRAM traffic)
-                rms_norm_and_quantize_parallel(
-                    &sc.x[..m_new * hidden],
-                    &self.in_norms[l],
-                    &mut sc.act_q8,
-                    m_new,
-                    hidden,
-                    h.rms_norm_eps,
-                );
-
-                // 3b. Fused Q/K/V projections (1 activation pack + 1 thread barrier)
-                gemm_q4_q8_qkv(
-                    &bytes[l_base + ll.q_off..l_base + ll.q_off + ll.q_len],
-                    &bytes[l_base + ll.k_off..l_base + ll.k_off + ll.k_len],
-                    &bytes[l_base + ll.v_off..l_base + ll.v_off + ll.v_len],
-                    &sc.act_q8,
-                    &mut sc.q_buf[..m_new * q_dim],
-                    &mut sc.k_buf[..m_new * kv_dim],
-                    &mut sc.v_buf[..m_new * kv_dim],
-                    m_new,
-                    q_dim,
-                    kv_dim,
-                    hidden,
-                    &mut sc.act_pack,
-                );
-
-                // 3c. Parallel QK-Norm + NeoX half-split RoPE across `m_new` nodes
-                let q_addr = sc.q_buf.as_mut_ptr() as usize;
-                let k_addr = sc.k_buf.as_mut_ptr() as usize;
-                let rope_cos = &self.rope_cos;
-                let rope_sin = &self.rope_sin;
-                let q_norm_l = if has_qk_norm { self.q_norms[l].as_slice() } else { &[] };
-                let k_norm_l = if has_qk_norm { self.k_norms[l].as_slice() } else { &[] };
-                let num_heads = h.num_heads;
-                let num_kv_heads = h.num_kv_heads;
-                let eps = h.rms_norm_eps;
-
-                global_pool().parallel_range(m_new, |i_start, i_end| {
-                    let qp = q_addr as *mut f32;
-                    let kp = k_addr as *mut f32;
-                    for i in i_start..i_end {
-                        let pos = nodes_slice[cached_len + i].pos as usize;
-                        let cos = &rope_cos[pos * half_dim..(pos + 1) * half_dim];
-                        let sin = &rope_sin[pos * half_dim..(pos + 1) * half_dim];
-
-                        let q_row = unsafe { std::slice::from_raw_parts_mut(qp.add(i * q_dim), q_dim) };
-                        for head in 0..num_heads {
-                            let hs = &mut q_row[head * head_dim..(head + 1) * head_dim];
-                            if has_qk_norm {
-                                rms_norm_inplace(hs, q_norm_l, eps);
-                            }
-                            apply_rope_half_split(hs, cos, sin);
-                        }
-
-                        let k_row = unsafe { std::slice::from_raw_parts_mut(kp.add(i * kv_dim), kv_dim) };
-                        for kv_head in 0..num_kv_heads {
-                            let hs = &mut k_row[kv_head * head_dim..(kv_head + 1) * head_dim];
-                            if has_qk_norm {
-                                rms_norm_inplace(hs, k_norm_l, eps);
-                            }
-                            apply_rope_half_split(hs, cos, sin);
-                        }
-                    }
-                });
-
-                // 3d. Parallel Tree-causal GQA Attention reading cached prefix K/V + new K/V
-                let attn_addr = sc.attn_out.as_mut_ptr() as usize;
-                let q_ro = &sc.q_buf[..m_new * q_dim];
-                let k_ro = &sc.k_buf[..m_new * kv_dim];
-                let v_ro = &sc.v_buf[..m_new * kv_dim];
-                let k_cache_l = &sc.kv.k_layers[l];
-                let v_cache_l = &sc.kv.v_layers[l];
-
-                global_pool().parallel_range(m_new, |i_start, i_end| {
-                    let op = attn_addr as *mut f32;
-                    let mut anc_stack = [0usize; 64];
-                    let mut scores_stack = [0.0f32; 64];
-                    let mut anc_heap: Vec<usize> = Vec::new();
-                    let mut scores_heap: Vec<f32> = Vec::new();
-
-                    for i in i_start..i_end {
-                        let node_i = cached_len + i;
-                        let mut depth = 0usize;
-                        let mut cur = node_i as i32;
-                        anc_heap.clear();
-                        while cur >= 0 {
-                            let u = cur as usize;
-                            if depth < 64 {
-                                anc_stack[depth] = u;
-                            } else {
-                                if depth == 64 {
-                                    anc_heap.extend_from_slice(&anc_stack);
-                                }
-                                anc_heap.push(u);
-                            }
-                            depth += 1;
-                            cur = nodes_slice[u].parent;
-                        }
-                        let anc_chain: &[usize] = if depth <= 64 {
-                            &anc_stack[..depth]
-                        } else {
-                            &anc_heap
-                        };
-                        let scores: &mut [f32] = if depth <= 64 {
-                            &mut scores_stack[..depth]
-                        } else {
-                            scores_heap.resize(depth, 0.0);
-                            &mut scores_heap
-                        };
-
-                        let q_row = &q_ro[i * q_dim..(i + 1) * q_dim];
-                        let o_row = unsafe { std::slice::from_raw_parts_mut(op.add(i * q_dim), q_dim) };
-                        o_row.fill(0.0);
-
-                        for head in 0..num_heads {
-                            let kv_head = head / gqa_ratio;
-                            let kv_off = kv_head * head_dim;
-                            let qh = &q_row[head * head_dim..(head + 1) * head_dim];
-                            let oh = &mut o_row[head * head_dim..(head + 1) * head_dim];
-
-                            let mut max_s = f32::NEG_INFINITY;
-                            for (ai, &anc) in anc_chain.iter().enumerate() {
-                                let kh = if anc < cached_len {
-                                    let b = anc * kv_dim + kv_off;
-                                    &k_cache_l[b..b + head_dim]
-                                } else {
-                                    let b = (anc - cached_len) * kv_dim + kv_off;
-                                    &k_ro[b..b + head_dim]
-                                };
-                                let mut d0 = 0.0f32;
-                                let mut d1 = 0.0f32;
-                                let mut d2 = 0.0f32;
-                                let mut d3 = 0.0f32;
-                                let mut d = 0usize;
-                                while d + 4 <= head_dim {
-                                    d0 += qh[d] * kh[d];
-                                    d1 += qh[d + 1] * kh[d + 1];
-                                    d2 += qh[d + 2] * kh[d + 2];
-                                    d3 += qh[d + 3] * kh[d + 3];
-                                    d += 4;
-                                }
-                                let mut dot = (d0 + d1) + (d2 + d3);
-                                while d < head_dim {
-                                    dot += qh[d] * kh[d];
-                                    d += 1;
-                                }
-                                let s = dot * scale_attn;
-                                if s > max_s {
-                                    max_s = s;
-                                }
-                                scores[ai] = s;
-                            }
-                            let mut sum_e = 0.0f32;
-                            for s in scores.iter_mut() {
-                                let e = (*s - max_s).exp();
-                                *s = e;
-                                sum_e += e;
-                            }
-                            let inv_sum = 1.0 / sum_e;
-                            for (&anc, &w_e) in anc_chain.iter().zip(scores.iter()) {
-                                let w = w_e * inv_sum;
-                                let vh = if anc < cached_len {
-                                    let b = anc * kv_dim + kv_off;
-                                    &v_cache_l[b..b + head_dim]
-                                } else {
-                                    let b = (anc - cached_len) * kv_dim + kv_off;
-                                    &v_ro[b..b + head_dim]
-                                };
-                                let mut d = 0usize;
-                                while d + 4 <= head_dim {
-                                    oh[d] += w * vh[d];
-                                    oh[d + 1] += w * vh[d + 1];
-                                    oh[d + 2] += w * vh[d + 2];
-                                    oh[d + 3] += w * vh[d + 3];
-                                    d += 4;
-                                }
-                                while d < head_dim {
-                                    oh[d] += w * vh[d];
-                                    d += 1;
-                                }
-                            }
-                        }
-                    }
-                });
-
-                // Extend linear-prefix KV-cache for layer `l`
-                if save_extra > 0 {
-                    sc.kv.k_layers[l].extend_from_slice(&sc.k_buf[..save_extra * kv_dim]);
-                    sc.kv.v_layers[l].extend_from_slice(&sc.v_buf[..save_extra * kv_dim]);
-                }
-
-                // 3e. Output projection + residual
-                quantize_activations_parallel(&sc.attn_out[..m_new * q_dim], m_new, q_dim, &mut sc.act_q8);
-                gemm_q4_q8_with_pack(
-                    &bytes[l_base + ll.o_off..l_base + ll.o_off + ll.o_len],
-                    &sc.act_q8,
-                    &mut sc.proj_out[..m_new * hidden],
-                    m_new,
-                    hidden,
-                    q_dim,
-                    &mut sc.act_pack,
-                );
-                for idx in 0..(m_new * hidden) {
-                    sc.x[idx] += sc.proj_out[idx];
-                }
-
-                // 3f. Post-attention fused RMSNorm+Quantize + fused SwiGLU (gate+up+SiLU) + down + residual
-                rms_norm_and_quantize_parallel(
-                    &sc.x[..m_new * hidden],
-                    &self.post_norms[l],
-                    &mut sc.act_q8,
-                    m_new,
-                    hidden,
-                    h.rms_norm_eps,
-                );
-                gemm_q4_q8_swiglu(
-                    &bytes[l_base + ll.gate_off..l_base + ll.gate_off + ll.gate_len],
-                    &bytes[l_base + ll.up_off..l_base + ll.up_off + ll.up_len],
-                    &sc.act_q8,
-                    &mut sc.gate_buf[..m_new * inter],
-                    m_new,
-                    inter,
-                    hidden,
-                    &mut sc.act_pack,
-                );
-                quantize_activations_parallel(&sc.gate_buf[..m_new * inter], m_new, inter, &mut sc.act_q8);
-                gemm_q4_q8_with_pack(
-                    &bytes[l_base + ll.down_off..l_base + ll.down_off + ll.down_len],
-                    &sc.act_q8,
-                    &mut sc.proj_out[..m_new * hidden],
-                    m_new,
-                    hidden,
-                    inter,
-                    &mut sc.act_pack,
-                );
-                for idx in 0..(m_new * hidden) {
-                    sc.x[idx] += sc.proj_out[idx];
-                }
-            }
-
+            self.forward_tree(sc, cached_len, save_extra, emb_table);
             if save_extra > 0 {
                 sc.kv.final_hidden.extend_from_slice(&sc.x[..save_extra * hidden]);
                 for node in &sc.nodes[cached_len..max_linear] {
@@ -1074,6 +1087,272 @@ impl NnlmView {
             results.push(total_ln * inv_ln10);
         }
         results
+    }
+}
+
+const MAX_TREE_NODES: usize = 1024;
+const UNEVALUATED: u32 = u32::MAX;
+
+struct PrefixNode {
+    token_id: u16,
+    parent: i32,
+    pos: u16,
+    eval_slot: u32,
+    // Multiple Unicode scalars can map to the same UNK token.
+    scalar: Option<char>,
+}
+
+/// Persistent branching cache for one model. Node handles live until a context
+/// change or a capacity reset. Never evict a live beam partway through a decode.
+pub struct KvTreeSession {
+    nodes: Vec<PrefixNode>,
+    edge_map: FxHashMap<(u32, u16), u32>,
+    aliases: FxHashMap<(u32, char), u32>,
+    ctx_root: u32,
+    sc: NnScratch,
+    pending: Vec<usize>,
+    normed_q8: Vec<ActQ8Block>,
+    row_lse: Vec<f32>,
+    calls: (usize, usize, usize, usize),
+}
+
+impl KvTreeSession {
+    /// Use the same model for the lifetime of this cache.
+    pub fn new(nnlm: &NnlmView) -> Self {
+        Self {
+            nodes: Vec::new(),
+            edge_map: FxHashMap::default(),
+            aliases: FxHashMap::default(),
+            ctx_root: 0,
+            sc: NnScratch::new(nnlm.header.num_layers),
+            pending: Vec::new(),
+            normed_q8: Vec::new(),
+            row_lse: Vec::new(),
+            calls: Default::default(),
+        }
+    }
+
+    /// Transformer calls/rows and vocabulary projection calls/rows since reset.
+    pub fn batch_counts(&self) -> (usize, usize, usize, usize) {
+        self.calls
+    }
+
+    pub fn reset_for_context(&mut self, nnlm: &NnlmView, context_prefix: &str) -> u32 {
+        self.calls = Default::default();
+        let h = &nnlm.header;
+        let buf = &mut self.sc.tok_buf;
+        buf.clear();
+        nnlm.tokenizer.encode(context_prefix, buf);
+        let start = buf.len().saturating_sub(if h.is_char_tokenizer() { 32 } else { 12 });
+        let context = &buf[start..];
+        if !self.nodes.is_empty()
+            && self.nodes.len() < MAX_TREE_NODES
+            && self.ctx_root as usize == context.len()
+            && self.nodes[0].token_id == h.bos_token_id
+            && self.nodes[1..=self.ctx_root as usize].iter().map(|n| n.token_id).eq(context.iter().copied())
+        {
+            return self.ctx_root;
+        }
+        self.nodes.clear();
+        self.edge_map.clear();
+        self.aliases.clear();
+        self.sc.nodes.clear();
+        self.sc.kv.truncate(0, 0, 0);
+        self.normed_q8.clear();
+        self.row_lse.clear();
+        self.nodes.push(PrefixNode {
+            token_id: h.bos_token_id,
+            parent: -1,
+            pos: 0,
+            eval_slot: UNEVALUATED,
+            scalar: None,
+        });
+        self.ctx_root = 0;
+        for i in start..self.sc.tok_buf.len() {
+            self.ctx_root = self.child(self.ctx_root, self.sc.tok_buf[i], None);
+        }
+        self.ctx_root
+    }
+
+    fn child(&mut self, parent: u32, tid: u16, scalar: Option<char>) -> u32 {
+        let id = self.nodes.len() as u32;
+        if let Some(&first) = self.edge_map.get(&(parent, tid)) {
+            let Some(ch) = scalar else { return first };
+            let stored = self.nodes[first as usize].scalar.get_or_insert(ch);
+            if *stored == ch {
+                return first;
+            }
+            if let Some(&other) = self.aliases.get(&(parent, ch)) {
+                return other;
+            }
+            self.aliases.insert((parent, ch), id);
+        } else {
+            self.edge_map.insert((parent, tid), id);
+        }
+        let pos = (self.nodes[parent as usize].pos as usize + 1).min(MAX_ROPE_POS - 1);
+        self.nodes.push(PrefixNode {
+            token_id: tid,
+            parent: parent as i32,
+            pos: pos as u16,
+            eval_slot: UNEVALUATED,
+            scalar,
+        });
+        id
+    }
+
+    /// Return the terminal node and log10 probability relative to each parent.
+    /// Parents must be handles from the current context. An empty step costs zero.
+    pub fn score_extensions(&mut self, nnlm: &NnlmView, exts: &[(u32, &[u16])]) -> Vec<(u32, f32)> {
+        self.score(nnlm, exts, |tokens, buf| {
+            buf.extend_from_slice(tokens);
+            None
+        })
+    }
+
+    /// Tokenize each extension independently. Character mode preserves exact
+    /// text identity even when distinct characters share one vocabulary ID.
+    pub fn score_text_extensions(&mut self, nnlm: &NnlmView, exts: &[(u32, &str)]) -> Vec<(u32, f32)> {
+        self.score(nnlm, exts, |text, buf| {
+            nnlm.tokenizer.encode(text, buf);
+            nnlm.header.is_char_tokenizer().then(|| text.chars())
+        })
+    }
+
+    fn score<'a, T: Copy>(
+        &mut self,
+        nnlm: &NnlmView,
+        exts: &[(u32, T)],
+        encode: impl Fn(T, &mut Vec<u16>) -> Option<std::str::Chars<'a>>,
+    ) -> Vec<(u32, f32)> {
+        let mut result = Vec::with_capacity(exts.len());
+        self.sc.cand_edges_flat.clear();
+        self.sc.cand_ranges.clear();
+        for &(mut cur, input) in exts {
+            self.sc.tok_buf.clear();
+            let mut chars = encode(input, &mut self.sc.tok_buf);
+            let start = self.sc.cand_edges_flat.len();
+            for i in 0..self.sc.tok_buf.len() {
+                let tid = self.sc.tok_buf[i];
+                self.sc.cand_edges_flat.push((cur as usize, tid));
+                cur = self.child(cur, tid, chars.as_mut().and_then(Iterator::next));
+            }
+            self.sc.cand_ranges.push((start, self.sc.cand_edges_flat.len()));
+            result.push((cur, 0.0));
+        }
+
+        let sc = &mut self.sc;
+        let nodes = &mut self.nodes;
+        // Mark on discovery so even a long shared chain is visited just once.
+        self.pending.clear();
+        for &(mut id, _) in &sc.cand_edges_flat {
+            while nodes[id].eval_slot == UNEVALUATED {
+                nodes[id].eval_slot = UNEVALUATED - 1;
+                self.pending.push(id);
+                let parent = nodes[id].parent;
+                if parent < 0 {
+                    break;
+                }
+                id = parent as usize;
+            }
+        }
+        let h = &nnlm.header;
+        let hidden = h.hidden_size;
+        let nb = hidden / GROUP_SIZE;
+        let stride = nb * Q8_0_BLOCK_BYTES;
+        let emb = &nnlm.backing.as_bytes()[h.embed_off..h.embed_off + h.vocab_size * stride];
+        let m = self.pending.len();
+        if m > 0 {
+            self.calls.0 += 1;
+            self.calls.1 += m;
+            let cached = sc.nodes.len();
+            // ID breaks ties beyond the RoPE clamp. The dense workspace remaps
+            // every ancestor link once, outside the layer and attention loops.
+            self.pending.sort_unstable_by_key(|&i| (nodes[i].pos, i));
+            for &id in &self.pending {
+                nodes[id].eval_slot = sc.nodes.len() as u32;
+                let n = &nodes[id];
+                let parent = if n.parent < 0 { -1 } else { nodes[n.parent as usize].eval_slot as i32 };
+                sc.nodes.push(TreeNode { token_id: n.token_id, parent, pos: n.pos });
+            }
+            nnlm.forward_tree(sc, cached, m, emb);
+            rms_norm_and_quantize_parallel(
+                &sc.x,
+                &nnlm.final_norm,
+                &mut sc.act_q8,
+                m,
+                hidden,
+                h.rms_norm_eps,
+            );
+            self.normed_q8.extend_from_slice(&sc.act_q8[..m * nb]);
+            self.row_lse.resize(cached + m, f32::NAN);
+        }
+
+        sc.pred_node_map.clear();
+        sc.pred_nodes.clear();
+        sc.act_q8.clear();
+        sc.target_queries.clear();
+        sc.target_logits.clear();
+        sc.target_key_map.clear();
+        for &(id, tid) in &sc.cand_edges_flat {
+            let slot = nodes[id].eval_slot as usize;
+            let tid = (tid as usize).min(h.vocab_size - 1);
+            let key = (slot, tid);
+            if sc.target_key_map.contains_key(&key) {
+                continue;
+            }
+            let act = &self.normed_q8[slot * nb..(slot + 1) * nb];
+            if self.row_lse[slot].is_finite() {
+                // Cached logit values occupy a separate suffix of the output
+                // workspace (the fused kernel requires exactly one slot per query).
+                continue;
+            }
+            let pi = *sc.pred_node_map.entry(slot).or_insert_with(|| {
+                sc.pred_nodes.push(slot);
+                sc.act_q8.extend_from_slice(act);
+                sc.pred_nodes.len() - 1
+            });
+            let idx = sc.target_queries.len();
+            sc.target_key_map.insert(key, idx);
+            sc.target_queries.push((tid, pi, idx));
+        }
+        let mp = sc.pred_nodes.len();
+        if mp > 0 {
+            self.calls.2 += 1;
+            self.calls.3 += mp;
+            sc.target_queries.sort_unstable_by_key(|q| q.0);
+            sc.row_lse.resize(mp, 0.0);
+            sc.target_logits.resize(sc.target_queries.len(), 0.0);
+            gemm_q8_q8_lm_head_lse(
+                emb,
+                &sc.act_q8,
+                mp,
+                h.vocab_size,
+                hidden,
+                &mut sc.act_pack,
+                &sc.target_queries,
+                &mut sc.row_lse,
+                &mut sc.target_logits,
+            );
+            for (i, &slot) in sc.pred_nodes.iter().enumerate() {
+                self.row_lse[slot] = sc.row_lse[i];
+            }
+        }
+        for (&(start, end), (_, delta)) in sc.cand_ranges.iter().zip(&mut result) {
+            let mut ln = 0.0;
+            for &(id, tid) in &sc.cand_edges_flat[start..end] {
+                let slot = nodes[id].eval_slot as usize;
+                let tid = (tid as usize).min(h.vocab_size - 1);
+                let idx = *sc.target_key_map.entry((slot, tid)).or_insert_with(|| {
+                    let row = &emb[tid * stride..(tid + 1) * stride];
+                    let act = &self.normed_q8[slot * nb..(slot + 1) * nb];
+                    sc.target_logits.push(kernels::dot_q8_q8(row, act));
+                    sc.target_logits.len() - 1
+                });
+                ln += sc.target_logits[idx] - self.row_lse[slot];
+            }
+            *delta = ln * std::f32::consts::LOG10_E;
+        }
+        result
     }
 }
 
@@ -1328,6 +1607,57 @@ mod tests {
         buf[92..100].copy_from_slice(&(final_norm_off as u64).to_le_bytes());
 
         NnlmView::from_bytes(buf).expect("synthetic nnlm")
+    }
+
+    #[test]
+    fn incremental_tree_exact_branching_and_lazy_leaves() {
+        for chars in [true, false] {
+            let model = build_synthetic_nnlm(chars);
+            let mut tree = KvTreeSession::new(&model);
+            let ctx = "A".repeat(40);
+            let root = tree.reset_for_context(&model, &ctx);
+            let first = tree.score_text_extensions(&model, &[(root, "A"), (root, "?")]);
+            assert_eq!(tree.batch_counts(), (1, root as usize + 1, 1, 1));
+            let batch = [(first[0].0, "AA"), (first[0].0, "A?"), (first[1].0, "A"), (root, "AAA")];
+            let expected = model.score_candidates(&ctx, &["AAA", "AA?", "?A", "AAA"]);
+            for round in 0..2 {
+                assert_eq!(root, tree.reset_for_context(&model, &ctx));
+                let got = tree.score_text_extensions(&model, &batch);
+                assert_eq!(got[0].0, got[3].0);
+                for i in 0..4 {
+                    let base = if i == 3 { 0.0 } else { first[i / 2].1 };
+                    assert!((got[i].1 + base - expected[i]).abs() <= 1e-4);
+                }
+                if round == 1 {
+                    assert_eq!(tree.batch_counts(), (0, 0, 0, 0));
+                }
+            }
+            let root = tree.reset_for_context(&model, "");
+            assert_eq!(root, 0);
+            let ids = model.encode_text("A");
+            let got = tree.score_extensions(&model, &[(root, &ids)]);
+            assert!((got[0].1 - model.score_candidates("", &["A"])[0]).abs() <= 1e-4);
+        }
+    }
+
+    #[test]
+    fn tree_soft_limit_keeps_live_handles_until_reset() {
+        let model = build_synthetic_nnlm(true);
+        let mut tree = KvTreeSession::new(&model);
+        let root = tree.reset_for_context(&model, "");
+        let words: Vec<_> =
+            (0..MAX_TREE_NODES).map(|i| char::from_u32(0x5000 + i as u32).unwrap().to_string()).collect();
+        let batch: Vec<_> = words.iter().map(|w| (root, w.as_str())).collect();
+        let scores = tree.score_text_extensions(&model, &batch);
+        assert_eq!(tree.nodes.len(), MAX_TREE_NODES + 1);
+        assert_eq!(tree.row_lse.len(), 1);
+        let leaf = scores.last().unwrap().0;
+        let extended = tree.score_text_extensions(&model, &[(leaf, "A"), (leaf, "")]);
+        assert!(extended[0].1.is_finite());
+        assert_eq!(extended[1], (leaf, 0.0));
+        tree.reset_for_context(&model, "");
+        assert_eq!(tree.nodes.len(), 1);
+        assert!(tree.row_lse.is_empty());
     }
 
     #[test]

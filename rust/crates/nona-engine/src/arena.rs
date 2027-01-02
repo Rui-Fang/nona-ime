@@ -3298,3 +3298,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+impl IncrementalDecoder {
+    /// Propagate reference byte offsets independently through all materialized edges
+    /// and through the actual Viterbi backpointers (including the final tail overlay).
+    pub(crate) fn reference_trace(&self, target: &str) -> (bool, bool, Option<usize>) {
+        let n = self.input.len();
+        let mut reachable = vec![vec![false; target.len() + 1]; n + 1];
+        reachable[0][0] = true;
+        let mut beams = vec![vec![Some(0usize)]];
+        let mut loss = None;
+        for i in 1..=n {
+            let col = self.view_col(i);
+            if col.has_stray_separator
+                || self.input.as_bytes()[i - 1] == b'\''
+                || (self.mode == DecoderMode::T9 && self.input.as_bytes()[i - 1] == b'1')
+            {
+                reachable[i] = reachable[i - 1].clone();
+            }
+            for edge in &col.edges {
+                for j in 0..=target.len() {
+                    if reachable[edge.start as usize][j] && target[j..].starts_with(&edge.word) {
+                        reachable[i][j + edge.word.len()] = true;
+                    }
+                }
+            }
+            let offsets: Vec<_> = col
+                .beam
+                .iter()
+                .map(|node| {
+                    let j = beams[node.prev_col as usize][node.prev_beam_idx as usize]?;
+                    if node.edge_idx == u16::MAX {
+                        return Some(j);
+                    }
+                    let word = &col.edges[node.edge_idx as usize].word;
+                    target[j..].starts_with(word).then_some(j + word.len())
+                })
+                .collect();
+            if reachable[i].contains(&true) && offsets.iter().all(Option::is_none) {
+                loss.get_or_insert(i);
+            }
+            beams.push(offsets);
+        }
+        (
+            reachable[n][target.len()],
+            beams[n].contains(&Some(target.len())),
+            loss,
+        )
+    }
+}

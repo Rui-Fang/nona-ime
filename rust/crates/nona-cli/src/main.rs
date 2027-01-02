@@ -66,11 +66,13 @@ fn main() {
         eprintln!("  nona-cli bench <assets_dir> <zh_t9_bench_v1.tsv> [--mode t9|qwerty] [--extra <extra.ndict>]");
         eprintln!("  nona-cli dump <assets_dir> <input> [--mode t9|qwerty] [--context text] [--max 15] [--neural]");
         eprintln!("  nona-cli eval-v3 <assets_dir> <jsonl> [--mode t9|qwerty] [--split all|dev|test] [--neural] [--json-out path]");
+        eprintln!("  nona-cli diagnose <assets_dir> <dataset.jsonl|tsv> [--mode t9|qwerty] [--neural] [--sweep] [--json-out path]");
         eprintln!("  nona-cli smoke <assets_dir>");
         std::process::exit(2);
     }
 
     match args[1].as_str() {
+        "diagnose" | "diagnose-v3" => cmd_diagnose(&args),
         "build-assets" => {
             if args.len() < 5 {
                 eprintln!("Usage: nona-cli build-assets <raw_dir> <repo_data_dir> <out_dir> [options]");
@@ -2106,5 +2108,275 @@ mod tests {
         assert_eq!(row.array("events")[0].field("type"), "checkpoint");
         assert_eq!(row.field("is_noise"), "false");
         assert!(reader.0.is_empty());
+    }
+}
+
+struct DiagnosticRow {
+    id: String,
+    domain: String,
+    bucket: String,
+    input: String,
+    target: String,
+    context: String,
+    pinyin: String,
+    noise: bool,
+}
+
+fn diagnostic_rows(path: &str, mode: &str) -> Vec<DiagnosticRow> {
+    let json = path.ends_with(".jsonl");
+    let mut rows = vec![];
+    for line in std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .skip((!json) as usize)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let row = if json {
+            let r = Reader(line).value();
+            if r.get("events").is_some() {
+                continue;
+            }
+            let Some(keys) = r.array("inputs").iter().find(|k| k.field("layout") == mode) else {
+                continue;
+            };
+            DiagnosticRow {
+                id: r.field("id").into(),
+                domain: r.field("domain").into(),
+                bucket: r.field("bucket").into(),
+                input: keys.field("keys").into(),
+                target: r.field("reference").into(),
+                context: r.get("context").map_or("", |c| c.field("left")).into(),
+                pinyin: r
+                    .array("syllables")
+                    .iter()
+                    .map(|s| match s {
+                        Json::Scalar(v) => v.as_str(),
+                        _ => panic!("invalid syllable"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("'"),
+                noise: r.field("is_noise") == "true",
+            }
+        } else {
+            let c: Vec<_> = line.split('\t').collect();
+            if c.len() < 6 || c[1] == "stress" || c[2].is_empty() {
+                continue;
+            }
+            DiagnosticRow {
+                id: c[0].into(),
+                domain: c[1].into(),
+                bucket: String::new(),
+                input: c[if mode == "t9" { 5 } else { 4 }].trim().into(),
+                target: c[2].into(),
+                context: String::new(),
+                pinyin: c[3].into(),
+                noise: false,
+            }
+        };
+        if !row.input.is_empty() {
+            rows.push(row)
+        }
+    }
+    rows
+}
+
+const STAGES: [&str; 8] = [
+    "hit",
+    "E_ranking_in_top8",
+    "E_ranking_9_to_nbest",
+    "E_extraction",
+    "E_beam",
+    "E_proposal",
+    "E_graph",
+    "E_alignment",
+];
+#[derive(Default)]
+struct DiagnosisCounts {
+    n: usize,
+    stages: [usize; 8],
+    recall: [usize; 4],
+    gates: BTreeMap<&'static str, usize>,
+    proposals: BTreeMap<&'static str, usize>,
+    whole: usize,
+}
+impl DiagnosisCounts {
+    fn record(&mut self, d: &nona_engine::session::ReferenceDiagnosis) {
+        self.n += 1;
+        self.stages[STAGES.iter().position(|&k| k == d.stage).unwrap()] += 1;
+        for (x, k) in self.recall.iter_mut().zip([5, 8, 16, 32]) {
+            *x += d.rank.is_some_and(|r| r <= k) as usize;
+        }
+        *self.gates.entry(d.neural_gated_off_reason).or_default() += 1;
+        if let Some(reason) = d.proposal_reason {
+            *self.proposals.entry(reason).or_default() += 1;
+        }
+        self.whole += d.whole_phrase_in_lexicon as usize;
+    }
+    fn json(&self) -> String {
+        assert_eq!(self.stages.iter().sum::<usize>(), self.n);
+        let stages: BTreeMap<_, _> = STAGES.into_iter().zip(self.stages).collect();
+        let recall = self.recall.map(|x| pct(x, self.n));
+        format!(
+            r#"{{"total":{},"stages":{stages:?},"E_ranking":{},"Sent@1":{:.4},"SentenceRecall@5":{:.4},"SentenceRecall@8":{:.4},"SentenceRecall@16":{:.4},"SentenceRecall@32":{:.4},"neural_gated_off_reason":{:?},"proposal_reason":{:?},"whole_phrase_in_lexicon":{}}}"#,
+            self.n,
+            self.stages[1] + self.stages[2],
+            pct(self.stages[0], self.n),
+            recall[0],
+            recall[1],
+            recall[2],
+            recall[3],
+            self.gates,
+            self.proposals,
+            self.whole
+        )
+    }
+}
+
+fn quoted(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c)
+            }
+            '\0'..='\u{1f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+fn diagnostic_groups(groups: &BTreeMap<&str, DiagnosisCounts>) -> String {
+    groups
+        .iter()
+        .map(|(k, v)| format!("{}:{}", quoted(k), v.json()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn cmd_diagnose(args: &[String]) {
+    assert!(args.len() >= 4, "diagnose requires assets and a JSONL or TSV dataset");
+    let mode = option(args, "--mode", "t9");
+    let neural = args.iter().any(|a| a == "--neural");
+    let rows = diagnostic_rows(&args[3], mode);
+    let res = load_resources(Path::new(&args[2]), None);
+    assert!(!neural || res.nnlm.is_some(), "missing neural model");
+    let mut s = NonaSession::new(res, UserStore::new_in_memory(), config(mode, neural));
+    let lex = s.reference_lexicon(rows.iter().map(|r| r.target.as_str()));
+    let mut runs = vec![];
+    for (beam_size, frame_size, nbest) in [
+        (24, 36, 16),
+        (48, 36, 16),
+        (96, 36, 32),
+        (192, 36, 32),
+        (192, 128, 32),
+    ] {
+        let mut cfg = config(mode, neural);
+        cfg.decode = nona_engine::DecodeConfig {
+            beam_size,
+            frame_size,
+            nbest,
+            ..Default::default()
+        };
+        s.set_decode_config(cfg.decode);
+        let mut timing = Timing::default();
+        let mut noisy = Timing::default();
+        let mut overall = DiagnosisCounts::default();
+        let mut noise = DiagnosisCounts::default();
+        let mut domains = BTreeMap::<&str, DiagnosisCounts>::new();
+        let mut buckets = BTreeMap::<&str, DiagnosisCounts>::new();
+        let mut cases = vec![];
+        let mut samples = BTreeMap::<&str, Vec<String>>::new();
+        for r in &rows {
+            s.reset();
+            cfg.enable_t9_mixed_english = r.domain == "mixed_zh_en";
+            s.set_config(cfg.clone());
+            s.set_surrounding_context(&r.context);
+            s.reset();
+            let t = if r.noise { &mut noisy } else { &mut timing };
+            t.type_keys(&mut s, &r.input);
+            let gate = s.neural_gate_reason();
+            t.score(&mut s);
+            let d = s.diagnose_reference(&r.target, &r.pinyin, &lex, gate);
+            if r.noise {
+                noise.record(&d)
+            } else {
+                overall.record(&d);
+                domains.entry(&r.domain).or_default().record(&d);
+                if !r.bucket.is_empty() {
+                    buckets.entry(&r.bucket).or_default().record(&d)
+                }
+            }
+            let number = |x: Option<usize>| x.map_or("null".into(), |n| n.to_string());
+            let case = format!(
+                r#"{{"id":{},"domain":{},"bucket":{},"input":{},"reference":{},"top":{},"stage":"{}","rank":{},"first_loss_col":{},"proposed":{},"survived":{},"graph_path":{},"uncapped_path":{},"proposal_reason":{},"whole_phrase_in_lexicon":{},"neural_gated_off_reason":"{}","is_noise":{}}}"#,
+                quoted(&r.id),
+                quoted(&r.domain),
+                quoted(&r.bucket),
+                quoted(&r.input),
+                quoted(&r.target),
+                quoted(top(&s)),
+                d.stage,
+                number(d.rank),
+                number(d.first_loss_col),
+                d.proposed,
+                d.survived,
+                d.graph_path,
+                d.uncapped_path,
+                d.proposal_reason.map_or("null".into(), quoted),
+                d.whole_phrase_in_lexicon,
+                gate,
+                r.noise
+            );
+            if !r.noise && d.stage != "hit" {
+                let list = samples.entry(d.stage).or_default();
+                if list.len() < 10 {
+                    list.push(case.clone())
+                }
+            }
+            cases.push(case);
+        }
+        timing.typing.sort_by(f64::total_cmp);
+        let [p50, p95, p99] = [0.50, 0.95, 0.99].map(|p| percentile(&timing.typing, p));
+        let header = format!(
+            r#""beam_size":{beam_size},"frame_size":{frame_size},"nbest":{nbest},"type_ms":{{"p50":{p50:.6},"p95":{p95:.6},"p99":{p99:.6}}},"overall":{}"#,
+            overall.json()
+        );
+        let samples = samples
+            .iter()
+            .map(|(k, v)| format!("\"{k}\":[{}]", v.join(",")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let details = format!(
+            r#""domains":{{{}}},"buckets":{{{}}},"noise":{},"samples":{{{samples}}}"#,
+            diagnostic_groups(&domains),
+            diagnostic_groups(&buckets),
+            noise.json()
+        );
+        if runs.is_empty() {
+            println!("{{{header},{details}}}")
+        } else {
+            println!("{{{header}}}")
+        }
+        runs.push(format!(
+            r#"{{{header},{details},"cases":[{}]}}"#,
+            cases.join(",")
+        ));
+        if !args.iter().any(|a| a == "--sweep") {
+            break;
+        }
+    }
+    let out = option(args, "--json-out", "");
+    if !out.is_empty() {
+        std::fs::write(
+            out,
+            format!(
+                r#"{{"dataset":{},"mode":"{mode}","neural":{neural},"runs":[{}]}}"#,
+                quoted(&args[3]),
+                runs.join(",")
+            ),
+        )
+        .unwrap();
     }
 }

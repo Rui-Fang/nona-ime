@@ -2403,6 +2403,93 @@ mod tests {
     use nona_lm::{compile_arpa_to_bytes, ArpaCompileOptions};
     use nona_pinyin::syllable::encode_pinyin_sequence;
 
+    #[test]
+    fn reference_partition_on_homophones() {
+        let mut resources = make_mini_resources();
+        let entries = [
+            ("乐色", "le'se"),
+            ("垃圾", "le'se"),
+            ("乐", "le"),
+            ("色", "se"),
+        ]
+        .map(|(word, py)| DictEntryInput {
+            word: word.into(),
+            syllables: encode_pinyin_sequence(py).unwrap(),
+            log10_prob: 0.0,
+        });
+        resources.base_dict =
+            Arc::new(NdictView::from_bytes(compile_entries_to_bytes(&entries).unwrap()).unwrap());
+        let mut s = NonaSession::new(
+            resources,
+            UserStore::new_in_memory(),
+            EngineConfig {
+                input_mode: InputMode::ChineseQwerty,
+                ..Default::default()
+            },
+        );
+        let lex = s.reference_lexicon(["乐色", "垃圾", "乐乐", "A"].into_iter());
+        let mut counts = std::collections::BTreeMap::new();
+        for (beam_size, nbest, input, target, expected) in [
+            (24, 16, "lese", "垃圾", "hit"),
+            (24, 16, "lese", "乐色", "E_ranking_in_top8"),
+            (24, 1, "lese", "乐色", "E_extraction"),
+            (1, 1, "lese", "乐色", "E_beam"),
+            (24, 16, "l", "乐色", "E_alignment"),
+            (24, 16, "lese", "乐乐", "E_proposal"),
+            (24, 16, "lese", "A", "E_alignment"),
+        ] {
+            s.set_decode_config(DecodeConfig {
+                beam_size,
+                nbest,
+                ..Default::default()
+            });
+            for ch in input.chars() {
+                s.push_char(ch);
+            }
+            let d = s.diagnose_reference(target, "le'se", &lex, s.neural_gate_reason());
+            assert_eq!(d.stage, expected, "{d:?}");
+            if expected == "E_beam" {
+                assert_eq!(d.first_loss_col, Some(3));
+            }
+            *counts.entry(d.stage).or_insert(0usize) += 1;
+        }
+        // Force a ninth slot independently of the mini LM's vocabulary size.
+        let mut extra = s.internal_sentence_candidates()[0].clone();
+        extra.display = "异".into();
+        extra.raw_simplified = "异".into();
+        s.candidates = vec![extra; 8];
+        let mut ninth = s.candidates[0].clone();
+        ninth.display = "乐色".into();
+        ninth.raw_simplified = "乐色".into();
+        s.candidates.push(ninth);
+        s.rebuild_display_order();
+        let d = s.diagnose_reference("乐色", "le'se", &lex, s.neural_gate_reason());
+        assert_eq!(d.stage, "E_ranking_9_to_nbest");
+        assert_eq!(d.rank, Some(9));
+        *counts.entry(d.stage).or_insert(0) += 1;
+        assert_eq!(counts.len(), 7);
+        assert_eq!(counts.values().sum::<usize>(), 8);
+    }
+
+    #[test]
+    fn long_t9_initials_match_spelling_but_not_graph() {
+        let mut s = NonaSession::new(
+            make_mini_resources(),
+            UserStore::new_in_memory(),
+            EngineConfig {
+                input_mode: InputMode::ChineseT9,
+                ..Default::default()
+            },
+        );
+        let target = "巴巴巴巴巴巴巴";
+        let lex = s.reference_lexicon([target].into_iter());
+        for ch in "2222222".chars() {
+            s.push_char(ch);
+        }
+        let d = s.diagnose_reference(target, "ba'ba'ba'ba'ba'ba'ba", &lex, s.neural_gate_reason());
+        assert_eq!(d.stage, "E_graph", "{d:?}");
+    }
+
     fn make_mini_resources() -> EngineResources {
         let base_entries = vec![
             DictEntryInput {
@@ -2937,5 +3024,270 @@ ngram 2=2
         assert_eq!(session.candidates().first().map(|c| c.display.as_str()), Some("you"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Reverse lookup restricted to substrings of the evaluation references.
+#[derive(Default)]
+pub struct ReferenceLexicon {
+    readings: rustc_hash::FxHashMap<String, Vec<Vec<SyllableId>>>,
+    base: FxHashSet<String>,
+}
+
+#[derive(Debug)]
+pub struct ReferenceDiagnosis {
+    pub stage: &'static str,
+    pub rank: Option<usize>,
+    pub first_loss_col: Option<usize>,
+    pub proposed: bool,
+    pub survived: bool,
+    pub graph_path: bool,
+    pub uncapped_path: bool,
+    pub proposal_reason: Option<&'static str>,
+    pub whole_phrase_in_lexicon: bool,
+    pub neural_gated_off_reason: &'static str,
+}
+
+impl NonaSession {
+    /// Start a new diagnostic composition with these search limits.
+    pub fn set_decode_config(&mut self, cfg: DecodeConfig) {
+        self.config.decode = cfg;
+        self.reset();
+    }
+
+    pub fn reference_lexicon<'a>(
+        &self,
+        targets: impl Iterator<Item = &'a str>,
+    ) -> ReferenceLexicon {
+        let mut wanted = FxHashSet::default();
+        for t in targets {
+            for (i, _) in t.char_indices() {
+                for (j, c) in t[i..].char_indices() {
+                    wanted.insert(&t[i..i + j + c.len_utf8()]);
+                }
+            }
+        }
+        let mut lex = ReferenceLexicon::default();
+        for (idx, d) in self
+            .resources
+            .active_dicts_for(self.config.opencc_mode)
+            .iter()
+            .enumerate()
+        {
+            // Packed trie nodes are contiguous, starting at root 0.
+            let mut count = 1;
+            let mut node = 0;
+            while node < count {
+                count += u32::from(d.syl_child_count(node));
+                d.for_each_syl_posting(node, |entry| {
+                    if wanted.contains(entry.word) {
+                        if idx == 0 {
+                            lex.base.insert(entry.word.into());
+                        }
+                        let mut ids = Vec::new();
+                        d.read_syllables(entry.syl_seq_off, &mut ids);
+                        lex.readings.entry(entry.word.into()).or_default().push(ids);
+                    }
+                    true
+                });
+                node += 1;
+            }
+        }
+        lex
+    }
+
+    /// Capture before rescore: the winning candidate may change.
+    pub fn neural_gate_reason(&self) -> &'static str {
+        if !self.config.enable_neural_rescore
+            || self.resources.nnlm.is_none()
+            || !self.is_composing()
+            || !self.raw_buffer.is_empty()
+            || !self.stroke_filter.is_empty()
+        {
+            return "disabled";
+        }
+        let Some(first) = self.candidates.first() else {
+            return "less_than_2_sents";
+        };
+        if first.source != CandidateSource::Sentence || first.is_user_word {
+            return "disabled";
+        }
+        if self.config.input_mode != InputMode::ChineseT9 && first.segments.len() <= 1 {
+            return "single_seg_qwerty";
+        }
+        if first.raw_simplified.chars().count() < 5 {
+            return "len_lt_5";
+        }
+        if self
+            .internal_sentence_candidates()
+            .iter()
+            .filter(|c| c.consume_end == first.consume_end)
+            .count()
+            < 2
+        {
+            return "less_than_2_sents";
+        }
+        "none"
+    }
+
+    /// Match any dictionary segmentation and reading against actual graph arcs.
+    /// Also try the annotated reading independently of dictionary coverage.
+    fn reference_graph(
+        &self,
+        target: &str,
+        annotation: &[SyllableId],
+        lex: &ReferenceLexicon,
+    ) -> (bool, bool) {
+        use nona_pinyin::graph::SegEdgeKind;
+        let graph = self.decoder.graph();
+        let n = self.decoder.input().len();
+        if n == 0 {
+            return (false, false);
+        }
+        let advance =
+            |mut positions: Vec<bool>, ids: &[SyllableId]| {
+                for id in ids {
+                    let mut next = vec![false; n + 1];
+                    for i in 0..n {
+                        if !positions[i] {
+                            continue;
+                        }
+                        for edge in &graph.edges_starting_at[i] {
+                            if edge.kind == SegEdgeKind::Separator {
+                                positions[edge.end as usize] = true;
+                            } else if edge.syllables.iter().any(|(s, _)| {
+                                s == id || (s.is_abbrev() && s.initial() == id.initial())
+                            }) {
+                                next[edge.end as usize] = true;
+                            }
+                        }
+                    }
+                    positions = next;
+                }
+                for i in 0..n {
+                    if positions[i] {
+                        for edge in &graph.edges_starting_at[i] {
+                            if edge.kind == SegEdgeKind::Separator {
+                                positions[edge.end as usize] = true;
+                            }
+                        }
+                    }
+                }
+                positions
+            };
+        let mut dp = vec![vec![false; n + 1]; target.len() + 1];
+        dp[0][0] = true;
+        let annotated =
+            annotation.len() == target.chars().count() && advance(dp[0].clone(), annotation)[n];
+        for (i, _) in target.char_indices() {
+            if !dp[i].contains(&true) {
+                continue;
+            }
+            for (j, c) in target[i..].char_indices() {
+                let end = i + j + c.len_utf8();
+                if let Some(readings) = lex.readings.get(&target[i..end]) {
+                    for ids in readings {
+                        let next = advance(dp[i].clone(), ids);
+                        for (a, b) in dp[end].iter_mut().zip(next) {
+                            *a |= b;
+                        }
+                    }
+                }
+            }
+        }
+        let uncapped = dp[target.len()][n];
+        (annotated || uncapped, uncapped)
+    }
+
+    // Check benchmark spellings independently of the graph's abbreviation limits.
+    // Each syllable may be typed in full or by its first letter (including hybrids).
+    fn spelling_matches(&self, pinyin: &str, chars: usize) -> bool {
+        let t9 = self.config.input_mode == InputMode::ChineseT9;
+        let keys = self.decoder.input().replace(['\'', '1'], "");
+        let mut positions = vec![false; keys.len() + 1];
+        positions[0] = true;
+        if pinyin.split('\'').count() != chars {
+            return false;
+        }
+        for syl in pinyin.split('\'') {
+            let spelling = if t9 {
+                nona_pinyin::t9::pinyin_to_t9_digits(syl)
+            } else {
+                syl.to_owned()
+            };
+            if spelling.is_empty() || !spelling.is_ascii() {
+                return false;
+            }
+            let mut next = vec![false; keys.len() + 1];
+            for (i, &ok) in positions.iter().enumerate() {
+                if ok {
+                    for key in [&spelling[..1], spelling.as_str()] {
+                        if keys[i..].starts_with(key) {
+                            next[i + key.len()] = true;
+                        }
+                    }
+                }
+            }
+            positions = next;
+        }
+        positions[keys.len()]
+    }
+
+
+    pub fn diagnose_reference(
+        &self,
+        target: &str,
+        pinyin: &str,
+        lex: &ReferenceLexicon,
+        gate: &'static str,
+    ) -> ReferenceDiagnosis {
+        let rank = self
+            .internal_sentence_candidates()
+            .iter()
+            .position(|c| c.display == target)
+            .map(|i| i + 1);
+        let (proposed, survived, loss) = self.decoder.reference_trace(target);
+        let ids = nona_pinyin::syllable::encode_pinyin_sequence(pinyin).unwrap_or_default();
+        let (graph_path, uncapped_path) = self.reference_graph(target, &ids, lex);
+        let stage = if self
+            .display_candidate(0)
+            .is_some_and(|c| c.display == target)
+        {
+            "hit"
+        } else if let Some(r) = rank {
+            if r <= 8 {
+                "E_ranking_in_top8"
+            } else {
+                "E_ranking_9_to_nbest"
+            }
+        } else if survived {
+            "E_extraction"
+        } else if proposed {
+            "E_beam"
+        } else if !target.chars().all(is_cjk) {
+            "E_alignment"
+        } else if !graph_path && !self.spelling_matches(pinyin, target.chars().count()) {
+            "E_alignment"
+        } else if graph_path {
+            "E_proposal"
+        } else {
+            "E_graph"
+        };
+        ReferenceDiagnosis {
+            stage,
+            rank,
+            proposed,
+            survived,
+            graph_path,
+            uncapped_path,
+            first_loss_col: if stage == "E_beam" { loss } else { None },
+            proposal_reason: (stage == "E_proposal").then_some(if uncapped_path {
+                "proposal_capped"
+            } else {
+                "char_missing"
+            }),
+            whole_phrase_in_lexicon: lex.base.contains(target),
+            neural_gated_off_reason: gate,
+        }
     }
 }
